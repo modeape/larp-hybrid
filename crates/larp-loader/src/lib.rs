@@ -23,6 +23,7 @@
 
 mod console_insn;
 mod crash;
+pub mod detail;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -32,6 +33,7 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+pub mod rt_preset;
 mod stacks;
 mod threads;
 mod thunks;

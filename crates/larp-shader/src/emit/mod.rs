@@ -123,7 +123,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_native_fp16, host_uses_wave32, set_host_max_wave, set_host_native_fp16};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -131,6 +131,28 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+
+/// Optional LLVM 3.7 `FastMathFlags` for float `Op::Bin` (`LARP_FAST_MATH`:
+/// `0`/unset = off; `1` or `2` = `nsz | arcp` (`0x18`, 1-inst hardware
+/// reciprocal while strictly preserving NaN/Inf); `3`/`fast` = full `0x1F`).
+pub fn fast_math() -> u8 {
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| match std::env::var("LARP_FAST_MATH").ok().as_deref().map(str::trim) {
+        Some("1") | Some("2") => 0x18,
+        Some("3") | Some("fast") => 0x1F,
+        _ => 0,
+    })
+}
+
+/// Whether to emit SM 6.2 native 16-bit `half` DXIL operations for FP16 scalar
+/// and packed (`v_pk_*_f16`) instructions (`LARP_NATIVE_FP16=1`), enabling
+/// 2x FP16 throughput and halving FP16 register pressure on GPUs supporting
+/// `Native16BitShaderOpsSupported`.
+pub fn native_fp16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NATIVE_FP16").is_some_and(|v| v == "1"))
+        && lower::host_native_fp16()
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
