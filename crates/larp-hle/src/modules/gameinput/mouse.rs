@@ -28,6 +28,10 @@ pub enum ControlsMode {
     Auto,
     Mnk,
     Pad,
+    /// External gamepad (e.g. GTA6-Controls ViGEmBus) owns buttons, driving/aircraft
+    /// modes, and the radial weapon wheel while `larp` owns direct 1:1 mouse camera
+    /// (`LARP_MOUSE_CAMERA=direct`) and native world-map mouse (`mapmouse`).
+    Hybrid,
 }
 
 pub fn controls_mode() -> ControlsMode {
@@ -41,6 +45,7 @@ pub fn controls_mode() -> ControlsMode {
         match v.as_str() {
             "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
             "pad" | "controller" | "gamepad" => ControlsMode::Pad,
+            "hybrid" | "pad+mouse" | "mouse+pad" => ControlsMode::Hybrid,
             _ => ControlsMode::Auto,
         }
     })
@@ -54,6 +59,10 @@ pub fn mnk_enabled() -> bool {
         let _ = store();
     }
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn is_hybrid() -> bool {
+    controls_mode() == ControlsMode::Hybrid
 }
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
@@ -2139,9 +2148,9 @@ pub fn handle_window_message(
             if crate::settings::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
-            if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
+            if !CAPTURED.load(Ordering::Relaxed) && (super::maps_keys() || is_hybrid()) {
                 set_capture(hwnd, true);
-                return true;
+                return !is_hybrid();
             }
             MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
             false

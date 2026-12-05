@@ -223,6 +223,9 @@ impl PadActivity {
             mouse::ControlsMode::Mnk => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
+            // In hybrid mode an external virtual pad (GTA6-Controls) owns all
+            // keyboard/pad bindings while larp still drives direct mouse camera & map mouse.
+            mouse::ControlsMode::Hybrid => false,
         }
     }
 }
@@ -236,7 +239,7 @@ fn maps_keys() -> bool {
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
-    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    use mouse::ControlsMode::{Auto, Hybrid, Mnk, Pad};
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
@@ -254,6 +257,8 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
+    assert!(!activity.maps_keys(Hybrid, false, 10));
+    assert!(!activity.maps_keys(Hybrid, true, 610_001));
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -867,6 +872,7 @@ impl State {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
+        let hybrid = mouse::is_hybrid();
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -875,6 +881,13 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
+        let map_active = hybrid && !blocked && crate::mapmouse::is_map_active();
+        let map_pad = map_active.then(crate::mapmouse::pad);
+        let suppress_right_stick = hybrid
+            && !blocked
+            && !map_active
+            && mouse::mouse_captured()
+            && crate::mousehook::camera_live();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -883,7 +896,50 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|mut p| {
+                if let Some(map) = map_pad {
+                    // World map open: mapmouse drives cursor, drag, zoom, and clicks;
+                    // strip mouse-button triggers/stick from the external pad while
+                    // preserving keyboard keys.
+                    p.left_trigger = 0.0;
+                    p.right_trigger = 0.0;
+                    p.right_x = 0.0;
+                    p.right_y = 0.0;
+                    p.buttons &= !RIGHT_STICK;
+                    if map.a {
+                        p.buttons |= A;
+                    }
+                    if map.b {
+                        p.buttons |= B;
+                    }
+                    if map.x {
+                        p.buttons |= X;
+                    }
+                    if map.left_shoulder {
+                        p.buttons |= LEFT_SHOULDER;
+                    }
+                    if map.right_shoulder {
+                        p.buttons |= RIGHT_SHOULDER;
+                    }
+                    if map.left_trigger {
+                        p.left_trigger = 1.0;
+                    }
+                    if map.right_trigger {
+                        p.right_trigger = 1.0;
+                    }
+                    p
+                } else {
+                    if suppress_right_stick {
+                        // Direct 1:1 camera hook is active: suppress the external pad's
+                        // right stick so it doesn't double-turn the camera. When the
+                        // weapon/radio wheel opens (`camera_live() == false`), the
+                        // external pad's 2D wheel cursor takes over automatically.
+                        p.right_x = 0.0;
+                        p.right_y = 0.0;
+                    }
+                    with_keys(p, &keys)
+                }
+            });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
