@@ -60,12 +60,41 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+fn log_file_path() -> Option<std::path::PathBuf> {
+    if let Some(file) = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(file));
+    }
+    let dir = std::env::var_os("LARP_LOG_DIR").filter(|v| !v.is_empty())?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let pid = std::process::id();
+    Some(std::path::PathBuf::from(dir).join(format!("larp-{secs}-{pid}.log")))
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let file_layer = log_file_path()
+        .and_then(|path| {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok()
+        })
+        .map(|file| {
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_target(true)
+                .with_writer(std::sync::Mutex::new(file))
+        });
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -74,5 +103,6 @@ pub fn init() {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(file_layer)
         .try_init();
 }
