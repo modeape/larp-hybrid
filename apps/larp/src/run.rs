@@ -623,6 +623,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
             ControlsMode::Mnk => "mnk",
             ControlsMode::Pad => "pad",
             ControlsMode::Auto => "auto",
+            ControlsMode::Hybrid => "hybrid",
         },
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
@@ -643,7 +644,7 @@ fn pick_prompt_style(
 ) -> Option<larp_game::prompts::Style> {
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
-    if mode == ControlsMode::Mnk {
+    if matches!(mode, ControlsMode::Mnk | ControlsMode::Hybrid) {
         Some(Style::KeyCaps)
     } else if playstation_pad() {
         Some(Style::PlayStation)
