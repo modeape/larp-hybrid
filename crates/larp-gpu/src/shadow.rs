@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -190,12 +190,24 @@ struct Card {
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// Lock-free hint: true whenever `dirty` may be non-empty.
+    has_dirty: AtomicBool,
     /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// Lock-free hint: true whenever `sent` is non-empty (tracked in [`CARD_ACTIVE_SENT`]).
+    has_sent: AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        if *self.has_sent.get_mut() {
+            CARD_ACTIVE_SENT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
@@ -256,6 +268,17 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// Lock-free fast-path hints for [`card_dirty`]: avoids locking `CARDED` and
+/// every card's `dirty`/`sent` mutexes on submissions where no carded copy
+/// changed and none holds unmerged sent ranges.
+static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
+static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
+    /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
+    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -431,6 +454,10 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if !CARD_ANY_DIRTY.load(Ordering::Acquire) && CARD_ACTIVE_SENT.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    CARD_ANY_DIRTY.swap(false, Ordering::AcqRel);
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -438,18 +465,32 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.retain(|s| s.2 > fetched);
-                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
-                ranges
-            })
-            .unwrap_or_default();
+        let Some(c) = shadow.card.as_ref() else {
+            return true;
+        };
+        let dirty_hint = c.has_dirty.load(Ordering::Acquire);
+        let sent_hint = c.has_sent.load(Ordering::Acquire);
+        if !dirty_hint && !sent_hint {
+            return true;
+        }
+        let ranges = {
+            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            c.has_dirty.store(false, Ordering::Release);
+            let ranges = std::mem::take(&mut *dirty);
+            let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+            sent.retain(|s| s.2 > fetched);
+            sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+            let now_sent = !sent.is_empty();
+            if now_sent != sent_hint {
+                c.has_sent.store(now_sent, Ordering::Release);
+                if now_sent {
+                    CARD_ACTIVE_SENT.fetch_add(1, Ordering::Release);
+                } else {
+                    CARD_ACTIVE_SENT.fetch_sub(1, Ordering::Release);
+                }
+            }
+            ranges
+        };
         if !ranges.is_empty() {
             out.push((shadow, joined(ranges)));
         }
@@ -1635,6 +1676,11 @@ pub(crate) fn let_go_idle() {
         // in-flight submissions complete (never blocks the submit thread).
         crate::host::retire_release(shadow.len as usize, shadow);
     }
+    // Periodically reap dropped Weak<Shadow> entries from CARDED even when
+    // card_dirty takes its lock-free O(1) fast path.
+    if let Ok(mut carded) = CARDED.try_lock() {
+        carded.retain(|weak| weak.strong_count() > 0);
+    }
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -2624,11 +2670,11 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
+        busy.into_iter().find_map(|(a, e)| match crate::watch::asked_any(a, e, |page, write| {
+            page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+        }) {
+            Some(true) => Some(2),
+            Some(false) => None,
             None => Some(1),
         })
     }
@@ -2683,17 +2729,19 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
+            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
+                let mut written = cell.borrow_mut();
+                let now = crate::watch::writes_into(a, e, &mut written)?;
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let stale: Vec<usize> = written
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
+                    .collect();
+                Some((now, stale))
+            }) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
-            };
-            let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                written
-                    .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|(page, _)| page)
-                    .collect()
             };
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
@@ -2898,7 +2946,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes(first, last) {
+                let copied_opt = WATCH_SCRATCH.with(|cell| {
+                    let mut written = cell.borrow_mut();
+                    let now = crate::watch::writes_into(first, last, &mut written)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -2908,6 +2958,9 @@ impl Shadow {
                         crate::askwhy::asked(first, last, us);
                     }
                     let copied = self.copy_stale_pieces(&group, span, now, &written);
+                    Some(copied)
+                });
+                if let Some(copied) = copied_opt {
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -2986,7 +3039,9 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            let copied_opt = WATCH_SCRATCH.with(|cell| {
+                let mut written = cell.borrow_mut();
+                let now = crate::watch::writes_into(from, to, &mut written)?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2995,7 +3050,9 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                Some(self.copy_stale(from, to, now, &written))
+            });
+            if let Some(copied) = copied_opt {
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -3161,6 +3218,8 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+        card.has_dirty.store(true, Ordering::Release);
+        CARD_ANY_DIRTY.store(true, Ordering::Release);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -4675,7 +4734,9 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 staging: buffer,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
+                has_dirty: AtomicBool::new(false),
                 sent: Mutex::default(),
+                has_sent: AtomicBool::new(false),
                 size,
             };
             (on_card, Some(card))
