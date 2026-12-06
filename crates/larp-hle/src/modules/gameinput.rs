@@ -883,11 +883,6 @@ impl State {
         let capture = mapped && mouse::mouse_captured();
         let map_active = hybrid && !blocked && crate::mapmouse::is_map_active();
         let map_pad = map_active.then(crate::mapmouse::pad);
-        let suppress_right_stick = hybrid
-            && !blocked
-            && !map_active
-            && mouse::mouse_captured()
-            && crate::mousehook::camera_live();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -929,14 +924,12 @@ impl State {
                     }
                     p
                 } else {
-                    if suppress_right_stick {
-                        // Direct 1:1 camera hook is active: suppress the external pad's
-                        // right stick so it doesn't double-turn the camera. When the
-                        // weapon/radio wheel opens (`camera_live() == false`), the
-                        // external pad's 2D wheel cursor takes over automatically.
-                        p.right_x = 0.0;
-                        p.right_y = 0.0;
-                    }
+                    // In hybrid mode we intentionally keep the external pad's right
+                    // stick intact so minigames that read the right stick directly
+                    // while the camera is live (e.g. car hotwiring, radial wheels)
+                    // still receive mouse input; `mousehook::look_returned` replaces
+                    // the camera's own LookInputBlock deltas with pure 1:1 mouse so
+                    // the camera never double-turns.
                     with_keys(p, &keys)
                 }
             });

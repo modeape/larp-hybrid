@@ -215,7 +215,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
+    let hybrid = mouse::is_hybrid();
+    if dx == 0 && dy == 0 && !hybrid {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -225,6 +226,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
+            let heading_ptr = (block as *mut u8).cast::<f32>();
+            let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
+            if dx == 0 && dy == 0 {
+                // Hybrid mode: clear any residual virtual right-stick camera delta
+                // while leaving the pad's right stick untouched for minigames
+                // (e.g. car hotwiring) that read the stick directly.
+                heading_ptr.write_unaligned(0.0);
+                pitch_ptr.write_unaligned(0.0);
+                return;
+            }
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
@@ -233,12 +244,18 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
-            let heading_ptr = (block as *mut u8).cast::<f32>();
-            let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
-            heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+            if hybrid {
+                // Replace the external pad's stick camera delta with pure 1:1 mouse
+                // so the camera never double-turns while the pad's right stick stays
+                // live for hotwiring and other right-stick minigames.
+                heading_ptr.write_unaligned(dh);
+                pitch_ptr.write_unaligned(dp);
+            } else {
+                let cur_h = heading_ptr.read_unaligned();
+                let cur_p = pitch_ptr.read_unaligned();
+                heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
+                pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+            }
             // The block's "looked lately" fields, as a stick that moved.
             let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
