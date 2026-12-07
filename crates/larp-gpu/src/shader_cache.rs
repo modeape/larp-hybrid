@@ -101,6 +101,18 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// The translation of a console shader container with uncatalogued RT site
+/// auto-discovery suppressed (`sites::TABLE` kept), preserving the unsubstituted
+/// [`HostShader`] interface expected by replacement shaders (`crate::shader_replace`).
+pub(crate) fn host_shader_without_autodiscover(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::sites::without_autodiscover(|| {
+            larp_shader::emit::translate(c).map_err(|e| e.to_string())
+        })
+    };
+    translation(container, "shader-no-rt-discover.dxil", translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.

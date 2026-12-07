@@ -57,7 +57,11 @@
 //! The table holds offsets in the program's code and small constants read from it, as
 //! [`crate::emit`]'s rules by hash do; the comments say in words what the code does.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+mod discover;
 
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
@@ -76,6 +80,7 @@ const FORCE_NON_OPAQUE: u32 = 0x2;
 const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
 const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+pub(super) const CULL_NON_OPAQUE: u32 = 0x80;
 
 /// What a register holds: after X, of the committed hit; at a candidate body's first
 /// instruction, of the candidate.
@@ -207,6 +212,85 @@ pub(crate) enum Tmin {
     /// A VGPR the walk does not write, which the walk's triangle test (the instruction at
     /// `test`, in W) compares t against: its value at E.
     Reg { reg: u8, test: usize },
+    /// An SGPR the walk does not write, which the walk's triangle test (the instruction at
+    /// `test`, in W) compares t against: its value at E.
+    SReg { reg: u8, test: usize },
+}
+
+/// Owned candidate body for auto-discovered sites.
+#[derive(Debug, Clone)]
+pub(crate) struct BodyData {
+    pub c: usize,
+    pub j: usize,
+    pub decision: u8,
+    pub commit: Commit,
+    pub candidates: Vec<(u8, Meaning)>,
+    pub loads: Vec<(usize, Field)>,
+}
+
+/// Owned query site for auto-discovered sites.
+#[derive(Debug, Clone)]
+pub(crate) struct SiteData {
+    pub entry: usize,
+    pub exit: usize,
+    pub test: usize,
+    pub bottom: Option<usize>,
+    pub ray: [u8; 7],
+    pub view: usize,
+    pub roots: Vec<usize>,
+    pub flags: u32,
+    pub mask: u32,
+    pub tmin: Tmin,
+    pub outputs: Vec<(u8, Meaning)>,
+    pub loads: Vec<(usize, Field)>,
+    pub body: Option<BodyData>,
+    pub pair: Option<usize>,
+}
+
+/// Borrowed view of a candidate body (from either [`Body`] or [`BodyData`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodyView<'a> {
+    pub c: usize,
+    pub j: usize,
+    pub decision: u8,
+    pub commit: Commit,
+    pub candidates: &'a [(u8, Meaning)],
+    pub loads: &'a [(usize, Field)],
+}
+
+/// Borrowed view of a query site (from either [`Site`] or [`SiteData`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SiteView<'a> {
+    pub entry: usize,
+    pub exit: usize,
+    pub test: usize,
+    pub bottom: Option<usize>,
+    pub ray: [u8; 7],
+    pub view: usize,
+    pub roots: &'a [usize],
+    pub flags: u32,
+    pub mask: u32,
+    pub tmin: Tmin,
+    pub outputs: &'a [(u8, Meaning)],
+    pub loads: &'a [(usize, Field)],
+    pub body: Option<BodyView<'a>>,
+    pub pair: Option<usize>,
+}
+
+/// Reference to either a catalogued table site or an auto-discovered site.
+#[derive(Debug, Clone)]
+pub(crate) enum SiteHandle {
+    Static(&'static Site),
+    Auto(Arc<SiteData>),
+}
+
+impl SiteHandle {
+    pub(crate) fn view(&self) -> SiteView<'_> {
+        match self {
+            SiteHandle::Static(s) => SiteView::from_static(s),
+            SiteHandle::Auto(s) => SiteView::from_data(s),
+        }
+    }
 }
 
 /// One query site of a program.
@@ -238,7 +322,59 @@ pub(crate) struct Site {
     pub pair: Option<usize>,
 }
 
-impl Site {
+impl<'a> SiteView<'a> {
+    fn from_static(s: &'static Site) -> Self {
+        Self {
+            entry: s.entry,
+            exit: s.exit,
+            test: s.test,
+            bottom: s.bottom,
+            ray: s.ray,
+            view: s.view,
+            roots: s.roots,
+            flags: s.flags,
+            mask: s.mask,
+            tmin: s.tmin,
+            outputs: s.outputs,
+            loads: s.loads,
+            body: s.body.as_ref().map(|b| BodyView {
+                c: b.c,
+                j: b.j,
+                decision: b.decision,
+                commit: b.commit,
+                candidates: b.candidates,
+                loads: b.loads,
+            }),
+            pair: s.pair,
+        }
+    }
+
+    fn from_data(s: &'a SiteData) -> Self {
+        Self {
+            entry: s.entry,
+            exit: s.exit,
+            test: s.test,
+            bottom: s.bottom,
+            ray: s.ray,
+            view: s.view,
+            roots: &s.roots,
+            flags: s.flags,
+            mask: s.mask,
+            tmin: s.tmin,
+            outputs: &s.outputs,
+            loads: &s.loads,
+            body: s.body.as_ref().map(|b| BodyView {
+                c: b.c,
+                j: b.j,
+                decision: b.decision,
+                commit: b.commit,
+                candidates: &b.candidates,
+                loads: &b.loads,
+            }),
+            pair: s.pair,
+        }
+    }
+
     /// Whether `r` is one of the listed outputs.
     fn output(&self, r: Reg) -> bool {
         self.meaning(r).is_some()
@@ -262,8 +398,10 @@ impl Site {
     /// The registers the query's trace reads besides EXEC: the ray and t min's register.
     fn ray_inputs(&self) -> Vec<Reg> {
         let mut regs: Vec<Reg> = self.ray.iter().map(|&r| Reg::V(r)).collect();
-        if let Tmin::Reg { reg, .. } = self.tmin {
-            regs.push(Reg::V(reg));
+        match self.tmin {
+            Tmin::Const(_) => {}
+            Tmin::Reg { reg, .. } => regs.push(Reg::V(reg)),
+            Tmin::SReg { reg, .. } => regs.push(Reg::S(reg)),
         }
         dedup(regs)
     }
@@ -282,6 +420,12 @@ impl Site {
     /// outputs whose value at E it gives on a miss.
     fn inputs(&self) -> Vec<Reg> {
         dedup(self.ray_inputs().into_iter().chain(self.entry_outputs()).collect())
+    }
+}
+
+impl Site {
+    fn view(&'static self) -> SiteView<'static> {
+        SiteView::from_static(self)
     }
 }
 
@@ -354,7 +498,7 @@ pub fn counter_site(n: usize) -> Option<(u64, usize, usize, usize)> {
 /// Whether the site with ordinal `n` has a candidate body: only such a site has counters and
 /// samples in [`SLOT_RT_COUNTS`].
 pub fn has_body(n: usize) -> bool {
-    site(n as u32).is_some_and(|s| s.body.is_some())
+    u32::try_from(n).ok().and_then(lookup).is_some_and(|(s, _)| s.view().body.is_some())
 }
 
 /// Sites in the table, all programs.
@@ -383,28 +527,100 @@ pub fn program_hash(k: usize) -> Option<u64> {
     TABLE.get(k).map(|e| e.hash)
 }
 
-/// The site with ordinal `n`.
-pub(crate) fn site(n: u32) -> Option<&'static Site> {
-    TABLE.iter().flat_map(|e| e.sites.iter()).nth(n as usize)
+/// Bit set in [`Synthetic::site`] ordinals for auto-discovered (uncatalogued) sites.
+const AUTO_TAG: u32 = 0x8000_0000;
+
+thread_local! {
+    static AUTO_SITES: RefCell<Vec<Arc<SiteData>>> = const { RefCell::new(Vec::new()) };
+    static AUTODISCOVER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The structure view of the site with ordinal `n`: the place of its view load among the
-/// distinct view loads of its program's sites, in table order ([`SLOT_RTAS`]).
-pub fn view_slot(n: u32) -> Option<u32> {
+/// Whether structural auto-discovery of uncatalogued ray-query sites is enabled:
+/// on by default; `LARP_RT_DISCOVER=0` (or `off` / `false`) disables it so only
+/// [`TABLE`] sites are substituted. Part of [`crate::SWITCHES`].
+pub fn rt_discover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_discover(std::env::var("LARP_RT_DISCOVER").ok().as_deref()))
+}
+
+pub(crate) fn parse_rt_discover(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+struct AutodiscoverOffGuard(bool);
+
+impl Drop for AutodiscoverOffGuard {
+    fn drop(&mut self) {
+        AUTODISCOVER_OFF.with(|c| c.set(self.0));
+    }
+}
+
+/// Runs `f` with structural auto-discovery disabled on the current thread
+/// ([`TABLE`] sites remain active), preserving the unsubstituted [`crate::emit::HostShader`]
+/// binding interface for replacement shaders that lack `.interface`.
+pub fn without_autodiscover<R>(f: impl FnOnce() -> R) -> R {
+    let prev = AUTODISCOVER_OFF.with(|c| c.replace(true));
+    let _guard = AutodiscoverOffGuard(prev);
+    f()
+}
+
+fn set_auto_sites(sites: Vec<Arc<SiteData>>) {
+    AUTO_SITES.with(|cell| {
+        *cell.borrow_mut() = sites;
+    });
+}
+
+fn take_auto_sites() -> Vec<Arc<SiteData>> {
+    AUTO_SITES.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+struct AutoSitesGuard(Option<Vec<Arc<SiteData>>>);
+
+impl Drop for AutoSitesGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0.take() {
+            set_auto_sites(prev);
+        }
+    }
+}
+
+/// The site and structure view slot for ordinal `n` (supporting both catalogued table entries
+/// and auto-discovered sites active on the current thread).
+pub(crate) fn lookup(n: u32) -> Option<(SiteHandle, u32)> {
+    if n & AUTO_TAG != 0 {
+        let idx = (n & !AUTO_TAG) as usize;
+        return AUTO_SITES.with(|cell| {
+            let list = cell.borrow();
+            let s = list.get(idx)?.clone();
+            let views: Vec<usize> = program_views(list.iter().map(|d| SiteView::from_data(d)));
+            let slot = views.iter().position(|&v| v == s.view).map(|k| k as u32)?;
+            Some((SiteHandle::Auto(s), slot))
+        });
+    }
     let mut first = 0;
     for e in TABLE {
         let len = e.sites.len() as u32;
         if n < first + len {
-            let views = program_views(e.sites);
-            return views.iter().position(|&v| v == e.sites[(n - first) as usize].view).map(|k| k as u32);
+            let s = &e.sites[(n - first) as usize];
+            let views = program_views(e.sites.iter().map(Site::view));
+            let slot = views.iter().position(|&v| v == s.view).map(|k| k as u32)?;
+            return Some((SiteHandle::Static(s), slot));
         }
         first += len;
     }
     None
 }
 
-/// The distinct view loads of a program's sites, in table order.
-fn program_views(sites: &[Site]) -> Vec<usize> {
+/// The structure view of the site with ordinal `n`: the place of its view load among the
+/// distinct view loads of its program's sites ([`SLOT_RTAS`]).
+pub fn view_slot(n: u32) -> Option<u32> {
+    lookup(n).map(|(_, slot)| slot)
+}
+
+/// The distinct view loads of a program's sites, in site order.
+fn program_views<'a>(sites: impl IntoIterator<Item = SiteView<'a>>) -> Vec<usize> {
     let mut views: Vec<usize> = Vec::new();
     for s in sites {
         if !views.contains(&s.view) {
@@ -484,6 +700,11 @@ fn feed_site(f: &mut super::by_hash::Feed, s: &Site) {
         }
         Tmin::Reg { reg, test } => {
             f.u64(1);
+            f.u8(reg);
+            f.usize(test);
+        }
+        Tmin::SReg { reg, test } => {
+            f.u64(2);
             f.u8(reg);
             f.usize(test);
         }
@@ -627,7 +848,8 @@ impl Synthetic {
     /// Registers read and written (the IR's effects; a VGPR written is read too, for the
     /// lanes that keep it).
     pub(crate) fn effects(self, lanes: u8) -> (Vec<Reg>, Vec<Reg>) {
-        let Some(site) = site(self.site) else { return (Vec::new(), Vec::new()) };
+        let Some((handle, _)) = lookup(self.site) else { return (Vec::new(), Vec::new()) };
+        let site = handle.view();
         let outputs: Vec<Reg> = site.outputs.iter().map(|o| Reg::V(o.0)).collect();
         let spares = self.spares();
         let candidates: Vec<Reg> = site
@@ -653,7 +875,8 @@ impl Synthetic {
     /// [`crate::ir::operand_reads`]: its reads without the old value of a register it
     /// only writes.
     pub(crate) fn operand_reads(self, lanes: u8) -> Vec<Reg> {
-        let Some(site) = site(self.site) else { return Vec::new() };
+        let Some((handle, _)) = lookup(self.site) else { return Vec::new() };
+        let site = handle.view();
         let exec = (0..lanes).map(|i| Reg::S(EXEC + i));
         match self.kind {
             Kind::Query => dedup(site.inputs().into_iter().chain(exec).collect()),
@@ -685,7 +908,7 @@ impl Synthetic {
 #[derive(Debug)]
 struct Planned {
     ordinal: u32,
-    site: &'static Site,
+    site: SiteHandle,
     /// The first of its spare registers.
     spare: u8,
     /// The first committed field register it writes: its own, or for the second site of a
@@ -709,6 +932,7 @@ impl Planned {
 #[derive(Debug)]
 pub(crate) struct Plan {
     sites: Vec<Planned>,
+    auto: Option<Vec<Arc<SiteData>>>,
 }
 
 impl Plan {
@@ -719,7 +943,7 @@ impl Plan {
 
     /// How the sites are substituted, for the log line.
     fn mode(&self) -> &'static str {
-        if counted() && self.sites.iter().any(|s| s.site.body.is_some()) {
+        if counted() && self.sites.iter().any(|s| s.site.view().body.is_some()) {
             "in place of the walks (with candidate bodies; counted)"
         } else {
             "in place of the walks"
@@ -728,11 +952,31 @@ impl Plan {
 }
 
 /// The sites of the program with this hash, checked against `p` (the program as decoded,
-/// without substitution, whose resources `native` describes): `None` when the program is not
-/// listed; otherwise the plan, or the name of the first check that failed.
+/// without substitution, whose resources `native` describes): first tries `TABLE`; for
+/// uncatalogued wave32 programs containing `image_bvh64_intersect_ray` or
+/// `image_bvh_intersect_ray`, falls back to structural auto-discovery.
 pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Result<Plan, String>> {
-    let entry = TABLE.iter().find(|e| e.hash == hash)?;
-    Some(check_all(entry, native, p))
+    if let Some(entry) = TABLE.iter().find(|e| e.hash == hash) {
+        let handles: Vec<SiteHandle> = entry.sites.iter().map(SiteHandle::Static).collect();
+        return Some(check_all(first_ordinal(hash), &handles, None, native, p));
+    }
+    if !rt_discover() || AUTODISCOVER_OFF.with(std::cell::Cell::get) {
+        return None;
+    }
+    if !discover::should_scan(p) {
+        return None;
+    }
+    if p.wave64 {
+        return Some(Err("a wave64 program (the sites are read for wave32)".into()));
+    }
+    match discover::discover(native, p) {
+        Ok(discovered) => {
+            let autos: Vec<Arc<SiteData>> = discovered.into_iter().map(Arc::new).collect();
+            let handles: Vec<SiteHandle> = autos.iter().cloned().map(SiteHandle::Auto).collect();
+            Some(check_all(AUTO_TAG, &handles, Some(autos), native, p))
+        }
+        Err(why) => Some(Err(format!("auto-discovery: {why}"))),
+    }
 }
 
 /// A body's instructions in the program as built: from C (block, index) up to J, which is
@@ -760,37 +1004,43 @@ impl Range {
 struct End<'a> {
     e: usize,
     x: usize,
-    site: &'a Site,
+    site: SiteView<'a>,
     body: Option<Range>,
     /// The substitution keeps VCC around the loop ([`vcc_keeper`]).
     vcc_kept: bool,
 }
 
-fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Result<Plan, String> {
+fn check_all(
+    first: u32,
+    handles: &[SiteHandle],
+    auto: Option<Vec<Arc<SiteData>>>,
+    native: &crate::NativeProgram,
+    p: &Program,
+) -> Result<Plan, String> {
     if p.wave64 {
         return Err("a wave64 program (the sites are read for wave32)".into());
     }
-    let first = first_ordinal(entry.hash);
     // Spare VGPRs: above every register the program names.
     let mut spare = p.vgprs.max(highest_vgpr(p).map_or(0, |v| u16::from(v) + 1));
     let st = crate::structure::structure(p).map_err(|e| format!("structurisation: {e}"))?;
     // The resources as the program translates with its walks (its per-lane loops proven
     // there are lowered as one pass). Untracked, none is taken as proven.
     let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
+    let views: Vec<SiteView<'_>> = handles.iter().map(SiteHandle::view).collect();
     let mut sites: Vec<Planned> = Vec::new();
     let mut walks: Vec<Vec<bool>> = Vec::new();
     let mut ranges: Vec<Option<Range>> = Vec::new();
-    for (k, site) in entry.sites.iter().enumerate() {
+    for (k, &site) in views.iter().enumerate() {
         let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
         let w = check_site(site, p).map_err(at)?;
         meanings_check(site).map_err(at)?;
         if let Some(m) = site.pair
-            && (m == k || entry.sites.get(m).is_none_or(|o| o.pair != Some(k)))
+            && (m == k || views.get(m).is_none_or(|o| o.pair != Some(k)))
         {
             return Err(at("pair: the other site does not name this one".into()));
         }
         let range = match &site.body {
-            Some(body) => Some(check_body(site, body, p, &w).map_err(at)?),
+            Some(body) => Some(check_body(site, *body, p, &w).map_err(at)?),
             None => None,
         };
         let vcc = match &range {
@@ -809,7 +1059,7 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         let (e, x) = (block_at(p, site.entry).unwrap_or(0), block_at(p, site.exit).unwrap_or(0));
         sites.push(Planned {
             ordinal: first + k as u32,
-            site,
+            site: handles[k].clone(),
             spare: spare as u8,
             fields,
             e,
@@ -827,12 +1077,11 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
             }
         }
     }
-    let ends: Vec<End> = entry
-        .sites
+    let ends: Vec<End> = views
         .iter()
         .zip(&ranges)
         .zip(&sites)
-        .map(|((site, body), planned)| End {
+        .map(|((&site, body), planned)| End {
             e: block_at(p, site.entry).unwrap_or(0),
             x: block_at(p, site.exit).unwrap_or(0),
             site,
@@ -849,25 +1098,25 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
             ));
         }
     }
-    if program_views(entry.sites).len() > usize::from(RTAS_VIEWS) {
+    if program_views(views.iter().copied()).len() > usize::from(RTAS_VIEWS) {
         return Err(format!("more structure views than the {RTAS_VIEWS} structure slots"));
     }
     let mut lanes = Lanes::new(p, &st, res.as_ref())?;
     lanes.set_walks(&walks);
-    let checked = lane_checks(entry, p, &mut lanes, &walks, &ends, &ranges);
+    let checked = lane_checks(&views, p, &mut lanes, &walks, &ends, &ranges);
     // (a condition built after the table of nodes filled up is wrong, and may have let a
     // check pass or fail)
     if lanes.b.overflowed() {
         return Err(TOO_LARGE.into());
     }
     checked?;
-    Ok(Plan { sites })
+    Ok(Plan { sites, auto })
 }
 
 /// The checks made on the lane conditions of `lanes`: check 4, the reads of the node pointers
 /// a walk leaves, and [`memory_check`].
 fn lane_checks(
-    entry: &Entry,
+    sites: &[SiteView<'_>],
     p: &Program,
     lanes: &mut Lanes,
     walks: &[Vec<bool>],
@@ -927,9 +1176,8 @@ fn lane_checks(
     // A node pointer a walk leaves is read after X only by the committed-status test
     // and, in a program that lists field loads, by address arithmetic ([`memory_check`]
     // follows where that goes).
-    let fields = entry.sites.iter().any(|s| !s.loads.is_empty() || s.body.is_some());
-    let pointers: HashSet<Reg> = entry
-        .sites
+    let fields = sites.iter().any(|s| !s.loads.is_empty() || s.body.is_some());
+    let pointers: HashSet<Reg> = sites
         .iter()
         .flat_map(|s| s.outputs.iter().filter(|o| o.1.pointer()).map(|o| Reg::V(o.0)))
         .collect();
@@ -959,7 +1207,7 @@ fn lane_checks(
             }
         }
     }
-    memory_check(entry, p, lanes, walks, ranges).map_err(|why| format!("structure memory: {why}"))
+    memory_check(sites, p, lanes, walks, ranges).map_err(|why| format!("structure memory: {why}"))
 }
 
 /// The meanings a site may give: a site without a body only the hit, zero and the
@@ -970,7 +1218,7 @@ fn lane_checks(
 /// candidate registers), and the decision register is no output (the body writes it). It
 /// may be a candidate register: the body computes the decision from its candidates, and J
 /// reads the value the body leaves at J ([`commit_check`]), whatever the register held at C.
-fn meanings_check(site: &Site) -> Result<(), String> {
+fn meanings_check(site: SiteView<'_>) -> Result<(), String> {
     use Meaning::*;
     let bad = match &site.body {
         None => site.outputs.iter().find(|o| !matches!(o.1, Hit | Zero | CommittedTOrEntry)).map(|o| o.1),
@@ -1009,7 +1257,7 @@ fn meanings_check(site: &Site) -> Result<(), String> {
 }
 
 /// The instruction at `offset`, if exactly one has it: (block, index).
-fn unique_inst(p: &Program, offset: usize) -> Option<(usize, usize)> {
+pub(super) fn unique_inst(p: &Program, offset: usize) -> Option<(usize, usize)> {
     let mut at = p
         .blocks
         .iter()
@@ -1024,7 +1272,7 @@ fn unique_inst(p: &Program, offset: usize) -> Option<(usize, usize)> {
 /// The checks of a body: from C to J it is entered only at C and left only to J,
 /// inside the walk; it holds no node test and no LDS access; it writes its decision
 /// register and no output register. Its instructions.
-fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool]) -> Result<Range, String> {
+fn check_body(site: SiteView<'_>, body: BodyView<'_>, p: &Program, w: &[bool]) -> Result<Range, String> {
     // (a block's first instruction may be one the IR drops, `s_nop`: then the block's start)
     let at = |o: usize| unique_inst(p, o).or_else(|| block_at(p, o).map(|b| (b, 0)));
     let c = at(body.c).ok_or("body: no single instruction or block at C")?;
@@ -1127,7 +1375,7 @@ fn across_lanes(inst: &Inst) -> bool {
 /// the candidate is on and the compare's kind give the values that commit, which must be the
 /// table's. The candidate's pointer is the one the edge into the body gives: neither the body
 /// nor the walk from J to the select writes it.
-fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
+fn commit_check(body: BodyView<'_>, p: &Program, range: &Range) -> Result<(), String> {
     let Some(&(cand, _)) = body.candidates.iter().find(|c| c.1 == Meaning::Hit) else {
         return Err("commit: no candidate triangle pointer".into());
     };
@@ -1137,7 +1385,7 @@ fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
     for (k, inst) in insts.iter().enumerate().skip(ji) {
         if inst.name() == "v_cndmask_b32"
             && let Fields::Valu(v) = &inst.fields
-            && v.src[..2].iter().any(|s| *s == Operand::Vector { reg: cand, dwords: 1 })
+            && v.src[..2].contains(&Operand::Vector { reg: cand, dwords: 1 })
         {
             select = Some((k, inst, v));
             break;
@@ -1286,14 +1534,14 @@ fn highest_vgpr(p: &Program) -> Option<u8> {
 }
 
 /// The one block at `offset` (copies of blocks share an offset: then none).
-fn block_at(p: &Program, offset: usize) -> Option<usize> {
+pub(super) fn block_at(p: &Program, offset: usize) -> Option<usize> {
     let mut at = p.blocks.iter().enumerate().filter(|(_, b)| b.offset == offset).map(|(i, _)| i);
     let first = at.next()?;
     at.next().is_none().then_some(first)
 }
 
 /// The instruction at `offset`, with its block.
-fn inst_at(p: &Program, offset: usize) -> Option<(usize, &Inst)> {
+pub(super) fn inst_at(p: &Program, offset: usize) -> Option<(usize, &Inst)> {
     p.blocks
         .iter()
         .enumerate()
@@ -1301,7 +1549,7 @@ fn inst_at(p: &Program, offset: usize) -> Option<(usize, &Inst)> {
 }
 
 /// The registers of an operand (scalars and VGPRs only).
-fn regs_of(op: &Operand) -> Vec<Reg> {
+pub(super) fn regs_of(op: &Operand) -> Vec<Reg> {
     match *op {
         Operand::Scalar { code, dwords } => (0..dwords).map(|k| Reg::S(code + k)).collect(),
         Operand::Vector { reg, dwords } => (0..dwords).map(|k| Reg::V(reg + k)).collect(),
@@ -1313,7 +1561,7 @@ fn regs_of(op: &Operand) -> Vec<Reg> {
 /// an accumulator (`v_fmac_f32`, `v_mac_*`, `v_dot*c`), `v_writelane_b32` (the other lanes
 /// keep theirs), and a write of part of a register (a 16-bit result, an SDWA destination
 /// that keeps the other bits, a `_d16` load). [`crate::ir::operand_reads`] leaves them out.
-fn old_reads(inst: &Inst) -> Vec<Reg> {
+pub(super) fn old_reads(inst: &Inst) -> Vec<Reg> {
     let name = inst.name();
     let keeps = match &inst.fields {
         Fields::Valu(v) => {
@@ -1345,7 +1593,7 @@ fn reads_of(p: &Program, inst: &Inst) -> Vec<Reg> {
 }
 
 /// Checks 1 to 3, the ray and t min registers; the walk's blocks.
-fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
+pub(super) fn check_site(site: SiteView<'_>, p: &Program) -> Result<Vec<bool>, String> {
     let e = block_at(p, site.entry).ok_or_else(|| "entry: no single block at E".to_string())?;
     let x = block_at(p, site.exit).ok_or_else(|| "exit: no single block at X".to_string())?;
     // W: reachable from E without passing X.
@@ -1418,12 +1666,23 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
         return Err("ray: the node test names other registers than the listed ones".into());
     }
     // T min from a register: one the walk does not write, read by the listed test in W.
-    if let Tmin::Reg { reg, test } = site.tmin {
-        if walk().any(|i| i.write(Reg::V(reg)).is_some()) {
-            return Err("t min: the walk writes its register".into());
+    match site.tmin {
+        Tmin::Const(_) => {}
+        Tmin::Reg { reg, test } => {
+            if walk().any(|i| i.write(Reg::V(reg)).is_some()) {
+                return Err("t min: the walk writes its register".into());
+            }
+            if !walk().any(|i| i.machine.offset == test && i.read(Reg::V(reg)).is_some()) {
+                return Err("t min: the listed triangle test is not in the walk or does not read it".into());
+            }
         }
-        if !walk().any(|i| i.machine.offset == test && i.read(Reg::V(reg)).is_some()) {
-            return Err("t min: the listed triangle test is not in the walk or does not read it".into());
+        Tmin::SReg { reg, test } => {
+            if walk().any(|i| i.write(Reg::S(reg)).is_some()) {
+                return Err("t min: the walk writes its scalar register".into());
+            }
+            if !walk().any(|i| i.machine.offset == test && i.read(Reg::S(reg)).is_some()) {
+                return Err("t min: the listed triangle test is not in the walk or does not read its scalar register".into());
+            }
         }
     }
     // 3. No store, atomic or export in the walk; LDS writes are its stack, and the exchange
@@ -1457,7 +1716,7 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
 /// from the walk into X carries EXEC as it was at E. The latter by a must-analysis over W of
 /// the registers that hold E's EXEC: a copy carries it, a save of EXEC carries its old value,
 /// an AND or OR of two such registers is it again; any other write ends it.
-fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
+pub(super) fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
     let exec = Reg::S(EXEC);
     if let Some(first) = p.blocks[x].insts.first()
         && first.name() == "s_mov_b32"
@@ -1536,7 +1795,7 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
 /// compare of it with 0 for equality, or its bit 2 (`r & 4`), which is 0 for a committed
 /// pointer (a triangle's) and for the query's 1 alike. Either gives the same for the walk's
 /// pointer and the query's value.
-fn status_test(inst: &Inst, r: Reg) -> bool {
+pub(super) fn status_test(inst: &Inst, r: Reg) -> bool {
     let Reg::V(reg) = r else { return false };
     let Fields::Valu(v) = &inst.fields else { return false };
     if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
@@ -2209,7 +2468,7 @@ fn entry_guarded(p: &Program, guards: &[Vec<Option<Bool>>], e: usize) -> bool {
 /// The registers whose values an ALU instruction's results carry as data, which the
 /// derivation of [`Kept::derive`] follows: its sources, except a compare's (its result is a lane
 /// mask) and a select's condition. `None`: not an ALU instruction.
-fn data_sources(inst: &Inst) -> Option<Vec<Reg>> {
+pub(super) fn data_sources(inst: &Inst) -> Option<Vec<Reg>> {
     let name = inst.name();
     let src: &[Operand] = match &inst.fields {
         Fields::Valu(_) if name.starts_with("v_cmp") => return Some(Vec::new()),
@@ -2224,7 +2483,7 @@ fn data_sources(inst: &Inst) -> Option<Vec<Reg>> {
 
 /// One step of following `tainted` forward through `block` (phis, then ALU results per
 /// [`data_sources`]); whether anything was added.
-fn follow(block: &Block, tainted: &mut HashSet<Value>) -> bool {
+pub(super) fn follow(block: &Block, tainted: &mut HashSet<Value>) -> bool {
     let mut changed = false;
     for ph in &block.phis {
         if !tainted.contains(&ph.value) && ph.args.iter().any(|a| tainted.contains(a)) {
@@ -2244,7 +2503,7 @@ fn follow(block: &Block, tainted: &mut HashSet<Value>) -> bool {
 }
 
 /// The values the view load at `offset` writes (its descriptor's four dwords).
-fn view_words(p: &Program, offset: usize) -> Result<HashSet<Value>, String> {
+pub(super) fn view_words(p: &Program, offset: usize) -> Result<HashSet<Value>, String> {
     let (_, view) = inst_at(p, offset).ok_or_else(|| format!("no instruction at the view load {offset:#x}"))?;
     if view.name() != "s_load_dwordx4" {
         return Err(format!("the view load at {offset:#x} is not s_load_dwordx4"));
@@ -2271,7 +2530,7 @@ impl Listed {
 }
 
 /// The listed loads of a program's sites: (offset, site, what).
-fn listed_loads(sites: &[Site]) -> Vec<(usize, usize, Listed)> {
+fn listed_loads(sites: &[SiteView<'_>]) -> Vec<(usize, usize, Listed)> {
     let mut out = Vec::new();
     for (k, site) in sites.iter().enumerate() {
         out.extend(site.roots.iter().map(|&o| (o, k, Listed::Root)));
@@ -2284,7 +2543,7 @@ fn listed_loads(sites: &[Site]) -> Vec<(usize, usize, Listed)> {
 }
 
 /// The value of an integer constant operand.
-fn constant(op: &Operand) -> Option<u32> {
+pub(super) fn constant(op: &Operand) -> Option<u32> {
     match *op {
         Operand::Const(c @ 128..=192) => Some(u32::from(c - 128)),
         Operand::Const(c @ 193..=208) => Some((192 - i32::from(c)) as u32),
@@ -2297,7 +2556,7 @@ fn constant(op: &Operand) -> Option<u32> {
 /// walks, and the bodies; each walk taken as its query.
 struct Kept<'a> {
     p: &'a Program,
-    sites: &'a [Site],
+    sites: &'a [SiteView<'a>],
     walks: &'a [Vec<bool>],
     ranges: &'a [Option<Range>],
     order: Vec<usize>,
@@ -2485,13 +2744,12 @@ fn reads_any(p: &Program, inst: &Inst, values: &HashSet<Value>) -> bool {
 /// a select's condition carry nothing), and a walk, taken as its query, passes on what
 /// enters E in a register it does not give as an output.
 fn memory_check(
-    entry: &Entry,
+    sites: &[SiteView<'_>],
     p: &Program,
     lanes: &mut Lanes,
     walks: &[Vec<bool>],
     ranges: &[Option<Range>],
 ) -> Result<(), String> {
-    let sites = entry.sites;
     let inside = |b: usize| walks.iter().any(|w| w[b]);
     let order = crate::ir::reverse_postorder(&p.blocks);
     let kept = Kept { p, sites, walks, ranges, order: order.clone() };
@@ -2865,7 +3123,7 @@ pub(crate) fn apply(plan: &Plan, p: &Program) -> Result<Program, ShaderError> {
 fn edit(plan: &Plan, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Result<(), &'static str> {
     let find = |blocks: &[Block], offset: usize| blocks.iter().position(|b| b.offset == offset);
     for planned in &plan.sites {
-        let site = planned.site;
+        let site = planned.site.view();
         let e = find(blocks, site.entry).ok_or("E")?;
         let x = find(blocks, site.exit).ok_or("X")?;
         if let Some(range) = &planned.body {
@@ -2955,7 +3213,7 @@ fn encoded(words: Vec<u32>, encoding: Encoding, opcode: u16, name: &str, offset:
 /// to P; where the query is done, P goes to X' (the committed hit's registers) and X. The
 /// listed field loads become copies of the field registers.
 fn body_loop(planned: &Planned, range: &Range, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Result<(), &'static str> {
-    let site = planned.site;
+    let site = planned.site.view();
     let body = site.body.as_ref().ok_or("body")?;
     let (e, x) = (planned.e, planned.x);
     let s = planned.synthetic(Kind::Candidate);
@@ -3052,31 +3310,51 @@ fn drop_unreachable(blocks: &mut Vec<Block>) {
     }
 }
 
-/// `p`, the program in `c`, with its sites substituted when it is listed and every check
-/// passes; the outcome is logged by program.
+/// `p`, the program in `c`, with its sites substituted when catalogued or safely
+/// auto-discovered and every check passes; the outcome is logged by program.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
     let _zone = larp_tracy::zone!("shader: ray-query sites");
     let hash = super::by_hash::hash(c);
+    set_auto_sites(Vec::new());
     match plan(hash, native, p)? {
         Err(why) => {
             note(hash, &format!("translated with its walks: {why}"));
             None
         }
-        Ok(plan) => match apply(&plan, p) {
-            Ok(q) if !loops_kept(native, p, &q) => {
-                note(hash, "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries");
-                None
+        Ok(plan) => {
+            let _restore_on_fail = AutoSitesGuard(Some(Vec::new()));
+            if let Some(auto) = &plan.auto {
+                set_auto_sites(auto.clone());
             }
-            Ok(q) => {
-                note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
-                Some(q)
+            match apply(&plan, p) {
+                Ok(q) if !loops_kept(native, p, &q) => {
+                    note(hash, "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries");
+                    None
+                }
+                Ok(q) => {
+                    note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                    std::mem::forget(_restore_on_fail);
+                    Some(q)
+                }
+                Err(e) => {
+                    note(hash, &format!("translated with its walks: the substitution: {e}"));
+                    None
+                }
             }
-            Err(e) => {
-                note(hash, &format!("translated with its walks: the substitution: {e}"));
-                None
-            }
-        },
+        }
     }
+}
+
+/// Runs `f` with `substituted(c, native, p)` and restores the previous auto-site context on exit.
+pub(crate) fn substitute_scoped<R>(
+    c: &crate::Container,
+    native: &crate::NativeProgram,
+    p: &Program,
+    f: impl FnOnce(Option<&Program>) -> R,
+) -> R {
+    let _guard = AutoSitesGuard(Some(take_auto_sites()));
+    let q = substituted(c, native, p);
+    f(q.as_ref())
 }
 
 /// Whether every per-lane resource loop whose compare resource tracking proves on `p`, as
@@ -3102,8 +3380,16 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
     })
 }
 
-/// One line about program `hash` in the log.
+/// One line about program `hash` in the log when `LARP_RT_LOG` debug output is enabled.
 pub(crate) fn note(hash: u64, what: &str) {
-    eprintln!("RT-HOST {hash:016x}: {what}");
+    static VERBOSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *VERBOSE.get_or_init(|| {
+        std::env::var("LARP_RT_LOG").ok().is_some_and(|v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false")
+        })
+    });
+    if on {
+        eprintln!("RT-HOST {hash:016x}: {what}");
+    }
 }
 
