@@ -692,6 +692,16 @@ mod prompt_style_tests {
         );
         assert_eq!(style, Some(Style::KeyCaps));
     }
+
+    #[test]
+    fn hybrid_mode_shows_key_caps_without_asking_pads() {
+        let style = pick_prompt_style(
+            ControlsMode::Hybrid,
+            || panic!("PlayStation check asked"),
+            || panic!("XInput check asked"),
+        );
+        assert_eq!(style, Some(Style::KeyCaps));
+    }
 }
 
 /// The start options chosen in the settings menu (its own file beside the
@@ -713,6 +723,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
+            "hybrid" => Some("hybrid"),
             _ => None,
         }),
         ("prompts", "LARP_PROMPTS", |v| match v {
