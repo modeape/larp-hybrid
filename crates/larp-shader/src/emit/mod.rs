@@ -132,16 +132,29 @@ pub use shader::{
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
+fn parse_fast_math(raw: Option<&str>) -> u8 {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("2") | Some("on") | Some("true") | Some("yes") => 0x18,
+        Some("3") | Some("fast") => 0x1F,
+        _ => 0,
+    }
+}
+
+fn parse_native_fp16(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
 /// Optional LLVM 3.7 `FastMathFlags` for float `Op::Bin` (`LARP_FAST_MATH`:
-/// `0`/unset = off; `1` or `2` = `nsz | arcp` (`0x18`, 1-inst hardware
+/// `0`/unset = off; `1`/`2`/`on`/`true` = `nsz | arcp` (`0x18`, 1-inst hardware
 /// reciprocal while strictly preserving NaN/Inf); `3`/`fast` = full `0x1F`).
 pub fn fast_math() -> u8 {
     static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *FLAGS.get_or_init(|| match std::env::var("LARP_FAST_MATH").ok().as_deref().map(str::trim) {
-        Some("1") | Some("2") => 0x18,
-        Some("3") | Some("fast") => 0x1F,
-        _ => 0,
-    })
+    *FLAGS.get_or_init(|| parse_fast_math(std::env::var("LARP_FAST_MATH").ok().as_deref()))
 }
 
 /// Whether to emit SM 6.2 native 16-bit `half` DXIL operations for FP16 scalar
@@ -150,7 +163,7 @@ pub fn fast_math() -> u8 {
 /// `Native16BitShaderOpsSupported`.
 pub fn native_fp16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NATIVE_FP16").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| parse_native_fp16(std::env::var("LARP_NATIVE_FP16").ok().as_deref()))
         && lower::host_native_fp16()
 }
 
@@ -1228,4 +1241,36 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod codegen_switch_tests {
+    use super::*;
+
+    #[test]
+    fn fast_math_switch_defaults_off_and_parses_modes() {
+        assert_eq!(parse_fast_math(None), 0);
+        assert_eq!(parse_fast_math(Some("")), 0);
+        assert_eq!(parse_fast_math(Some("0")), 0);
+        assert_eq!(parse_fast_math(Some("off")), 0);
+        assert_eq!(parse_fast_math(Some("invalid")), 0);
+        assert_eq!(parse_fast_math(Some("1")), 0x18);
+        assert_eq!(parse_fast_math(Some(" 2 ")), 0x18);
+        assert_eq!(parse_fast_math(Some("TRUE")), 0x18);
+        assert_eq!(parse_fast_math(Some("3")), 0x1F);
+        assert_eq!(parse_fast_math(Some(" FAST ")), 0x1F);
+    }
+
+    #[test]
+    fn native_fp16_switch_defaults_off_and_trims() {
+        assert!(!parse_native_fp16(None));
+        assert!(!parse_native_fp16(Some("")));
+        assert!(!parse_native_fp16(Some("0")));
+        assert!(!parse_native_fp16(Some("off")));
+        assert!(parse_native_fp16(Some("1")));
+        assert!(parse_native_fp16(Some(" 1 ")));
+        assert!(parse_native_fp16(Some("on")));
+        assert!(parse_native_fp16(Some("TRUE")));
+        assert!(parse_native_fp16(Some("yes")));
+    }
 }

@@ -1887,4 +1887,23 @@ mod tests {
             elapsed_big.as_secs_f64() * 1e3
         );
     }
+
+    #[test]
+    fn inst_set_distinguishes_bin_fast_math_flags() {
+        let types = vec![TypeDef::Float];
+        let f32t = Ty(0);
+        let insts = vec![
+            Inst { ty: f32t, op: Op::Bin(Bin::Add, V::Const(0), V::Const(1)), flags: 0 },
+            Inst { ty: f32t, op: Op::Bin(Bin::Add, V::Const(0), V::Const(1)), flags: 0x18 },
+            Inst { ty: f32t, op: Op::Bin(Bin::Add, V::Const(0), V::Const(1)), flags: 0x1F },
+            Inst { ty: f32t, op: Op::Bin(Bin::Add, V::Const(0), V::Const(1)), flags: 0x18 },
+        ];
+        let mut set = InstSet::default();
+        assert!(matches!(set.get_or_insert(&insts, &types, 0), Lookup::Inserted(_)));
+        assert!(matches!(set.get_or_insert(&insts, &types, 1), Lookup::Inserted(_)));
+        assert!(matches!(set.get_or_insert(&insts, &types, 2), Lookup::Inserted(_)));
+        // Same operands and same fast-math flags hits inst 1; different flags never collide.
+        assert!(matches!(set.get_or_insert(&insts, &types, 3), Lookup::Hit(V::Inst(1))));
+        assert_eq!(set.len, 3);
+    }
 }
