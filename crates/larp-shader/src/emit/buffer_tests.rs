@@ -802,6 +802,337 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    mod host_float_tests {
+        use super::*;
+
+        struct ResetFloatBits(Option<u32>);
+        impl Drop for ResetFloatBits {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_host_float_bits(self.0);
+            }
+        }
+
+        fn with_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+            let prev = crate::emit::lower::set_test_host_float_bits(Some(bits));
+            let _guard = ResetFloatBits(prev);
+            f()
+        }
+
+        const fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+            (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+
+        const fn v_mov_lit(vdst: u8, lit: u32) -> [u32; 2] {
+            [vop1(0x01, vdst, 0xFF), lit]
+        }
+
+        const fn vop3_med3(vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                (0x35 << 26) | (0x157 << 16) | (vdst as u32),
+                ((src2 as u32) << 18) | ((src1 as u32) << 9) | (src0 as u32),
+            ]
+        }
+
+        fn eval_shader(bits: u32, body: &[u32], cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
+            let shader = with_float_bits(bits, || build_valu_cs(body));
+            let mut by_backend: Vec<(&'static str, Vec<u32>)> = Vec::new();
+            run_cases(&shader, cases, |label, _, got| {
+                let static_label: &'static str = match label {
+                    "hardware" => "hardware",
+                    "warp" => "warp",
+                    other => panic!("unexpected backend {other}"),
+                };
+                if let Some((_, vec)) = by_backend.iter_mut().find(|(l, _)| *l == static_label) {
+                    vec.push(got);
+                } else {
+                    let mut vec = Vec::with_capacity(cases.len());
+                    vec.push(got);
+                    by_backend.push((static_label, vec));
+                }
+            });
+            by_backend
+        }
+
+        const EDGE_F32: [u32; 13] = [
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x3F80_0000, // 1.0
+            0xBF80_0000, // -1.0
+            0x3F00_0000, // 0.5
+            0x4000_0000, // 2.0
+            f32::MIN_POSITIVE.to_bits(),
+            0x0000_0001, // +subnormal
+            0x8000_0001, // -subnormal
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            0x7FC0_0000, // +qNaN
+            0xFFC0_0001, // -qNaN
+        ];
+
+        fn bits_match_nan_aware(got: u32, want: u32) -> bool {
+            if f32::from_bits(got).is_nan() && f32::from_bits(want).is_nan() {
+                true
+            } else {
+                got == want
+            }
+        }
+
+        #[test]
+        fn bitmask_isolates_each_fast_path_in_emitted_dxil() {
+            // 1. FMax/FMin: only bit 0 changes emitted DXIL.
+            let max_body = [vop2(0x10, 0, 2, vgpr(1))];
+            let dxil_0 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
+            let dxil_1 = with_float_bits(1, || build_valu_cs(&max_body).dxil);
+            let dxil_2 = with_float_bits(2, || build_valu_cs(&max_body).dxil);
+            let dxil_4 = with_float_bits(4, || build_valu_cs(&max_body).dxil);
+            assert_ne!(dxil_0, dxil_1, "bit 0 must affect v_max_f32 lowering");
+            assert_eq!(dxil_0, dxil_2, "bit 1 must not affect v_max_f32 lowering");
+            assert_eq!(dxil_0, dxil_4, "bit 2 must not affect v_max_f32 lowering");
+
+            // 2. legacy_mul (dynamic): bit 1 only optimizes constant factors; two dynamic operands stay unchanged.
+            let mul_body = [vop2(0x07, 0, 2, vgpr(1))];
+            let m0 = with_float_bits(0, || build_valu_cs(&mul_body).dxil);
+            let m1 = with_float_bits(1, || build_valu_cs(&mul_body).dxil);
+            let m2 = with_float_bits(2, || build_valu_cs(&mul_body).dxil);
+            let m4 = with_float_bits(4, || build_valu_cs(&mul_body).dxil);
+            assert_eq!(m0, m1, "bit 0 must not affect v_mul_legacy_f32 lowering");
+            assert_eq!(m0, m2, "bit 1 must leave dynamic v_mul_legacy_f32 unchanged");
+            assert_eq!(m0, m4, "bit 2 must not affect v_mul_legacy_f32 lowering");
+
+            // 3. legacy_mul with inline normal constant vs subnormal literal:
+            // normal constant skips its own zero check; subnormal literal must NOT.
+            let sub_const_body = [vop2(0x07, 0, 1, 0xFF), 0x0000_0001];
+            let norm_const_body = [vop2(0x07, 0, 1, 244)]; // 2.0 inline float
+            let sub_dxil = with_float_bits(2, || build_valu_cs(&sub_const_body).dxil);
+            let norm_base = with_float_bits(0, || build_valu_cs(&norm_const_body).dxil);
+            let norm_dxil = with_float_bits(2, || build_valu_cs(&norm_const_body).dxil);
+            assert_ne!(sub_dxil, norm_dxil, "subnormal constant must not use normal-constant shortcut");
+            assert!(norm_dxil.len() <= norm_base.len(), "bit 1 constant shortcut must not bloat DXIL");
+
+            // 4. med3 with two non-NaN inline constants in all 3 permutations: only bit 2 changes emitted DXIL.
+            for perm in [
+                [vgpr(1), 128u16, 242u16], // (v, 0.0, 1.0)
+                [128u16, vgpr(1), 242u16], // (0.0, v, 1.0)
+                [128u16, 242u16, vgpr(1)], // (0.0, 1.0, v)
+            ] {
+                let med_body = vop3_med3(0, perm[0], perm[1], perm[2]);
+                let d0 = with_float_bits(0, || build_valu_cs(&med_body).dxil);
+                let d1 = with_float_bits(1, || build_valu_cs(&med_body).dxil);
+                let d2 = with_float_bits(2, || build_valu_cs(&med_body).dxil);
+                let d4 = with_float_bits(4, || build_valu_cs(&med_body).dxil);
+                assert_eq!(d0, d1, "bit 0 must not affect med3 lowering");
+                assert_eq!(d0, d2, "bit 1 must not affect med3 lowering");
+                assert_ne!(d0, d4, "bit 2 must affect two-constant med3 lowering");
+            }
+
+            // 5. med3 with a NaN constant or 3 dynamic operands stays byte-identical under bit 2.
+            let mut nan_med = v_mov_lit(2, 0x7FC0_0000).to_vec();
+            nan_med.extend_from_slice(&v_mov_lit(3, 1.0f32.to_bits()));
+            nan_med.extend_from_slice(&vop3_med3(0, vgpr(1), vgpr(2), vgpr(3)));
+            assert_eq!(
+                with_float_bits(0, || build_valu_cs(&nan_med).dxil),
+                with_float_bits(4, || build_valu_cs(&nan_med).dxil),
+                "NaN constant in med3 must fall back to baseline lowering"
+            );
+            let dyn_med = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            assert_eq!(
+                with_float_bits(0, || build_valu_cs(&dyn_med).dxil),
+                with_float_bits(4, || build_valu_cs(&dyn_med).dxil),
+                "dynamic med3 must fall back to baseline lowering"
+            );
+        }
+
+        #[test]
+        fn fmax_fmin_bit0_matches_baseline_across_edge_cases() {
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    cases.push([a, b, 0, 0]);
+                }
+            }
+            for (op, name) in [(0x10u32, "v_max_f32"), (0x0F, "v_min_f32")] {
+                let body = [vop2(op, 0, 2, vgpr(1))];
+                let base = eval_shader(0, &body, &cases);
+                let fast = eval_shader(1, &body, &cases);
+                for ((label_b, b_res), (label_f, f_res)) in base.iter().zip(fast.iter()) {
+                    assert_eq!(label_b, label_f);
+                    for (idx, (&[a, b, ..], (&g0, &g1))) in cases.iter().zip(b_res.iter().zip(f_res.iter())).enumerate() {
+                        let both_zero = (a & 0x7FFF_FFFF) == 0 && (b & 0x7FFF_FFFF) == 0;
+                        if both_zero && *label_f == "warp" {
+                            // DXIL FMax/FMin leaves +0 vs -0 sign unspecified when both inputs are zero;
+                            // verify both results are zero.
+                            assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp {name} case {idx} ({a:#010x}, {b:#010x}): got {g1:#010x}");
+                        } else {
+                            assert!(
+                                bits_match_nan_aware(g1, g0),
+                                "{label_f} {name} mismatch at ({a:#010x}, {b:#010x}): fast={g1:#010x}, base={g0:#010x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn legacy_mul_bit1_matches_baseline_across_edge_cases_and_constants() {
+            let mut pair_cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    pair_cases.push([a, b, 0, 0]);
+                }
+            }
+            let dyn_body = [vop2(0x07, 0, 2, vgpr(1))];
+            let base = eval_shader(0, &dyn_body, &pair_cases);
+            let fast = eval_shader(2, &dyn_body, &pair_cases);
+            for ((label_b, b_res), (label_f, f_res)) in base.iter().zip(fast.iter()) {
+                assert_eq!(label_b, label_f);
+                for (&[a, b, ..], (&g0, &g1)) in pair_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                    assert!(
+                        bits_match_nan_aware(g1, g0),
+                        "{label_f} dynamic legacy_mul ({a:#010x}, {b:#010x}): fast={g1:#010x}, base={g0:#010x}"
+                    );
+                }
+            }
+
+            let single_cases: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();
+            for (cname, cbits) in [
+                ("normal +2.0", 2.0f32.to_bits()),
+                ("normal -0.5", (-0.5f32).to_bits()),
+                ("subnormal", 0x0000_0001),
+                ("zero", 0.0f32.to_bits()),
+                ("inf", f32::INFINITY.to_bits()),
+                ("qNaN", 0x7FC0_0000),
+            ] {
+                let body = [vop2(0x07, 0, 1, 0xFF), cbits];
+                let base_c = eval_shader(0, &body, &single_cases);
+                let fast_c = eval_shader(2, &body, &single_cases);
+                for ((_, b_res), (label_f, f_res)) in base_c.iter().zip(fast_c.iter()) {
+                    for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                        assert!(
+                            bits_match_nan_aware(g1, g0),
+                            "{label_f} const({cname}) legacy_mul ({a:#010x}): fast={g1:#010x}, base={g0:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn med3_bit2_matches_baseline_for_all_permutations_and_edge_cases() {
+            let single_cases: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();
+            let configs: [(&str, u32, u32, [u32; 2]); 5] = [
+                ("perm0 (v, 0, 1)", 0.0f32.to_bits(), 1.0f32.to_bits(), vop3_med3(0, vgpr(1), 128, 242)),
+                ("perm1 (0, v, 1)", 0.0f32.to_bits(), 1.0f32.to_bits(), vop3_med3(0, 128, vgpr(1), 242)),
+                ("perm2 (0, 1, v)", 0.0f32.to_bits(), 1.0f32.to_bits(), vop3_med3(0, 128, 242, vgpr(1))),
+                ("reversed (v, 1, -1)", 1.0f32.to_bits(), (-1.0f32).to_bits(), vop3_med3(0, vgpr(1), 242, 243)),
+                ("signed zeros (v, -0, +0)", 0x8000_0000, 0x0000_0000, vop3_med3(0, vgpr(1), 240, 128)),
+            ];
+            for (label, c1, c2, body) in configs {
+                // For the signed-zeros check use v_mov_lit(-0.0) + inline +0.0 (`128`);
+                // for the first four inline-constant configs, emit `vop3_med3` directly.
+                let body_vec: Vec<u32> = if c1 == 0x8000_0000 {
+                    let mut v = v_mov_lit(2, 0x8000_0000).to_vec();
+                    v.extend_from_slice(&vop3_med3(0, vgpr(1), vgpr(2), 128));
+                    v
+                } else {
+                    body.to_vec()
+                };
+                let base = eval_shader(0, &body_vec, &single_cases);
+                let fast = eval_shader(4, &body_vec, &single_cases);
+                let lo_bits = if f32::from_bits(c1).total_cmp(&f32::from_bits(c2)).is_le() { c1 } else { c2 };
+                for ((_, b_res), (backend, f_res)) in base.iter().zip(fast.iter()) {
+                    for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                        if f32::from_bits(a).is_nan() {
+                            if (lo_bits & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 && *backend == "warp" {
+                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp med3 {label} NaN input {a:#010x}: got {g1:#010x}");
+                            } else {
+                                // For med3(NaN, lo, hi), clamp yields lo (the non-NaN minimum), matching RDNA2.
+                                assert_eq!(
+                                    g1, lo_bits,
+                                    "{backend} med3 {label} NaN input {a:#010x}: expected lo={lo_bits:#010x}, got {g1:#010x}"
+                                );
+                            }
+                        } else if (g0 & 0x7FFF_FFFF) == 0
+                            && (g1 & 0x7FFF_FFFF) == 0
+                            && (*backend == "warp" || ((c1 & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0))
+                        {
+                            // WARP's DXIL FMax/FMin and raw hardware FMin(FMax)/FMax(FMin) on (-0.0, +0.0)
+                            // may differ in zero sign.
+                        } else {
+                            assert_eq!(
+                                g1, g0,
+                                "{backend} med3 {label} input {a:#010x}: fast={g1:#010x}, base={g0:#010x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn all_bitmask_combinations_match_baseline_on_combined_shader() {
+            // Exercises v_max_f32, v_min_f32, v_mul_legacy_f32, and med3(x, -1.0, 1.0) together.
+            let body = [
+                vop2(0x10, 5, 2, vgpr(1)), // v5 = max(v1, v2)
+                vop2(0x0F, 6, 2, vgpr(1)), // v6 = min(v1, v2)
+                vop2(0x07, 7, 6, vgpr(5)), // v7 = legacy_mul(v5, v6)
+                vop3_med3(0, vgpr(7), 243, 242)[0], // v0 = med3(v7, -1.0, 1.0)
+                vop3_med3(0, vgpr(7), 243, 242)[1],
+            ];
+
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    cases.push([a, b, 0, 0]);
+                }
+            }
+            let base = eval_shader(0, &body, &cases);
+            for mask in 1..=7u32 {
+                let fast = eval_shader(mask, &body, &cases);
+                for ((_, b_res), (backend, f_res)) in base.iter().zip(fast.iter()) {
+                    for (&[a, b, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                        // When bit 2 is set and v7 is NaN, clamp produces -1.0 while baseline returns min = -1.0 too;
+                        // if WARP leaves +/-0 sign unspecified under bit 0, check magnitude for all-zero pairs.
+                        let both_zero = (a & 0x7FFF_FFFF) == 0 && (b & 0x7FFF_FFFF) == 0;
+                        if both_zero && *backend == "warp" && (mask & 1 != 0) {
+                            assert_eq!(g1 & 0x7FFF_FFFF, 0);
+                        } else if f32::from_bits(g0).is_nan() && (mask & 4 != 0) {
+                            assert_eq!(g1, (-1.0f32).to_bits());
+                        } else {
+                            assert!(
+                                bits_match_nan_aware(g1, g0),
+                                "{backend} combined mask={mask} ({a:#010x}, {b:#010x}): fast={g1:#010x}, base={g0:#010x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it() {
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false), 0);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true), 0b111);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
+
+            let max_body = [vop2(0x10, 0, 2, vgpr(1))];
+            let prev_wave = crate::emit::lower::TEST_HOST_WAVE.replace(Some(32));
+            let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
+            let non_nv_w32 = with_float_bits(
+                crate::emit::lower::resolve_host_float_bits(0b111, false),
+                || build_valu_cs(&max_body).dxil,
+            );
+            let nv_w32 = with_float_bits(
+                crate::emit::lower::resolve_host_float_bits(0b111, true),
+                || build_valu_cs(&max_body).dxil,
+            );
+            crate::emit::lower::TEST_HOST_WAVE.set(prev_wave);
+
+            assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
+            assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
+        }
+    }
+
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
     /// VOPC `v_cmp_eq_u32 vcc_lo, k, v0` (`k` an inline constant 0..=64; v0: the thread's id).

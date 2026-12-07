@@ -242,6 +242,10 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
+    #[cfg(windows)]
+    {
+        larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+    }
     if hwnd.is_null() {
         return;
     }

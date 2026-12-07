@@ -18,7 +18,7 @@ permissions:
 
 concurrency:
   group: radicle-mirror
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   mirror:
@@ -28,7 +28,11 @@ jobs:
     env:
       RAD_PASSPHRASE: ''
       RAD_RID: 'rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn'
-      SEED_NODE: 'z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7'
+      IRIS_SEED: 'z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@iris.radicle.network:8776'
+      ROSA_SEED: 'z6Mkmqogy2qEM2ummccUthFEaaHvyYmYBYh3dbe9W4ebScxo@rosa.radicle.network:8776'
+      KEDR_SEED: 'z6Mkjk1xajPjNpC2KaEQunehqb14g5S7PW4rHFuffBC5ZtBG@185.60.46.239:8776'
+      LIW_SEED: 'z6MktgSGn4zhntWsRYW9FNCTQ3qGJwEfd9WAuL9ZGVZfU81Z@radicle.liw.fi:8776'
+      BRAVO_SEED: 'z6MkwVcgj6s24Uzca2SrC7j5LP9RNgECGUk545SF4xcBvA22@bravo.seed.edwardh.dev:8776'
     steps:
       - name: Install Radicle CLI
         run: |
@@ -54,10 +58,14 @@ jobs:
           chmod 700 "$HOME/.radicle/keys"
           printf '%s' "$RAD_PRIVATE_KEY" > "$HOME/.radicle/keys/radicle"
           printf '%s' "$RAD_PUBLIC_KEY" > "$HOME/.radicle/keys/radicle.pub"
-          printf '%s' "$RAD_CONFIG_JSON" | jq '
-            .preferredSeeds = [
-              "z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@iris.radicle.network:8776"
-            ]
+          printf '%s' "$RAD_CONFIG_JSON" | jq \
+            --arg iris "$IRIS_SEED" \
+            --arg rosa "$ROSA_SEED" \
+            --arg kedr "$KEDR_SEED" \
+            --arg liw "$LIW_SEED" \
+            --arg bravo "$BRAVO_SEED" '
+            .preferredSeeds = [$kedr, $iris, $rosa, $liw, $bravo]
+            | .node.connect = ((.node.connect // []) + [$kedr, $iris, $rosa, $liw, $bravo] | unique)
             | .node.limits.fetchTimeout = 180
           ' > "$HOME/.radicle/config.json"
           chmod 600 "$HOME/.radicle/keys/radicle"
@@ -70,15 +78,28 @@ jobs:
           rad node start
           sleep 3
 
-          rad node connect "${SEED_NODE}@iris.radicle.network:8776" --timeout 15sec || true
-          sleep 2
+          for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
+            rad node connect "$peer" --timeout 15sec || true
+          done
+          sleep 3
           rad node status
 
           if [ -d "$HOME/.radicle/storage/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn" ]; then
             rad checkout "$RAD_RID" --no-confirm || true
             cd larp
           else
-            rad clone "$RAD_RID" larp --seed "$SEED_NODE" --timeout 180sec
+            cloned=0
+            for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
+              nid="${peer%%@*}"
+              if rad clone "$RAD_RID" larp --seed "$nid" --timeout 180sec; then
+                cloned=1
+                break
+              fi
+            done
+            if [ "$cloned" -ne 1 ]; then
+              echo "::error::Failed to clone $RAD_RID from any configured seed."
+              exit 1
+            fi
             cd larp
           fi
 

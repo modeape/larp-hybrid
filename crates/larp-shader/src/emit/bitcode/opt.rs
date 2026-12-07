@@ -949,7 +949,7 @@ impl Module {
         }
     }
 
-    fn float_k(&self, v: V) -> Option<f32> {
+    fn float_const_f32(&self, v: V) -> Option<f32> {
         let V::Const(c) = v else { return None };
         match self.consts[c as usize].1 {
             Const::Float(bits) => Some(f32::from_bits(bits)),
@@ -1071,7 +1071,7 @@ impl Module {
             Op::Bin(Bin::Sub, a, b) => {
                 let (pa, pb) = (info(*a), info(*b));
                 if pb.unit_interval
-                    && let Some(ka) = self.float_k(*a)
+                    && let Some(ka) = self.float_const_f32(*a)
                     && ka.is_finite()
                     && ka >= 1.0
                 {
@@ -1100,7 +1100,7 @@ impl Module {
             // In LLVM/DXIL bitcode, opcode 3 (`Bin::UDiv`) encodes `fdiv` on float types.
             Op::Bin(Bin::UDiv, a, b) => {
                 if self.is_nonzero_normal_f32_const(*b)
-                    && let Some(kb) = self.float_k(*b)
+                    && let Some(kb) = self.float_const_f32(*b)
                 {
                     let pa = info(*a);
                     // `is_nonzero_normal_f32_const` guarantees `|kb| >= f32::MIN_POSITIVE`
@@ -1230,16 +1230,16 @@ impl Module {
                         if bound.is_none() {
                             let other = if code == 35 { 36 } else { 35 };
                             let (inner, outer_k) =
-                                if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
-                            if let Some(ko) = self.float_k(outer_k).filter(|k| k.is_finite())
+                                if self.float_const_f32(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                            if let Some(ko) = self.float_const_f32(outer_k).filter(|k| k.is_finite())
                                 && let V::Inst(j) = inner
                                 && let Op::Call(ifn, iargs) = &self.insts[j as usize].op
                                 && self.funcs[*ifn as usize].name == "dx.op.binary.f32"
                                 && iargs.first().and_then(|&x| self.int_k(x)).map(|x| x.1)
                                     == Some(other)
                                 && let Some(&inner_k) =
-                                    iargs[1..].iter().find(|&&x| self.float_k(x).is_some())
-                                && let Some(ki) = self.float_k(inner_k).filter(|k| k.is_finite())
+                                    iargs[1..].iter().find(|&&x| self.float_const_f32(x).is_some())
+                                && let Some(ki) = self.float_const_f32(inner_k).filter(|k| k.is_finite())
                             {
                                 let eo = ko.abs().max(1e-30).log2().ceil();
                                 let ei = ki.abs().max(1e-30).log2().ceil();

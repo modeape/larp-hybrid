@@ -80,7 +80,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our
 
 ## Reporting Bugs (`larp zip-logs`)
 
-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
+If you hit an issue not covered above, generate a log archive. Before sharing, check file names and contents for personal information. The tool masks common Windows and Linux profile paths in text.
 
 ```powershell
 & "C:\path\to\Larp\bin\larp.exe" zip-logs

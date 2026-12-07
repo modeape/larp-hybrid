@@ -2625,6 +2625,51 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host GPU is NVIDIA (enables bit-exact NVIDIA
+/// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
+    TEST_HOST_FLOAT_BITS.replace(bits)
+}
+
+pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
+    if is_nvidia { raw_bits & 0b111 } else { 0 }
+}
+
+/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
+/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
+/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+pub fn host_float_bits() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
+        return bits & 0b111;
+    }
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let bits = *ASKED.get_or_init(|| {
+        std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {
+            let s = v.trim();
+            if s == "0" || s.eq_ignore_ascii_case("off") {
+                Some(0)
+            } else if s == "1" || s.eq_ignore_ascii_case("on") {
+                Some(0b111)
+            } else {
+                s.parse::<u32>().ok().map(|b| b & 0b111)
+            }
+        }).unwrap_or(0)
+    });
+    resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
@@ -5396,6 +5441,10 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
+        if host_float_bits() & 1 != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5714,6 +5763,24 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
+        if host_float_bits() & 4 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, k1, k2, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+            {
+                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let raised = self.binary(35, v, lo);
+                return self.binary(36, raised, hi);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -5797,6 +5864,24 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
+        // check only the non-constant factor when one factor is a finite non-zero constant;
+        // for two dynamic operands fall through to the 2-compare baseline instead of emitting
+        // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
+        if host_float_bits() & 2 != 0 {
+            let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
+            let asked = if nonzero_normal(a) {
+                Some(b)
+            } else if nonzero_normal(b) {
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(asked) = asked {
+                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

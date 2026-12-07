@@ -738,6 +738,12 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     larp_gpu::on_alt_enter(alt_enter_switched);
+    #[cfg(windows)]
+    {
+        larp_gpu::on_presenter_message(Some(
+            crate::modules::gameinput::mouse::handle_window_message,
+        ));
+    }
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).

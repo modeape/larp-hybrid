@@ -1,8 +1,11 @@
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from unittest import mock
 
 import pr_groups
 
@@ -80,6 +83,27 @@ class GroupTests(unittest.TestCase):
         self.assertIsNone(pr_groups.render_neighbours(self.prs[3], self.prs, self.links))
 
 
+class RedirectedOutputTests(unittest.TestCase):
+    def test_report_redirected_to_a_file_is_utf8_whatever_the_code_page(self):
+        import os
+        import subprocess
+        import sys
+
+        # cell() itself puts U+200B after "@"; neither it nor the title is in cp1252.
+        title = "修复 @team"
+        prs = [pr(1, files=["a.rs", "b.rs"], title=title), pr(2, files=["a.rs", "b.rs"])]
+        # What Windows gives a redirected stdout by default, here on every platform.
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+        env.pop("PYTHONUTF8", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "prs.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(prs, f)
+            out = subprocess.run([sys.executable, pr_groups.__file__, "--from-json", path], capture_output=True, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
+        self.assertIn(pr_groups.cell(title), out.stdout.decode("utf-8"))
+
+
 class RenderTests(unittest.TestCase):
     def test_cells_cannot_mention_or_break_the_table(self):
         self.assertEqual(pr_groups.cell("a|b @team <x>"), "a\\|b @​team &lt;x>")
@@ -101,6 +125,22 @@ class RenderTests(unittest.TestCase):
             pr_groups.main(["--from-json", f.name])
         self.assertIn("## Group 1: 2 PRs", out.getvalue())
         self.assertIn("## Hub files", out.getvalue())
+
+
+class GhTests(unittest.TestCase):
+    def test_gh_text_is_utf8_whatever_the_code_page(self):
+        # UTF-8 bytes that cp1252, the usual Windows code page, cannot decode (0x8D).
+        title = "修复: façade → ok"
+        echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+        real_run, seen = subprocess.run, {}
+
+        def run(argv, **kwargs):
+            seen.update(kwargs)
+            return real_run([sys.executable, "-c", echo], **kwargs)
+
+        with mock.patch.object(pr_groups.subprocess, "run", run):
+            self.assertEqual(pr_groups.gh("api", "x", stdin=title), title)
+        self.assertEqual(seen.get("encoding"), "utf-8")
 
 
 if __name__ == "__main__":

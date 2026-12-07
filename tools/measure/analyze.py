@@ -93,10 +93,10 @@ def _finite_int(value) -> int | None:
 
 def read_text(path: Path) -> str:
     data = path.read_bytes()
-    if data.startswith(b"\xff\xfe"):
-        return data.decode("utf-16-le", errors="replace")
-    if data.startswith(b"\xfe\xff"):
-        return data.decode("utf-16-be", errors="replace")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        # "utf-16" takes the byte order from the mark and drops it; "utf-16-le" and "-be" keep it as U+FEFF,
+        # which json.loads refuses.
+        return data.decode("utf-16", errors="replace")
     if data.startswith(b"\xef\xbb\xbf"):
         return data.decode("utf-8-sig", errors="replace")
     try:

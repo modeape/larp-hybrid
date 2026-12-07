@@ -2,6 +2,8 @@
 <!-- Briefly explain what this PR fixes or improves and link any related issue(s), e.g. Fixes #123 -->
 
 ## Should This Land? (Required — see `AGENTS.md` §3)
+- **Linked issue & reproduction:** *(Fixes #... / Addresses #... — how did you reproduce the bug or profile the bottleneck on current `main`? Blind "fix X" / "optimize CPU" PRs without a repro or profiler trace will be parked/declined)*
+- **Why this is the simplest fix (no bloat):** *(Why is this needed, and why isn't it overengineered or solvable with a smaller targeted change?)*
 - **Project Goal (`goal:*`):** *(shader-compile-speed / pipeline-caching / stability-crashes / frame-pacing-perf / visual-accuracy / amd-linux-parity / input-audio-ux / security-ci)*
 - **Net cost:** *(approx. lines changed, any new hot-path work, or `unsafe`)*
 - **New `LARP_*` env vars / settings:** *(None — OR name each new flag and state the plan to make it default or remove it)*

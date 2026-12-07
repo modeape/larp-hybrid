@@ -233,10 +233,11 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
             let mut cursor = Cursor { data, pos: at };
             cursor.bits(LENGTH_BITS)? as usize
         };
-        // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
+        // The same rule as `read_frame_into`: a length that does not cover its
+        // own field is not a frame, and `0x7fff` is the end-of-packet sentinel.
+        // A zero length would never move `at`, so a damaged packet would loop
+        // here for good.
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
             return None;
         }
         at += bits;
@@ -2550,5 +2551,17 @@ mod tests {
         };
         assert!(!dec.resume(&bad));
         assert_eq!(dec.carry(), before);
+    }
+
+    #[test]
+    fn next_frame_stops_on_end_sentinel_before_start() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        data[0..4].copy_from_slice(&(3u32 << 26).to_be_bytes());
+        data[PACKET_BYTES..PACKET_BYTES + 4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
+        put_bits(&mut data, HEADER_BITS + 64, LENGTH_BITS, 40);
+
+        assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
+        assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
     }
 }
