@@ -944,14 +944,53 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
+/// At the end (`save_pipeline_cache_within`): waits up to `drain` for the
+/// writer's queue to be written, says the counts, and gives the blobs still
+/// queued (0: all written).
+pub(crate) fn end(drain: Duration) -> u64 {
+    let left = drained(|| COUNTS.queue.load(Relaxed), drain);
+    say("the end");
+    left
+}
+
+/// Waits until `queued` gives 0 or `drain` has passed; what it gives then.
+fn drained(queued: impl Fn() -> u64, drain: Duration) -> u64 {
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
+    loop {
+        let left = queued();
+        if left == 0 || began.elapsed() >= drain {
+            return left;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
-    say("the end");
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::drained;
+
+    #[test]
+    fn an_empty_queue_returns_at_once() {
+        let began = Instant::now();
+        assert_eq!(drained(|| 0, Duration::from_secs(10)), 0);
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_queue_that_empties_is_waited_for() {
+        let left = AtomicU64::new(3);
+        assert_eq!(drained(|| left.fetch_sub(1, Ordering::SeqCst).saturating_sub(1), Duration::from_secs(10)), 0);
+    }
+
+    #[test]
+    fn a_queue_still_full_at_the_deadline_gives_what_is_left() {
+        let began = Instant::now();
+        assert_eq!(drained(|| 7, Duration::from_millis(30)), 7);
+        assert!(began.elapsed() >= Duration::from_millis(30));
+    }
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the

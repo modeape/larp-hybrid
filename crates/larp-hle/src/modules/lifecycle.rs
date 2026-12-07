@@ -358,6 +358,21 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    let spawned = std::env::current_exe().and_then(|exe| {
+        let mut command = std::process::Command::new(exe);
+        command.args(&args);
+        spawn_after_us(command)
+    });
+    match spawned {
+        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
+        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    }
+}
+
+/// Starts `command`, a `larp` that waits (30 s at most,
+/// [`wait_for_previous`]) until this process has ended before it reads
+/// anything of the title's or the layer's.
+pub(crate) fn spawn_after_us(mut command: std::process::Command) -> std::io::Result<std::process::Child> {
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -372,18 +387,10 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
             DUPLICATE_SAME_ACCESS,
         )
     } != 0;
-    let spawned = std::env::current_exe().and_then(|exe| {
-        let mut command = std::process::Command::new(exe);
-        command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
-        command.spawn()
-    });
-    match spawned {
-        Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
-        Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    if duplicated {
+        command.env(RELAUNCHED_FROM, (me as usize).to_string());
     }
+    command.spawn()
 }
 
 /// In a relaunched `larp`: waits (30 s at most) for the process it

@@ -1010,12 +1010,157 @@ pub(crate) fn prepare_host() {
     blobs::prepare_host();
 }
 
-/// At the end of a run: the pipelines' blobs still queued are written
-/// (`blobs::end`), and the title's creations the lists on disk lack
-/// (`created::save`).
+/// At the end of a run: the title's creations the lists on disk lack
+/// (`created::save`), and the pipelines' blobs still queued (`blobs::end`,
+/// up to 2 s).
 pub fn save_pipeline_cache() {
-    blobs::end();
-    blobs::save_created();
+    save_pipeline_cache_within(std::time::Duration::from_secs(2));
+}
+
+/// [`save_pipeline_cache`] with the queued blobs given at most `blob_drain`.
+///
+/// Once a run ([`SaveGate`]): every exit path calls it (the window's close,
+/// F10 Restart once the new run has started, the title's exit and its
+/// termination, a console's control event). A caller that finds a save
+/// running waits for it for its own `blob_drain` and a few seconds more, no
+/// longer: a console's close (`CTRL_CLOSE_EVENT`) leaves the process about
+/// five seconds.
+///
+/// The lists are written first, then the blobs are drained: lists torn by
+/// the process ending are read up to their last whole record
+/// (`created.rs`), and a creation listed without its blob is compiled again
+/// at the next start, while a blob written for a creation no list names is
+/// never asked for. Said at info when done, with the time it took and the
+/// blobs left unwritten (a warning if any), so a log that lacks the line
+/// shows a save the process did not live to finish.
+pub fn save_pipeline_cache_within(blob_drain: std::time::Duration) {
+    static SAVE: SaveGate = SaveGate::new();
+    let waited = SAVE.run(blob_drain + LISTS_ALLOW, || {
+        let began = std::time::Instant::now();
+        blobs::save_created();
+        let left = blobs::end(blob_drain);
+        let ms = began.elapsed().as_millis() as u64;
+        if left == 0 {
+            tracing::info!(ms, "pipelines: compiled pipelines and the creations list kept for the next run");
+        } else {
+            tracing::warn!(
+                ms,
+                left,
+                "pipelines: the creations list kept for the next run; compiled pipelines still queued when the save's \
+                 time ran out are not, and are compiled again"
+            );
+        }
+    });
+    if waited == Gate::StillSaving {
+        tracing::warn!("pipelines: another exit path's save is still running; this one did not wait for it");
+    }
+}
+
+/// What a caller of [`save_pipeline_cache_within`] that finds a save
+/// running gives the lists beyond its own blob drain.
+const LISTS_ALLOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// One save a run, whichever caller comes first.
+struct SaveGate(std::sync::atomic::AtomicU8);
+
+/// What [`SaveGate::run`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// The save ran in this call.
+    Ran,
+    /// Another call's save is done (it ran before, or finished while this
+    /// one waited).
+    Done,
+    /// Another call's save was still running when this one stopped waiting.
+    StillSaving,
+}
+
+impl SaveGate {
+    const IDLE: u8 = 0;
+    const SAVING: u8 = 1;
+    const DONE: u8 = 2;
+
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::IDLE))
+    }
+
+    /// Runs `save` if no call has; else waits up to `wait` for the call
+    /// that does.
+    fn run(&self, wait: std::time::Duration, save: impl FnOnce()) -> Gate {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        if self.0.compare_exchange(Self::IDLE, Self::SAVING, AcqRel, Acquire).is_ok() {
+            save();
+            self.0.store(Self::DONE, Release);
+            return Gate::Ran;
+        }
+        let began = std::time::Instant::now();
+        while self.0.load(Acquire) == Self::SAVING {
+            if began.elapsed() >= wait {
+                return Gate::StillSaving;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Gate::Done
+    }
+}
+
+#[cfg(test)]
+mod save_gate_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    use super::{Gate, SaveGate};
+
+    #[test]
+    fn two_calls_save_once() {
+        let gate = SaveGate::new();
+        let saves = AtomicU32::new(0);
+        let save = || {
+            saves.fetch_add(1, Ordering::SeqCst);
+        };
+        assert_eq!(gate.run(Duration::ZERO, save), Gate::Ran);
+        assert_eq!(gate.run(Duration::ZERO, save), Gate::Done);
+        assert_eq!(saves.load(Ordering::SeqCst), 1);
+    }
+
+    /// A save on another thread that holds the gate until `release`.
+    fn running(gate: &Arc<SaveGate>) -> (Arc<Barrier>, std::thread::JoinHandle<Gate>) {
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (g, s, r) = (gate.clone(), started.clone(), release.clone());
+        let saver = std::thread::spawn(move || {
+            g.run(Duration::ZERO, || {
+                s.wait();
+                r.wait();
+            })
+        });
+        started.wait();
+        (release, saver)
+    }
+
+    #[test]
+    fn a_caller_finding_a_save_running_stops_waiting_at_its_limit() {
+        let gate = Arc::new(SaveGate::new());
+        let (release, saver) = running(&gate);
+        assert_eq!(gate.run(Duration::from_millis(20), || panic!("a second save")), Gate::StillSaving);
+        release.wait();
+        assert_eq!(saver.join().unwrap(), Gate::Ran);
+    }
+
+    #[test]
+    fn a_caller_finding_a_save_running_waits_for_it_to_finish() {
+        let gate = Arc::new(SaveGate::new());
+        let (release, saver) = running(&gate);
+        let waiter = {
+            let g = gate.clone();
+            std::thread::spawn(move || g.run(Duration::from_secs(10), || panic!("a second save")))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        release.wait();
+        assert_eq!(saver.join().unwrap(), Gate::Ran);
+        assert_eq!(waiter.join().unwrap(), Gate::Done);
+    }
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

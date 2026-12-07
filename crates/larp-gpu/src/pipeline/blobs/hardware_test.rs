@@ -243,7 +243,7 @@ fn native_windows_compute_blob_dispatch() {
         "cold readback"
     );
     drop(cold);
-    end();
+    end(std::time::Duration::from_secs(2));
     let entry = path_of(store.entries.as_ref().unwrap(), &name);
     assert!(
         entry.is_file(),

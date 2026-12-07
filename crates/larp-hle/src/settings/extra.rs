@@ -482,7 +482,8 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 
 /// Starts larp again with the same command line and ends this run. The
 /// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
+/// run reads that file again. False if the new run could not be started:
+/// this run goes on, and nothing of its end (the pipelines' save) is done.
 pub(super) fn restart() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
@@ -490,10 +491,15 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
+    // The new run waits for this one to end (30 s at most) before it
+    // reads anything, so the compiled host pipelines are kept after it has
+    // started and before this run ends, with more time for the queued ones
+    // than an exit under a console's deadline has.
+    match crate::modules::lifecycle::spawn_after_us(cmd) {
         Ok(_) => {
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
+            larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_secs(20));
             std::process::exit(0);
         }
         Err(e) => {
