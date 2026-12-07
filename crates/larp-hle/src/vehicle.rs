@@ -273,7 +273,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the vehicle camera auto-center hook (vehicle)");
     };
     // SAFETY: the after stub's return-address slot on the stack.
     unsafe { *slot = ret };

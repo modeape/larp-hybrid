@@ -71,9 +71,12 @@ unsafe fn put<T>(at: usize, value: T) {
 }
 
 /// The layer could not give a texture or an item what the title reads:
-/// said, then the process stops.
+/// said in the log and the crash log (`abort` runs no handler that writes
+/// it), then the process stops.
 fn stop(what: &str, why: &str) -> ! {
-    tracing::error!("copies back: {what}: {why}; stopping");
+    let text = format!("copies back: {what}: {why}; stopping");
+    tracing::error!("{text}");
+    larp_loader::log_crash(&format!("larp: {text}"));
     std::process::abort()
 }
 
