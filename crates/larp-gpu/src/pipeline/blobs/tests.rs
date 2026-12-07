@@ -142,20 +142,31 @@ fn entry(store: &Store) -> PathBuf {
     path_of(store.entries.as_deref().unwrap(), PSO)
 }
 
+/// How long the writer may take to finish a store's entries before the
+/// test calls it hung. Only a guard against a hang: the writer is one
+/// thread below normal priority behind every test's entries, which a
+/// loaded runner has taken more than 5 s to reach, so no test asserts how
+/// soon an entry is written.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+/// Waits until the writer has finished with every entry `store` gave it
+/// (it takes each off `store.pending` once written, or once its write
+/// failed), then asserts that the entry on disk is `blob`.
 fn await_persistence(store: &Store, blob: &[u8]) {
     let path = entry(store);
-    let bytes = [header(blob).as_slice(), blob].concat();
     let began = Instant::now();
-    loop {
-        if fs::read(&path).is_ok_and(|actual| actual == bytes) {
-            break;
-        }
+    while !store.pending.lock().unwrap().is_empty() {
         assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "entry did not reach disk: {path:?}"
+            began.elapsed() < HANG_GUARD,
+            "the writer still had {path:?} after {HANG_GUARD:?}"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    let bytes = [header(blob).as_slice(), blob].concat();
+    assert!(
+        fs::read(&path).is_ok_and(|actual| actual == bytes),
+        "entry did not reach disk: {path:?}"
+    );
 }
 
 #[test]

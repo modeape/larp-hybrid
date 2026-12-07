@@ -237,6 +237,12 @@ impl OnList {
     }
 }
 
+/// Discards any recorded marks on a list that is skipped without submission,
+/// so `landed` does not read stale or unpopulated GPU timestamps for it.
+pub(crate) fn discard(list: &HostList) {
+    list.zones.reset();
+}
+
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
