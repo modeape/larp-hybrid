@@ -8433,7 +8433,9 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
+            let mut k = 0;
+            while k < count {
+                let n = (count - k).min(4);
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
@@ -8441,7 +8443,7 @@ impl<'a> Lower<'a> {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     b,
@@ -8451,9 +8453,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
+                for j in 0..n {
+                    let x = self.s.m.extract(b, r, j);
+                    let x = self.as_int(x);
+                    raw.push((x, zero));
+                }
+                k += n;
             }
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
@@ -8477,14 +8482,16 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
-            for k in 0..count {
+            let mut k = 0;
+            while k < count {
+                let n = (count - k).min(4);
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
                 let a = match shift {
                     Some(shift) => self.shifted(a, shift),
                     None => a,
                 };
-                let mask = self.s.m.i8(1);
+                let mask = self.s.m.i8((1u8 << n) - 1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
                     c,
@@ -8494,9 +8501,12 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, a, u, mask, al],
                 );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                for j in 0..n {
+                    let x = self.s.m.extract(c, r, j);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + (k + j) as u8), x, None);
+                }
+                k += n;
             }
             return Ok(());
         }
@@ -8512,29 +8522,36 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
-                        let byte = base + 4 * k;
-                        let row = match rows.get(&(byte >> 4)) {
-                            Some(&r) => r,
-                            None => {
-                                let r = self.constants_row(h, at, byte >> 4);
-                                rows.insert(byte >> 4, r);
-                                r
-                            }
-                        };
-                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+            if let Some(base) = constant {
+                let mut rows: HashMap<u32, V> = HashMap::new();
+                for k in 0..count {
+                    let byte = base + 4 * k;
+                    let row = match rows.get(&(byte >> 4)) {
+                        Some(&r) => r,
+                        None => {
+                            let r = self.constants_row(h, at, byte >> 4);
+                            rows.insert(byte >> 4, r);
+                            r
+                        }
+                    };
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+            } else {
+                let mut k = 0;
+                while k < count {
+                    let n = (count - k).min(4);
+                    let off = self.s.m.i32(4 * k);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let r = self.constants_dwords(h, at, a, n);
+                    for j in 0..n {
+                        let x = self.s.m.extract(c, r, j);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + (k + j) as u8), x, None);
                     }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
-                    }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                    k += n;
+                }
             }
             return Ok(());
         }
@@ -9746,23 +9763,30 @@ impl<'a> Lower<'a> {
     /// as a constant buffer's rows are read) of the constants at byte `at`
     /// of raw buffer `h` ([`Self::table_constants`]).
     fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+        let r = self.constants_dwords(h, at, a, 1);
+        let x = self.s.m.extract(self.cur, r, 0);
+        self.as_int(x)
+    }
+
+    /// `n` (`1..=4`) consecutive dwords starting at computed byte `a` (taken
+    /// down to a dword's start, as a constant buffer's rows are read) of the
+    /// constants at byte `at` of raw buffer `h` ([`Self::table_constants`]).
+    fn constants_dwords(&mut self, h: V, at: V, a: V, n: u32) -> V {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
         let byte = self.s.m.bin(c, Bin::Add, at, a);
         let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
+        let mask = self.s.m.i8((1u8 << n) - 1);
         let align = self.s.m.i32(4);
-        let r = self.s.op(
+        self.s.op(
             c,
             "rawBufferLoad.f32",
             Attr::ReadOnly,
             self.s.t.res_ret,
             139,
             &[h, byte, iu, mask, align],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        )
     }
 
     /// A read of the table's constant view `src` names, for
