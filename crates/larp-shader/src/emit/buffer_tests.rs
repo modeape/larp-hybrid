@@ -1120,6 +1120,182 @@ mod gpu {
         assert!(all_uniform(&handles), "{handles:?}");
     }
 
+    /// A scalar `s_cbranch_scc0` on a uniform root constant inside an outer per-lane skip
+    /// resolves to one wave-wide descriptor at its join without widening the outer skip or
+    /// marking the handle non-uniform (across one-wave compute, multi-wave compute, and mesh).
+    #[test]
+    fn a_scalar_branch_inside_an_outer_per_lane_skip_stays_uniform_without_widening() {
+        let mut cs_body = Vec::new();
+        cs_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        cs_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            // s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        cs_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        cs_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        cs_body.push(s_or_exec(20));
+
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&cs_body, threads, false, true);
+            assert_eq!(widened, 0, "{threads} threads: {handles:?}");
+            assert!(all_uniform(&handles), "{threads} threads: {handles:?}");
+        }
+
+        let mut ms_body = Vec::new();
+        ms_body.extend_from_slice(&s_load_dwordx4(16, 8));
+        ms_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            // s_cmp_eq_u32 s8, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ms_body.extend_from_slice(&s_load_dwordx4(16, 8));
+        ms_body.extend_from_slice(&buffer_store_dword(0, 16, 4));
+        ms_body.push(s_or_exec(20));
+        let ms_handles = mesh_handles_of(&ms_body);
+        assert!(all_uniform(&ms_handles), "{ms_handles:?}");
+
+        // Also test a `v_readfirstlane_b32` scalar test with an unrelated inner per-lane skip
+        // inside the taken arm before the descriptor join.
+        let mut rf_body = Vec::new();
+        rf_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        rf_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(12),
+            // v_readfirstlane_b32 s16, v0; s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +7
+            0x7E00_0000 | 16 << 17 | 0x02 << 9 | u32::from(vgpr(0)),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 7,
+            // inner unrelated per-lane skip that rejoins before the outer scalar join
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(1),
+            vop1(0x001, 2, 129),
+            s_or_exec(21),
+        ]);
+        rf_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        rf_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        rf_body.push(s_or_exec(20));
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&rf_body, threads, false, true);
+            assert_eq!(widened, 0, "readfirstlane {threads} threads: {handles:?}");
+            assert!(all_uniform(&handles), "readfirstlane {threads} threads: {handles:?}");
+        }
+
+        // Also test a ballot-popcount scalar branch (`s_bcnt1_i32_b32 s16, vcc_lo; s_cmp_eq_u32 s16, 0`)
+        // inside an outer per-lane skip (`WaveActiveCountBits` uniform fast-path).
+        let mut ballot_body = Vec::new();
+        ballot_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        ballot_body.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(8),
+            v_cmp_eq_v0(0),
+            // s_bcnt1_i32_b32 s16, vcc_lo; s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +2
+            0xBE80_0000 | 16 << 16 | 0x0F << 8 | VCC_LO,
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ballot_body.extend_from_slice(&s_load_dwordx4(12, 4));
+        ballot_body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        ballot_body.push(s_or_exec(20));
+        for threads in [32, 128] {
+            let (handles, widened) = translated(&ballot_body, threads, false, true);
+            assert_eq!(widened, 0, "ballot {threads} threads: {handles:?}");
+            assert!(all_uniform(&handles), "ballot {threads} threads: {handles:?}");
+        }
+    }
+
+    /// Soundness guard: if an `s_cbranch_scc0` inside an outer per-lane skip tests an SGPR that
+    /// escaped from an earlier per-lane skip (`s16`), lanes can disagree on SCC at that branch,
+    /// so its descriptor join must NOT be treated as wave-uniform.
+    #[test]
+    fn a_branch_on_an_escaping_per_lane_scalar_is_not_mistaken_for_a_uniform_join() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&s_load_dwordx4(12, 4));
+        body.extend([
+            s_mov_b32(16, 128),
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(1),
+            s_mov_b32(16, 129),
+            s_or_exec(20),
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(6),
+            // s_cmp_eq_u32 s16, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8 | 16,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        body.extend_from_slice(&s_load_dwordx4(12, 4));
+        body.extend_from_slice(&buffer_store_dword(0, 12, 4));
+        body.push(s_or_exec(21));
+
+        let (handles_1w, widened_1w) = translated(&body, 32, false, true);
+        assert!(widened_1w >= 1, "expected widening on 1-wave CS: {handles_1w:?}");
+        assert!(all_uniform(&handles_1w), "{handles_1w:?}");
+
+        let (handles_4w, widened_4w) = translated(&body, 128, false, true);
+        assert_eq!(widened_4w, 0, "{handles_4w:?}");
+        assert!(
+            handles_4w.iter().any(|&(_, nonuniform)| nonuniform),
+            "expected non-uniform handle on multi-wave CS: {handles_4w:?}"
+        );
+    }
+
+    /// Several independent per-lane descriptor joins in one compute shader gather all split-join
+    /// predecessors in a single lowering scan and widen together in one `widen` iteration.
+    #[test]
+    fn multiple_sequential_per_lane_descriptor_joins_widen_in_a_single_pass() {
+        let mut body = Vec::new();
+        for k in 0..4u32 {
+            body.extend([v_cmp_eq_v0(k), s_and_saveexec_vcc(20), s_cbranch_execz(2)]);
+            body.extend_from_slice(&s_load_dwordx4(8, 4));
+            body.push(s_or_exec(20));
+            body.extend_from_slice(&buffer_store_dword(0, 8, (4 * (k + 1)) as u16));
+        }
+        super::super::WIDEN_PASSES.set(0);
+        let (handles, widened) = handles_of(&body);
+        assert_eq!(widened, 4, "{handles:?}");
+        assert_eq!(super::super::WIDEN_PASSES.get(), 1, "expected 1 widened pass");
+        assert!(all_uniform(&handles), "{handles:?}");
+    }
+
+    /// A one-wave compute program that both joins a descriptor across a per-lane skip and needs
+    /// `threading::constant_edges` to separate an unsupported SGPR on a mutually exclusive path
+    /// widens cleanly on the threaded form without falling back to non-uniform handles.
+    #[test]
+    fn a_per_lane_descriptor_join_widens_cleanly_after_constant_edge_threading() {
+        let mut body = per_lane_skip();
+        body.extend([
+            // v6 = 0; v7 = 0
+            vop1(0x001, 6, 128),
+            vop1(0x001, 7, 128),
+            // s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +2
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+            // taken arm: v6 = 1; v7 = s30 (unsupported hardware SGPR unless threaded away)
+            vop1(0x001, 6, 129),
+            vop1(0x001, 7, sgpr(30)),
+            // join: if (v6 == 0) v0 = v7
+            0x7C00_0000 | 0xC2 << 17 | 6 << 9 | 128,
+            s_and_saveexec_vcc(22),
+            s_cbranch_execz(1),
+            vop1(0x001, 0, vgpr(7)),
+            s_or_exec(22),
+        ]);
+        let (handles, widened) = handles_of(&body);
+        assert_eq!(widened, 1, "{handles:?}");
+        assert!(all_uniform(&handles), "{handles:?}");
+    }
+
     /// A one-group console compute program of 32 threads (wave32) with two raw buffer views in
     /// its table, at table bytes 0 and 32 (`s4` the table, `s0..s3` root constants): `s[8:11]`
     /// holds the first view's descriptor, then `body` runs. Translated as `emit` does, and
