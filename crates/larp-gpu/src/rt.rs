@@ -841,6 +841,10 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// A rehydrate's: the [`fingerprint`] of what its build read. `None` for any other (a
+    /// build, an update or a copy at its name replaces the record, so a structure the title
+    /// changed after its rehydrate has none).
+    rehydrated: Option<[u8; 32]>,
 }
 
 impl Structure {
@@ -2045,6 +2049,9 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// A rehydrate's, with [`reuse_rehydrates`] on: the [`fingerprint`] of what its build
+    /// reads.
+    fingerprint: Option<[u8; 32]>,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2178,6 +2185,80 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
+/// Rehydrates not built because the structure standing at their destination was built from
+/// the same bytes ([`rehydrated`]), since the last report.
+static REUSED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_RT_REUSE_REHYDRATES=1`: a rehydrate whose inputs match, byte for byte, those of the
+/// structure a rehydrate left standing at the same destination is not built again. Off by
+/// default.
+fn reuse_rehydrates() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_RT_REUSE_REHYDRATES"))
+}
+
+/// Whether a rehydrate at `dest` may stand on the structure there: not when a job of the same
+/// call already goes to `dest` (the map is brought up to date only when the call's jobs are
+/// recorded, so it still shows what stood before that job), and only when the structure
+/// standing there is a rehydrate's of the same `fingerprint`.
+fn may_reuse(queued: &[Job], dest: u64, fingerprint: Option<[u8; 32]>, standing: Option<[u8; 32]>) -> bool {
+    fingerprint.is_some() && standing == fingerprint && !queued.iter().any(|j| j.dest == dest)
+}
+
+/// A digest of everything a bottom level's build reads: its level, flags and count, each
+/// geometry's description (its index and vertex formats, counts and flags; not the host
+/// addresses, which name copies), the transforms as read at the call, the packed indices and
+/// quantised positions it decodes (with where it reads them: a copy made again misses, and is
+/// built), and the title's bytes of every range its geometries' copies
+/// hold (`read`: the title address and length of each, read with `read_bytes`). `None` when a
+/// range cannot be read: the job is built.
+fn fingerprint(job: &Job, read: &[(u64, u64)], mut read_bytes: impl FnMut(u64, &mut [u8]) -> bool) -> Option<[u8; 32]> {
+    let mut h = blake3::Hasher::new();
+    h.update(&[u8::from(job.top)]);
+    h.update(&job.flags.to_le_bytes());
+    h.update(&job.count.to_le_bytes());
+    for g in &job.geometries {
+        h.update(&g.Type.0.to_le_bytes());
+        h.update(&g.Flags.0.to_le_bytes());
+        if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+            // SAFETY: a triangle description.
+            let t = unsafe { &g.Anonymous.Triangles };
+            for v in [t.IndexFormat.0 as u32, t.VertexFormat.0 as u32, t.IndexCount, t.VertexCount] {
+                h.update(&v.to_le_bytes());
+            }
+            h.update(&t.VertexBuffer.StrideInBytes.to_le_bytes());
+        }
+    }
+    for (g, at, bytes) in &job.transforms {
+        h.update(&(*g as u64).to_le_bytes());
+        h.update(&at.to_le_bytes());
+        for w in bytes {
+            h.update(&w.to_le_bytes());
+        }
+    }
+    for (g, (a, b), n, swap) in &job.decodes {
+        for v in [*g as u64, *a, *b, u64::from(*n), u64::from(*swap)] {
+            h.update(&v.to_le_bytes());
+        }
+    }
+    for (g, (a, b), n, stride) in &job.positions {
+        for v in [*g as u64, *a, *b, u64::from(*n), u64::from(*stride)] {
+            h.update(&v.to_le_bytes());
+        }
+    }
+    let mut bytes = Vec::new();
+    for &(at, len) in read {
+        h.update(&at.to_le_bytes());
+        h.update(&len.to_le_bytes());
+        bytes.resize(usize::try_from(len).ok()?, 0);
+        if !read_bytes(at, &mut bytes) {
+            return None;
+        }
+        h.update(&bytes);
+    }
+    Some(*h.finalize().as_bytes())
+}
+
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
@@ -2195,11 +2276,30 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    let reuse = reuse_rehydrates();
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
+        let before = COPIES.with(|c| c.borrow().len());
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            if reuse && !job.top {
+                // The title rehydrates the same blob again where its structure stands: when
+                // every byte the build would read is what the standing one was built from,
+                // that structure is the build's result already, and nothing is built.
+                let read = COPIES.with(|c| c.borrow()[before..].iter().map(|(_, at, len)| (*at, *len)).collect::<Vec<_>>());
+                job.fingerprint = fingerprint(&job, &read, |at, bytes| crate::host::read_title(at as *const u8, bytes));
+                let standing = map_read()
+                    .as_ref()
+                    .and_then(|m| m.get(&dest))
+                    .filter(|s| s.lease.is_some() && !s.top)
+                    .and_then(|s| s.rehydrated);
+                if may_reuse(&jobs, dest, job.fingerprint, standing) {
+                    REUSED.fetch_add(1, Ordering::Relaxed);
+                    COPIES.with(|c| c.borrow_mut().truncate(before));
+                    continue;
+                }
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2354,6 +2454,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                rehydrated: None,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2404,6 +2505,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         span: None,
         scratch: None,
         posts: Vec::new(),
+        fingerprint: None,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3343,6 +3445,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    rehydrated: job.fingerprint,
                 },
             );
             descs.push((
@@ -4783,6 +4886,14 @@ pub(crate) fn report(frames: f64) {
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
     let per = |i: usize| c[i] as f64 / frames;
     let tier = TIER.load(Ordering::Relaxed);
+    let reused = REUSED.swap(0, Ordering::Relaxed);
+    if reuse_rehydrates() {
+        tracing::debug!(
+            "  host ray tracing, LARP_RT_REUSE_REHYDRATES: rehydrates not built again (the structure standing at their \
+             destination was built from the same bytes) per frame {:.2}",
+            reused as f64 / frames
+        );
+    }
     let Some(ready) = made() else {
         tracing::debug!(
             "  host ray tracing: not running (builder hooked {}, tier {}.{}); prebuilds answered by the console \
@@ -5188,5 +5299,96 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    fn job() -> Job {
+        Job {
+            dest: 0x1000,
+            top: false,
+            flags: 0x1,
+            count: 1,
+            geometries: Vec::new(),
+            decodes: Vec::new(),
+            positions: Vec::new(),
+            transforms: vec![(0, 0x2000, [7; 12])],
+            instances: None,
+            array: None,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            block: None,
+            span: None,
+            scratch: None,
+            posts: Vec::new(),
+            fingerprint: None,
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        }
+    }
+
+    /// Title memory of the test: `fill` at every byte.
+    fn memory(fill: u8) -> impl FnMut(u64, &mut [u8]) -> bool {
+        move |_, bytes| {
+            bytes.fill(fill);
+            true
+        }
+    }
+
+    #[test]
+    fn the_same_bytes_give_the_same_fingerprint() {
+        let read = [(0x3000, 64), (0x4000, 12)];
+        assert_eq!(fingerprint(&job(), &read, memory(1)), fingerprint(&job(), &read, memory(1)));
+        assert!(fingerprint(&job(), &read, memory(1)).is_some());
+    }
+
+    #[test]
+    fn changed_vertices_give_another_fingerprint() {
+        let read = [(0x3000, 64)];
+        assert_ne!(fingerprint(&job(), &read, memory(1)), fingerprint(&job(), &read, memory(2)));
+    }
+
+    #[test]
+    fn another_range_or_transform_or_flag_gives_another_fingerprint() {
+        let base = fingerprint(&job(), &[(0x3000, 64)], memory(1));
+        assert_ne!(base, fingerprint(&job(), &[(0x3040, 64)], memory(1)));
+        assert_ne!(base, fingerprint(&job(), &[(0x3000, 63)], memory(1)));
+        let mut moved = job();
+        moved.transforms[0].2[0] = 8;
+        assert_ne!(base, fingerprint(&moved, &[(0x3000, 64)], memory(1)));
+        let mut flags = job();
+        flags.flags = 0x2;
+        assert_ne!(base, fingerprint(&flags, &[(0x3000, 64)], memory(1)));
+    }
+
+    #[test]
+    fn an_unreadable_range_gives_none_and_the_job_is_built() {
+        assert_eq!(fingerprint(&job(), &[(0x3000, 64)], |_, _| false), None);
+    }
+
+    #[test]
+    fn a_rehydrate_stands_on_a_structure_of_the_same_fingerprint() {
+        let (a, b) = (Some([1; 32]), Some([2; 32]));
+        assert!(may_reuse(&[], 0x1000, a, a));
+        assert!(!may_reuse(&[], 0x1000, a, b));
+        assert!(!may_reuse(&[], 0x1000, a, None));
+        assert!(!may_reuse(&[], 0x1000, None, None));
+    }
+
+    #[test]
+    fn a_second_rehydrate_to_the_same_destination_in_one_call_is_built() {
+        // The call's first job to 0x1000 (other bytes) is queued; the map still shows the
+        // structure of the bytes the second job asks for, which the first will replace.
+        let a = Some([1; 32]);
+        let mut first = job();
+        first.dest = 0x1000;
+        assert!(!may_reuse(&[first], 0x1000, a, a));
+        let mut elsewhere = job();
+        elsewhere.dest = 0x2000;
+        assert!(may_reuse(&[elsewhere], 0x1000, a, a));
     }
 }
