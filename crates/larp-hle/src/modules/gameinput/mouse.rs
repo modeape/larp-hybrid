@@ -69,6 +69,65 @@ pub fn is_hybrid() -> bool {
     controls_mode() == ControlsMode::Hybrid
 }
 
+/// `LARP_LIVE_RIGHT_STICK=1` (opt-in, off by default): keeps mouse motion live
+/// on the virtual pad's right stick even while `LARP_MOUSE_CAMERA=direct` is
+/// active, so minigames that read the right stick directly (e.g. car hotwiring)
+/// work without holding a modifier key while `mousehook::look_returned` replaces
+/// the camera's own `LookInputBlock` deltas with pure 1:1 mouse.
+pub fn live_right_stick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_LIVE_RIGHT_STICK"))
+}
+
+/// `LARP_SCROLL_SCOPE_ZOOM=1` (opt-in, off by default): while aiming on foot
+/// (`LT`/RMB held, outside vehicles and radial wheels), scroll wheel up/down
+/// sends D-Pad Up/Down (scope zoom) instead of D-Pad Left/Right.
+fn scroll_scope_zoom() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SCROLL_SCOPE_ZOOM"))
+}
+
+fn wheel_button_for(wheel: i32, scope_zoom: bool) -> u32 {
+    if wheel > 0 {
+        if scope_zoom { UP } else { LEFT }
+    } else if wheel < 0 {
+        if scope_zoom { DOWN } else { RIGHT }
+    } else {
+        0
+    }
+}
+
+fn trigger_for_seat(
+    keys: &[KeyState],
+    mb: u32,
+    vk: u8,
+    hard_bit: u32,
+    hard_vk: u8,
+    flying: bool,
+    flight: &FlightBinds,
+) -> f32 {
+    if bound_vk_held(keys, mb, vk) {
+        1.0
+    } else if !is_mouse_vk(vk) && !(flying && flight.claims(hard_vk)) && (mb & hard_bit) != 0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
+    let axis = |vk: u8| {
+        if flying && flight.claims(vk) {
+            0.0
+        } else if key_held(keys, vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
@@ -2778,28 +2837,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
-
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
-    // is not itself bound to a mouse button, so rebinding a trigger frees
-    // the mouse button it used to own.
-    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
-        if bound_vk_held(keys, mb, vk) {
-            1.0
-        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
+    // is not itself bound to a mouse button and, in an aircraft, while no
+    // flight binding (e.g. `flight_fire = Mouse1`) claims that mouse button.
+    let mut left_trigger = trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+    let mut right_trigger = trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+
+    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let scope_zoom = scroll_scope_zoom() && !driving && !flying && !wheel_open && left_trigger > 0.5;
+    buttons |= wheel_button_for(wheel, scope_zoom);
+
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     let mut left_x = on(cfg.move_right) - on(cfg.move_left);
     if driving {
@@ -2883,7 +2931,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
-    } else if !rs_mouse_held && crate::mousehook::camera_live() {
+    } else if !rs_mouse_held && !live_right_stick() && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
@@ -2894,8 +2942,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    // Skip keys claimed by aircraft flight bindings while in the pilot seat.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -3822,5 +3871,42 @@ mod tests {
         crate::settings::set_menu_open_for_test(false);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
+    }
+
+    #[test]
+    fn wheel_scroll_switches_to_dpad_up_down_when_scope_zoom_active() {
+        assert_eq!(wheel_button_for(1, false), LEFT);
+        assert_eq!(wheel_button_for(-1, false), RIGHT);
+        assert_eq!(wheel_button_for(0, false), 0);
+        assert_eq!(wheel_button_for(1, true), UP);
+        assert_eq!(wheel_button_for(-1, true), DOWN);
+        assert_eq!(wheel_button_for(0, true), 0);
+    }
+
+    #[test]
+    fn flight_mouse_fire_and_ijkl_do_not_bleed_into_throttle_or_camera() {
+        let map = parse_ini_text(
+            "flight_throttle_up = W\n\
+             flight_throttle_down = S\n\
+             flight_pitch_down = I\n\
+             flight_pitch_up = K\n\
+             flight_roll_left = A, J\n\
+             flight_roll_right = D, L\n\
+             flight_fire = SPACE, MOUSE1\n",
+        );
+        let cfg = build_bindings(&map);
+
+        // On foot: LMB still drives hard RT trigger; while flying with flight_fire=MOUSE1 it does not.
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
+        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
+        // RMB unclaimed by flight still behaves as before.
+        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
+
+        // I/J/K/L drive the right-stick fallback on foot, but never while claimed by flight keys.
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
     }
 }

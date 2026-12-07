@@ -215,8 +215,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
-    let hybrid = mouse::is_hybrid();
-    if dx == 0 && dy == 0 && !hybrid {
+    let replace_stick_look = mouse::is_hybrid() || mouse::live_right_stick();
+    if dx == 0 && dy == 0 && !replace_stick_look {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -244,10 +244,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
-            if hybrid {
-                // Replace the external pad's stick camera delta with pure 1:1 mouse
-                // so the camera never double-turns while the pad's right stick stays
-                // live for hotwiring and other right-stick minigames.
+            if replace_stick_look {
+                // Replace the virtual pad's stick camera delta with pure 1:1 mouse
+                // so the camera never double-turns while the right stick stays live
+                // for hotwiring and other right-stick minigames.
                 heading_ptr.write_unaligned(dh);
                 pitch_ptr.write_unaligned(dp);
             } else {
