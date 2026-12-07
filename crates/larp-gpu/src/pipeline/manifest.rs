@@ -365,7 +365,7 @@ struct Parts {
     /// pipeline and every other compiled part.
     exe: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
-    /// and the package version are in [`Parts::exe`].
+    /// are in [`Parts::exe`].
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
@@ -441,7 +441,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 
 /// The settings a translation runs with, as the shader cache's identity
 /// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`larp_shader::sources`), its own source, the package version,
+/// sources (`larp_shader::sources`), its own source,
 /// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
@@ -451,7 +451,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file and the package version are in the executable's hash
+/// file are in the executable's hash
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {

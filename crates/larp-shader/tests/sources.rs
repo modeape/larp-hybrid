@@ -1,6 +1,7 @@
 //! `larp_shader::sources` (part of what identifies the translator, and so
 //! of every kept translation's key) holds every source of the crate but the
-//! data entries of the rules by hash, each exactly once.
+//! data entries of the rules by hash and the files only tests compile, each
+//! exactly once.
 //!
 //! Here, not in `src/`: `lib.rs` is among the sources, and a test added to
 //! it would change the key of every kept translation.
@@ -11,6 +12,29 @@ use std::path::{Path, PathBuf};
 /// `emit/sites/table.rs`): each program's key takes its own entries, not
 /// the translator's.
 const DATA_ENTRIES: &str = "// The entries of ";
+
+/// Whether `name` (relative to `src`, `/`-separated) is a module its parent
+/// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
+/// Such a file is never compiled into the translator, so editing it must not
+/// change every kept translation's key. Nothing else is exempt: a file the
+/// translator compiles, `#[cfg(test)]` blocks inside it included, stays listed.
+fn test_only(src: &Path, name: &str) -> bool {
+    let path = Path::new(name);
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
+    let dir = path.parent().unwrap_or(Path::new(""));
+    // The parent module: `dir/mod.rs`, or `dir.rs` beside the folder, or
+    // `lib.rs` for a file at the top.
+    let parents = if dir.as_os_str().is_empty() {
+        vec![src.join("lib.rs")]
+    } else {
+        vec![src.join(dir).join("mod.rs"), src.join(dir.with_extension("rs"))]
+    };
+    let decl = format!("#[cfg(test)]\nmod {stem};");
+    parents
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .any(|t| t.replace("\r\n", "\n").lines().map(str::trim).collect::<Vec<_>>().join("\n").contains(&decl))
+}
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -49,6 +73,11 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 !listed,
                 "{name}: data entries are not the translator's sources"
             );
+        } else if test_only(&src, &name) {
+            assert!(
+                !listed,
+                "{name}: only tests compile it; it is not the translator's source"
+            );
         } else {
             code += 1;
             if !listed {
@@ -65,4 +94,19 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         sources.len(),
         "`larp_shader::sources` holds an entry twice"
     );
+}
+
+/// Only a module its parent declares with `#[cfg(test)]` is exempt: the
+/// buffer tests are; a module the translator compiles is not, even one that
+/// holds `#[cfg(test)]` blocks of its own (`emit/lower.rs`).
+#[test]
+fn only_modules_declared_for_tests_are_left_out() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(test_only(&src, "emit/buffer_tests.rs"));
+    for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
+        assert!(!test_only(&src, name), "{name}");
+    }
+    let sources = larp_shader::sources();
+    let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
+    assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
 }
