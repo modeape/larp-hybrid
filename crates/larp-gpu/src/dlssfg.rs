@@ -790,6 +790,15 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
+/// FidelityFX scales vectors to pixels. NGX DLSS-G and Streamline both
+/// expect normalized screen-space motion over the active vector extent.
+fn normalized_motion_scale(scale: [f32; 2], extent: [u32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| {
+        let pixels = if scale[i] == 0.0 { 1.0 } else { scale[i] };
+        pixels / extent[i].max(1) as f32
+    })
+}
+
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
 
 /// Inputs by the title list their dispatch was recorded into, until that
@@ -1679,7 +1688,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let [scale_x, scale_y] = normalized_motion_scale(inputs.vectors_scale, inputs.vectors_size);
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
@@ -1705,8 +1714,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // gives it to its shaders: twice it, with y down, over the size.
     map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
     map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
-    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    map.set_f32(c"DLSSG.MvecScaleX", scale_x);
+    map.set_f32(c"DLSSG.MvecScaleY", scale_y);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -2615,7 +2624,6 @@ impl ForStreamline {
     pub(crate) fn constants(&self) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let [right, up, forward, at] = self.view.axes();
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -2625,7 +2633,7 @@ impl ForStreamline {
             clip_to_prev_clip: single(&self.view.clip_to_clip_of(&self.earlier)),
             prev_clip_to_clip: single(&self.earlier.clip_to_clip_of(&self.view)),
             jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32),
+            mvec_scale: normalized_motion_scale(self.vectors_scale, self.vectors_size),
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: at,
             camera_up: up,
@@ -2645,6 +2653,23 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod motion_scale_tests {
+    use super::normalized_motion_scale;
+
+    #[test]
+    fn dlssg_normalizes_render_and_output_resolution_vectors() {
+        assert_eq!(normalized_motion_scale([960.0, -544.0], [960, 544]), [1.0, -1.0]);
+        assert_eq!(normalized_motion_scale([960.0, -540.0], [1920, 1080]), [0.5, -0.5]);
+        assert_eq!(normalized_motion_scale([1.0, 1.0], [960, 544]), [1.0 / 960.0, 1.0 / 544.0]);
+    }
+
+    #[test]
+    fn a_zero_scale_keeps_the_ngx_identity_pixel_scale() {
+        assert_eq!(normalized_motion_scale([0.0, -544.0], [960, 544]), [1.0 / 960.0, -1.0]);
     }
 }
 
