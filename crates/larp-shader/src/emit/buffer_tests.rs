@@ -838,9 +838,9 @@ mod gpu {
     fn translated(body: &[u32], threads: u32, wave64: bool, host_wave32: bool) -> (Vec<(bool, bool)>, usize) {
         super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         super::super::WIDENED.set(0);
-        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let was = lower::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
         build_cs_with(body, false, [threads, 1, 1], wave64, true);
-        lower::TEST_HOST_WAVE32.set(was);
+        lower::TEST_HOST_WAVE.set(was);
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         assert!(!handles.is_empty(), "no heap handle made");
         (handles, super::super::WIDENED.get())
