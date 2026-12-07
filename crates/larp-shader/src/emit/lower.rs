@@ -16611,11 +16611,22 @@ pub(crate) mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // It takes the same masked lane (`lane & 31 <= 31`), so in a wave32
+        // program the integer folder (#1634) proves `masked < 32` is always true
+        // and folds the entire high-half count away to constant 0 (eliminating
+        // both the `and` and `waveGetLaneIndex`), whereas wave64 still reads the
+        // host lane for lanes 32..63.
+        let hi_w32 = emit_lane_number_ps(false, false, true);
+        let hi_w64 = emit_lane_number_ps(true, false, true);
+        assert_eq!(dxil_ands(&hi_w32), 0, "wave32 high half folds completely to constant 0");
+        assert!(
+            !dxil_names(&hi_w32).iter().any(|n| n.contains("waveGetLaneIndex")),
+            "wave32 high half must not read unmasked host lane"
+        );
+        assert!(
+            dxil_names(&hi_w64).iter().any(|n| n.contains("waveGetLaneIndex")),
+            "wave64 high half still reads host lane for lanes 32..63"
+        );
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
