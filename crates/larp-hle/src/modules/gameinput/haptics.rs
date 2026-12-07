@@ -29,8 +29,10 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+#[cfg(windows)]
+use std::sync::Condvar;
+use std::sync::Mutex;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -304,13 +306,46 @@ fn start_player() {
     );
 }
 
+#[cfg(windows)]
+static WAKE_SEQ: Mutex<u64> = Mutex::new(0);
+#[cfg(windows)]
+static WAKE: Condvar = Condvar::new();
+
+#[cfg(windows)]
+fn wake_seq() -> u64 {
+    *WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(windows)]
+fn wake_player() {
+    let mut seq = WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *seq = seq.wrapping_add(1);
+    WAKE.notify_all();
+}
+
+#[cfg(windows)]
+fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
+    let guard = WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = WAKE.wait_timeout_while(guard, timeout, |seq| {
+        *seq == since_seq && !STOPPING.load(Ordering::Acquire)
+    });
+}
+
 /// Called by [`super::playstation`] when a PlayStation pad connects after
 /// launch so USB PadHaptics starts automatically even if the pad was asleep or
-/// unplugged at startup.
+/// unplugged at startup, and wakes an already-running player thread immediately
+/// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
     if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
         start_player();
+        wake_player();
     }
 }
 
@@ -323,6 +358,7 @@ pub(super) fn stop() {
     if let Some(ring) = lock().as_mut() {
         ring.clear();
     }
+    wake_player();
 }
 
 #[cfg(all(windows, test))]
@@ -475,6 +511,7 @@ mod player {
         }
         let mut announced = false;
         while !STOPPING.load(Ordering::Acquire) {
+            let before_probe = super::wake_seq();
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
                 Ok(Some((device, name))) => {
@@ -501,13 +538,39 @@ mod player {
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
-            std::thread::sleep(Duration::from_secs(3));
+            super::wait_for_retry(before_probe, Duration::from_secs(3));
         }
     }
 
     /// Whether an endpoint name is the controller's.
     pub(super) fn is_dualsense(name: &str) -> bool {
         name.contains("DualSense") || name.contains("Wireless Controller")
+    }
+
+    /// Picks the first matching DualSense candidate whose probed channel count
+    /// is 4, skipping non-DualSense endpoints and any candidate whose probe
+    /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
+    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    where
+        I: IntoIterator<Item = (D, String)>,
+        F: FnMut(&D, &str) -> Result<u16, E>,
+        E: std::fmt::Display,
+    {
+        for (device, name) in candidates {
+            if !is_dualsense(&name) {
+                continue;
+            }
+            match probe_channels(&device, &name) {
+                Ok(4) => return Some((device, name)),
+                Ok(channels) => {
+                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
+                }
+                Err(error) => {
+                    tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
+                }
+            }
+        }
+        None
     }
 
     /// The controller's endpoint: a render endpoint by its name, with 4 channels.
@@ -518,8 +581,12 @@ mod player {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-            for i in 0..list.GetCount()? {
-                let device = list.Item(i)?;
+            let count = list.GetCount()?;
+            let mut candidates = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Ok(device) = list.Item(i) else {
+                    continue;
+                };
                 let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
                     continue;
                 };
@@ -533,18 +600,18 @@ mod player {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                if !is_dualsense(&name) {
-                    continue;
-                }
+                candidates.push((device, name));
+            }
+            Ok(select_endpoint(candidates, |device, _| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
+                if format.is_null() {
+                    return Ok(0);
+                }
                 let channels = (*format).nChannels;
                 CoTaskMemFree(Some(format as *const _));
-                if channels == 4 {
-                    return Ok(Some((device, name)));
-                }
-            }
-            Ok(None)
+                Ok::<u16, windows::core::Error>(channels)
+            }))
         }
     }
 
@@ -554,6 +621,10 @@ mod player {
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
+            if format.is_null() {
+                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
+                return Ok(());
+            }
             let f = *format;
             let float = f.wFormatTag == FLOAT_TAG
                 || (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22 && {
@@ -726,6 +797,56 @@ mod tests {
         ));
         assert!(player::is_dualsense("Speakers (Wireless Controller)"));
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_selection_skips_failing_and_stereo_endpoints_to_reach_usb_4ch() {
+        let candidates = vec![
+            (0u32, "Speakers (Realtek(R) Audio)".to_owned()),
+            (1u32, "Speakers (Wireless Controller)".to_owned()),
+            (2u32, "Headset (Wireless Controller)".to_owned()),
+            (3u32, "Speakers (DualSense Wireless Controller)".to_owned()),
+        ];
+        let picked = player::select_endpoint(candidates, |&id, _| match id {
+            1 => Err("AUDCLNT_E_DEVICE_INVALIDATED"),
+            2 => Ok(2),
+            3 => Ok(4),
+            other => panic!("non-DualSense endpoint {other} should not be probed"),
+        });
+        assert_eq!(
+            picked,
+            Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned()))
+        );
+
+        // When every matching candidate fails or is non-4-channel, returns None cleanly.
+        let none = player::select_endpoint(
+            vec![
+                (10u32, "Speakers (Wireless Controller)".to_owned()),
+                (11u32, "Headset (DualSense Wireless Controller)".to_owned()),
+            ],
+            |&id, _| if id == 10 { Err("unavailable") } else { Ok(2) },
+        );
+        assert_eq!(none, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wake_player_interrupts_reconnect_wait_promptly() {
+        use std::time::{Duration, Instant};
+
+        let seq = wake_seq();
+        let waker = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            wake_player();
+        });
+        let started = Instant::now();
+        wait_for_retry(seq, Duration::from_secs(3));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "retry wait should wake promptly on USB reconnect or shutdown"
+        );
+        waker.join().unwrap();
     }
 
     #[test]

@@ -18,13 +18,19 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        // The clock alone is not enough: tests that start on other threads
+        // in the same tick got one folder, and the first to end deleted it
+        // under the others (a blob read back as compiled). The count makes
+        // each name this process's own.
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
-            .join(format!("larp-pso-test-{}-{nonce}", std::process::id()));
+            .join(format!("larp-pso-test-{}-{nonce}-{seq}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -33,6 +39,38 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Tests run on many threads, and each `Scratch` has to be its own: two
+/// tests that start in the same clock tick must not share (and then delete)
+/// one folder.
+#[test]
+fn scratch_folders_made_at_once_on_many_threads_are_all_different() {
+    const THREADS: usize = 16;
+    for _ in 0..50 {
+        let start = std::sync::Barrier::new(THREADS);
+        let paths: Vec<PathBuf> = std::thread::scope(|s| {
+            let made: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        let scratch = Scratch::new();
+                        let path = scratch.0.clone();
+                        std::mem::forget(scratch);
+                        path
+                    })
+                })
+                .collect();
+            made.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let mut unique = paths.clone();
+        unique.sort();
+        unique.dedup();
+        for path in &unique {
+            let _ = fs::remove_dir_all(path);
+        }
+        assert_eq!(unique.len(), paths.len(), "two scratch folders got one name");
     }
 }
 

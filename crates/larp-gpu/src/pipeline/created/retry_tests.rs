@@ -139,3 +139,70 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
         );
     }
 }
+
+fn save_draws(dir: &Path, disk: &mut Option<Disk>, keys: &[&str]) {
+    let noted = Mutex::new(Some(Noted {
+        fresh_drawn: keys.iter().map(|key| key.to_string()).collect(),
+        ..Noted::default()
+    }));
+    save_to(dir, disk, &noted, append_shaders).unwrap().unwrap();
+}
+
+#[test]
+fn drawn_retry_keeps_complete_lines_and_replaces_only_the_fragment() {
+    let scratch = TestDir::new();
+    let dir = &scratch.0;
+    let path = dir.join(DRAWN_FILE);
+    let mut disk = None;
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    let c = "c".repeat(32);
+    let d = "d".repeat(32);
+    save_draws(dir, &mut disk, &[&a]);
+
+    // One whole line and a prefix made it to disk before the batch failed.
+    let mut writer = FailAfter {
+        file: OpenOptions::new().append(true).open(&path).unwrap(),
+        remaining: 33 + 13,
+    };
+    assert!(writer.write_all(format!("{b}\n{c}\n").as_bytes()).is_err());
+    drop(writer);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 33 + 33 + 13);
+
+    // A new draw can arrive before the failed batch is retried.
+    save_draws(dir, &mut disk, &[&d, &b, &c]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{a}\n{b}\n{d}\n{c}\n"));
+}
+
+#[test]
+fn drawn_restart_keeps_a_full_key_without_a_newline_but_drops_a_short_tail() {
+    let scratch = TestDir::new();
+    let dir = &scratch.0;
+    let path = dir.join(DRAWN_FILE);
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    let c = "c".repeat(32);
+    for len in [0, 1, 13, 31, 32] {
+        fs::write(&path, format!("{a}\r\n{}", &b[..len])).unwrap();
+        save_draws(dir, &mut None, &[&c, &b]);
+        let expected = if len == 32 {
+            format!("{a}\r\n{b}\n{c}\n")
+        } else {
+            format!("{a}\r\n{c}\n{b}\n")
+        };
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "tail of {len} bytes");
+    }
+}
+
+#[test]
+fn drawn_recovery_preserves_unfamiliar_unterminated_records() {
+    let scratch = TestDir::new();
+    let path = scratch.0.join(DRAWN_FILE);
+    let key = "a".repeat(32);
+    let next = "c".repeat(32);
+    for tail in ["legacy-key", &"b".repeat(33), &format!(" {key} ")] {
+        fs::write(&path, tail).unwrap();
+        save_draws(&scratch.0, &mut None, &[&next]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{tail}\n{next}\n"));
+    }
+}

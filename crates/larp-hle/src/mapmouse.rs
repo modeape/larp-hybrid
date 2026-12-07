@@ -19,6 +19,11 @@
 //! - a middle click presses X, a right click B (back), the side buttons LB
 //!   and RB.
 //!
+//! `LARP_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
+//! cursor shows, moving the mouse does nothing on the map, the map is moved
+//! with the keys, and each wheel notch zooms as a trigger press does. The
+//! buttons keep their pad buttons, as in play (LMB / RMB: the triggers).
+//!
 //! Hooks: `MapInputHandler` update / bind / unbind / destructor (which
 //! handler is live), the call that fetches the handler's `MapCam` (where the
 //! cursor, drag and zoom are applied, on the title's own map thread), and
@@ -99,8 +104,37 @@ fn var_is(name: &str, value: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == value)
 }
 
+/// What the mouse does on the world map (`LARP_MAP_MOUSE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapMouse {
+    /// `0`: nothing; the map is left to the keys.
+    Off,
+    /// `wheel`: only the wheel, which zooms as the triggers do. The mouse stays
+    /// captured (no cursor), its buttons press what they press in play, and
+    /// the map is moved with the keys.
+    Wheel,
+    /// Anything else: cursor, click, drag and wheel.
+    Full,
+}
+
+fn map_mouse(value: Option<&str>) -> MapMouse {
+    match value.map(str::trim) {
+        Some("0") => MapMouse::Off,
+        Some(v) if v.eq_ignore_ascii_case("wheel") => MapMouse::Wheel,
+        _ => MapMouse::Full,
+    }
+}
+
+static MODE: LazyLock<MapMouse> =
+    LazyLock::new(|| map_mouse(std::env::var("LARP_MAP_MOUSE").ok().as_deref()));
 static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && !var_is("LARP_MAP_MOUSE", "0"));
+    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
+
+/// Whether the map takes only the wheel (`LARP_MAP_MOUSE=wheel`): the mouse
+/// is not let go when the map opens.
+pub(crate) fn wheel_only() -> bool {
+    *ON && *MODE == MapMouse::Wheel
+}
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -858,17 +892,38 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             _ => {}
         },
         wm::WM_MOUSEWHEEL => {
-            let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
-            let delta = if *WHEEL_INVERT { -delta } else { delta };
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
-            if ZOOM_OK.load(Ordering::Relaxed) {
+            let delta = wheel_delta(wparam, *WHEEL_INVERT);
+            let wheel_only = *MODE == MapMouse::Wheel;
+            if !wheel_only {
+                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            }
+            if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
                 WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
-            } else if delta != 0 {
-                // No zoom call: the triggers zoom, one notch a press.
-                ui.push(if delta > 0 { Press::RightTrigger } else { Press::LeftTrigger }, now);
+            } else if let Some(press) = wheel_press(delta) {
+                // No zoom call, or no cursor to zoom around (wheel only): the
+                // triggers zoom.
+                ui.push(press, now);
             }
         }
         _ => {}
+    }
+}
+
+/// A `WM_MOUSEWHEEL`'s turn (its `wparam`'s high word: 120 a notch, up
+/// positive), the other way round with `invert` (`LARP_MAP_WHEEL_INVERT=1`).
+fn wheel_delta(wparam: usize, invert: bool) -> i32 {
+    let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
+    if invert { -delta } else { delta }
+}
+
+/// The trigger a wheel turn presses where the wheel zooms by presses (no zoom
+/// call, or `LARP_MAP_MOUSE=wheel`): the right one (in) up, the left one
+/// (out) down; one press a message, however many notches it holds.
+fn wheel_press(delta: i32) -> Option<Press> {
+    match delta.signum() {
+        1 => Some(Press::RightTrigger),
+        -1 => Some(Press::LeftTrigger),
+        _ => None,
     }
 }
 
@@ -1012,6 +1067,48 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_mouse_is_full_unless_set_to_0_or_wheel() {
+        assert_eq!(map_mouse(None), MapMouse::Full);
+        assert_eq!(map_mouse(Some("")), MapMouse::Full);
+        assert_eq!(map_mouse(Some("1")), MapMouse::Full);
+        assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
+        assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
+        assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn a_wheel_message_presses_one_trigger_by_the_way_it_turns() {
+        // A `WM_MOUSEWHEEL`'s wparam: the turn in the high word, the keys and
+        // buttons held in the low one.
+        let wparam = |delta: i16| usize::from(delta as u16) << 16;
+        assert_eq!(wheel_delta(wparam(120), false), 120);
+        assert_eq!(wheel_delta(wparam(-120), false), -120);
+        assert_eq!(wheel_delta(wparam(120) | 0x0001, false), 120); // MK_LBUTTON held
+        // Several notches in one message, and part of one (a fine wheel).
+        assert_eq!(wheel_delta(wparam(360), false), 360);
+        assert_eq!(wheel_delta(wparam(-30), false), -30);
+        // `LARP_MAP_WHEEL_INVERT=1` turns them round.
+        assert_eq!(wheel_delta(wparam(120), true), -120);
+        assert_eq!(wheel_delta(wparam(-240), true), 240);
+        // Up presses the right trigger (in), down the left one (out; in an
+        // interior's view that takes the map back out, as on a pad); one
+        // press a message, whatever its size; no turn, no press.
+        assert_eq!(wheel_press(120), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(360), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(30), Some(Press::RightTrigger));
+        assert_eq!(wheel_press(-120), Some(Press::LeftTrigger));
+        assert_eq!(wheel_press(-240), Some(Press::LeftTrigger));
+        assert_eq!(wheel_press(0), None);
+        // A press pushed again while its pulse runs starts that pulse again:
+        // quick turns hold the trigger, they do not queue presses.
+        let mut ui = Ui::new();
+        ui.push(Press::RightTrigger, 0);
+        ui.push(Press::RightTrigger, 10);
+        assert_eq!(ui.pulses.len(), 1);
+        assert_eq!(ui.pulses[0].start_us, 10);
+    }
 
     #[test]
     fn virtual_hud_map_hover_uses_output_coordinates() {

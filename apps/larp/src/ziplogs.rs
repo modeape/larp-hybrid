@@ -81,7 +81,8 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         let mut local = Vec::with_capacity(30 + name_bytes.len());
         local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        local.extend_from_slice(&0u16.to_le_bytes()); // flags
+        const UTF8_NAMES: u16 = 1 << 11;
+        local.extend_from_slice(&UTF8_NAMES.to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
         local.extend_from_slice(&0u16.to_le_bytes()); // mod time
         local.extend_from_slice(&0u16.to_le_bytes()); // mod date
@@ -99,7 +100,7 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&UTF8_NAMES.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
@@ -248,6 +249,20 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod encoding_tests {
     use super::{add_text_file, decode_text};
+
+    #[test]
+    fn unicode_entry_names_are_marked_as_utf8_in_both_headers() {
+        let name = "logs/日本語.log";
+        let dest = std::env::temp_dir().join(format!("larp-zip-utf8-{}.zip", std::process::id()));
+        super::write_zip(&dest, &[(name.to_owned(), Vec::new())]).unwrap();
+        let zip = std::fs::read(&dest).unwrap();
+        std::fs::remove_file(dest).unwrap();
+        let central = 30 + name.len();
+        for (flags, filename) in [(6, 30), (central + 8, central + 46)] {
+            assert_ne!(u16::from_le_bytes([zip[flags], zip[flags + 1]]) & (1 << 11), 0);
+            assert_eq!(&zip[filename..filename + name.len()], name.as_bytes());
+        }
+    }
 
     /// A play.log written as UTF-16 LE (with its byte order mark) goes into
     /// the zip, decoded, with the profile path in it redacted. It was left

@@ -90,10 +90,14 @@ pub(crate) fn for_kind(kind: u32) -> usize {
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
 /// the graphics host queue too, in the order they are submitted, to tell
 /// whether a fault needs the two queues.
+fn parse_one_queue(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "1")
+}
+
 fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
+        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
         if on {
             tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
         }
@@ -449,4 +453,18 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_one_queue;
+
+    #[test]
+    fn one_queue_flag_trims_environment_whitespace() {
+        assert!(parse_one_queue(Some("1")));
+        assert!(parse_one_queue(Some(" 1 \r\n")));
+        assert!(!parse_one_queue(None));
+        assert!(!parse_one_queue(Some("0 ")));
+        assert!(!parse_one_queue(Some("true")));
+    }
 }

@@ -237,6 +237,7 @@ struct Disk {
     shaders_whole: u64,
     quads: HashSet<String>,
     drawn: HashSet<String>,
+    drawn_whole: u64,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -258,8 +259,40 @@ impl Disk {
             shaders,
             shaders_whole,
             quads: read_key_file(dir, QUADS_FILE),
-            drawn: read_key_file(dir, DRAWN_FILE),
+            // Index drawn keys on their first save, independently of the shader catalog.
+            drawn: HashSet::new(),
+            drawn_whole: 0,
         })
+    }
+
+    fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        // A failed write can leave whole keys before a torn one. Re-index on the
+        // first nonempty file or a changed length. Normal saves reuse the index.
+        if file.metadata()?.len() != self.drawn_whole {
+            let bytes = std::fs::read(path)?;
+            let (keys, whole) = drawn_index(&bytes);
+            let mut end = whole as u64;
+            if whole != bytes.len() {
+                // Windows append handles cannot truncate. Refuse to trim a file
+                // that changed while we were reading it.
+                let repair = OpenOptions::new().write(true).open(path)?;
+                if repair.metadata()?.len() != bytes.len() as u64 {
+                    return Err(io::Error::other("drawn pipeline history changed during recovery"));
+                }
+                repair.set_len(end)?;
+            } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                file.write_all(b"\n")?;
+                end += 1;
+            }
+            self.drawn = keys;
+            self.drawn_whole = end;
+        }
+        pending.retain(|key| !self.drawn.contains(key));
+        let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
+        file.write_all(batch.as_bytes())?;
+        self.drawn_whole += batch.len() as u64;
+        Ok(())
     }
 }
 
@@ -366,7 +399,7 @@ fn save_to(
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
+    let mut new_drawn = fresh_drawn;
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
@@ -402,17 +435,12 @@ fn save_to(
             }
         }
     }
-    if !new_drawn.is_empty() {
-        let written = OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE)).and_then(|mut file| {
-            file.write_all(new_drawn.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
-        });
-        match written {
-            Ok(()) => disk.drawn.extend(new_drawn),
-            Err(e) => {
-                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
-                return Some(Err(e));
-            }
+    if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
+        if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
+            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+            return Some(Err(e));
         }
+        disk.drawn.extend(new_drawn);
     }
     Some(Ok((count, disk.keys.len())))
 }
@@ -506,7 +534,26 @@ pub(crate) fn quads() -> HashSet<String> {
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.
 pub(crate) fn drawn() -> HashSet<String> {
-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DRAWN_FILE))
+    super::blobs::dir()
+        .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
+        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+}
+
+/// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
+/// Preserve complete keys without LF and leave unfamiliar records intact.
+fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
+    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let tail = &bytes[start..];
+    let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
+    let whole = if partial { start } else { bytes.len() };
+    let keys = bytes[..whole]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (keys, whole)
 }
 
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {

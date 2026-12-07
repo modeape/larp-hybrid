@@ -24,9 +24,6 @@ const MINUTE_MS: f64 = 60_000.0;
 const WARM_MS: f64 = 2000.0;
 /// The shortest while a rate is figured over.
 const MIN_RATE_MS: f64 = 100.0;
-/// The fewest frames of the last minute for a 1 % low to be shown (fewer, it is the worst frame, not
-/// a low; the medium panel waits for as many).
-const LOWS_LEAST: usize = 100;
 
 /// The output's size the panel was last asked for, as `width << 32 | height` (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
@@ -106,23 +103,13 @@ impl Recorder {
         let title = f64::from(frames) / secs;
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
-        // The 1 % low: the frame time one hundredth of the last minute's frames are over.
-        let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
-        minute.sort_by(f32::total_cmp);
-        let slowest = minute
-            .get(((minute.len() as f32 * 0.99) as usize).min(minute.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(0.0);
+        let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
         let (times, _, amd, streamline) = super::perf::generation();
         let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
-            low1_fps: if slowest > 0.0 {
-                1000.0 / f64::from(slowest)
-            } else {
-                0.0
-            },
+            low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
             // (Through Streamline our presents are the title's: the generated ones are its own.)
             screen_fps: if times > 1 && streamline {
@@ -132,7 +119,7 @@ impl Recorder {
             } else {
                 title
             },
-            counted: minute.len() >= LOWS_LEAST,
+            counted: lows.is_some(),
 
             height,
         }
@@ -250,13 +237,16 @@ mod tests {
         }
     }
 
-    /// The 1 % low is shown from `LOWS_LEAST` frames, not before.
+    /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
     fn low_needs_enough_frames() {
         assert!(!recorder_with(0).snapshot(1000.0, 0).counted);
         assert!(!recorder_with(1).snapshot(1000.0, 0).counted);
-        assert!(!recorder_with(LOWS_LEAST - 1).snapshot(1000.0, 0).counted);
-        assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, 0).counted);
+        assert!(!recorder_with(99).snapshot(1000.0, 0).counted);
+        assert!(recorder_with(100).snapshot(1000.0, 0).counted);
+        let mut r = recorder_with(200);
+        r.minute[0].1 = 90.0;
+        assert_eq!(r.snapshot(2000.0, 0).low1_fps, 20.0);
     }
 
     /// The panel over a grey picture, at several screens' sizes, written where

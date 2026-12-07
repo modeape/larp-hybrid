@@ -25,6 +25,20 @@ const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
 
+/// What a refused write of the driver's settings says to the user: NvAPI
+/// answers [`INVALID_USER_PRIVILEGE`] outside an administrator prompt, and
+/// depending on the driver it does so already at the first write (setting,
+/// profile, application), not only when the session is saved.
+fn write_failed(call: &str, status: i32) -> anyhow::Error {
+    if status == INVALID_USER_PRIVILEGE {
+        anyhow::anyhow!(
+            "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
+        )
+    } else {
+        anyhow::anyhow!("{call} failed ({status})")
+    }
+}
+
 const fn version<T>(v: u32) -> u32 {
     size_of::<T>() as u32 | (v << 16)
 }
@@ -254,7 +268,7 @@ impl Drs {
         setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
         let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
         if status != OK {
-            bail!("NvAPI_DRS_SetSetting failed ({status})");
+            return Err(write_failed("NvAPI_DRS_SetSetting", status));
         }
         Ok(())
     }
@@ -266,7 +280,7 @@ impl Drs {
         let mut handle: Handle = std::ptr::null_mut();
         let status = unsafe { (self.api.create_profile)(self.session, &mut *profile, &mut handle) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateProfile failed ({status})");
+            return Err(write_failed("NvAPI_DRS_CreateProfile", status));
         }
         Ok(handle)
     }
@@ -278,7 +292,8 @@ impl Drs {
         app.friendly_name = *unicode(exe);
         let status = unsafe { (self.api.create_application)(self.session, profile, &mut *app) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateApplication({exe}) failed ({status})");
+            let call = format!("NvAPI_DRS_CreateApplication({exe})");
+            return Err(write_failed(&call, status));
         }
         Ok(())
     }
@@ -286,7 +301,7 @@ impl Drs {
     fn delete_profile(&self, profile: Handle) -> Result<()> {
         let status = unsafe { (self.api.delete_profile)(self.session, profile) };
         if status != OK {
-            bail!("NvAPI_DRS_DeleteProfile failed ({status})");
+            return Err(write_failed("NvAPI_DRS_DeleteProfile", status));
         }
         Ok(())
     }
@@ -294,12 +309,7 @@ impl Drs {
     fn save(&self) -> Result<()> {
         match unsafe { (self.api.save_settings)(self.session) } {
             OK => Ok(()),
-            INVALID_USER_PRIVILEGE => {
-                bail!(
-                    "the driver refused to save: run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
-                )
-            }
-            status => bail!("NvAPI_DRS_SaveSettings failed ({status})"),
+            status => Err(write_failed("NvAPI_DRS_SaveSettings", status)),
         }
     }
 }
@@ -391,4 +401,18 @@ pub fn remove() -> Result<()> {
         None => println!("there is no profile \"{PROFILE}\": nothing to remove"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_write_asks_for_an_administrator_prompt() {
+        let refused = write_failed("NvAPI_DRS_SetSetting", INVALID_USER_PRIVILEGE).to_string();
+        assert!(refused.contains("administrator prompt"), "{refused}");
+        assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
+        let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
+        assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
 }

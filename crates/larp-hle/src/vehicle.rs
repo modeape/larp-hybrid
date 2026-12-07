@@ -11,7 +11,7 @@
 //!   `gameinput::mouse` applies it; [`seat`] tells it where the player sits.
 //! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
 //!   bound by the Classic PC controls profile, unbound by default): in the
-//!   pilot's seat of a plane or helicopter the keys send GTA VI's aircraft
+//!   pilot's seat of a plane or helicopter the keys send the game's aircraft
 //!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
 //!   [`seat`]'s `AircraftPilot` turns them on.
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
