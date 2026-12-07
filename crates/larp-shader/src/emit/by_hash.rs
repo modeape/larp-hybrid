@@ -621,3 +621,29 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    /// The nine tiled shadow programs. They keep the whole stall guard: leaving its cautious
+    /// half out for them hung an RTX 4080 twice in the same scene (Xid 109).
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    #[test]
+    fn every_shadow_program_is_stripped_gone() {
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+}
