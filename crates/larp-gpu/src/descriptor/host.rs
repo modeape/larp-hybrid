@@ -1226,6 +1226,39 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
+    /// Unmakes any shader-visible descriptor slot whose view table entry has
+    /// ended (`descriptor::forget`, because its title `Resource` was released),
+    /// so released committed textures and buffers cannot stay pinned in VRAM.
+    pub(crate) fn unmake_ended_views(&self) -> usize {
+        let mut candidates: Vec<(u32, u32, u32)> = Vec::new();
+        for (idx, slot) in self.made.iter().enumerate() {
+            let key = slot.load(std::sync::atomic::Ordering::Relaxed);
+            if key == 0 || key == REMADE_AWAY {
+                continue;
+            }
+            let generation = (key >> 32) as u32;
+            if super::is_table_generation(generation) {
+                candidates.push((idx as u32, key as u32, generation));
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        let ended = super::filter_ended_entries(&candidates);
+        let mut count = 0;
+        for (index, expected_key) in ended {
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.made.get(index as usize).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == expected_key) {
+                self.unmake(index);
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Runs `f`, a write of a slot's record, under the lock every making
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).

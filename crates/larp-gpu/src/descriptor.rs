@@ -309,6 +309,68 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Unmakes any shader-visible descriptor slots across all live heaps whose
+/// view table entry has ended (`forget`, because its title `Resource` was
+/// released), releasing both alias-pool and committed texture/buffer references.
+pub(crate) fn unmake_ended_views() -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed in Drop under SHADER_HEAPS write lock).
+        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
+            total += host.unmake_ended_views();
+        }
+    }
+    total
+}
+
+/// Whether `generation` names a view table entry (a view of a title `Resource`
+/// object, as opposed to an inline constant/placed/mip view).
+pub(super) fn is_table_generation(generation: u32) -> bool {
+    generation >> KIND_SHIFT == 0
+}
+
+/// Returns the slot indices and keys from `candidates` (`(slot_index, table_index, generation)`)
+/// whose view table entry has ended (`VIEWS` generation mismatch).
+pub(super) fn filter_ended_entries(candidates: &[(u32, u32, u32)]) -> Vec<(u32, u64)> {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    filter_ended_in_list(&views.list, candidates)
+}
+
+fn filter_ended_in_list(list: &[(View, u32)], candidates: &[(u32, u32, u32)]) -> Vec<(u32, u64)> {
+    let mut ended = Vec::new();
+    for &(slot, i, generation) in candidates {
+        let alive = list
+            .get(i as usize)
+            .is_some_and(|(_, current)| *current == generation);
+        if !alive {
+            let key = (u64::from(generation) << 32) | u64::from(i);
+            ended.push((slot, key));
+        }
+    }
+    ended
+}
+
+#[cfg(test)]
+mod ended_sweep_tests {
+    use super::{KIND_SHIFT, View, filter_ended_in_list, is_table_generation};
+
+    #[test]
+    fn filter_ended_entries_detects_generation_mismatch_and_skips_inline_kinds() {
+        assert!(is_table_generation(1));
+        assert!(!is_table_generation(1 << KIND_SHIFT));
+
+        let dummy_list = vec![(View::Constant(0x1000, 64), 3u32)];
+        let candidates = [
+            (10, 0, 3), // still alive (gen 3 == 3)
+            (11, 0, 2), // ended (gen 2 != 3)
+            (12, 5, 1), // out of bounds -> ended
+        ];
+        let ended = filter_ended_in_list(&dummy_list, &candidates);
+        assert_eq!(ended, vec![(11, (2u64 << 32) | 0), (12, (1u64 << 32) | 5)]);
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
