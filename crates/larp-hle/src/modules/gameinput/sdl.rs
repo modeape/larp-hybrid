@@ -58,8 +58,10 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
+/// matching native PlayStation HID (`super::playstation`). Not given to the
+/// title: guide, paddles, misc.
+const BUTTONS: [(c_int, u32); 15] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -74,6 +76,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // touchpad click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -330,15 +333,19 @@ struct Raw {
     axes: [i16; AXES],
 }
 
+fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+    BUTTONS
+        .iter()
+        .filter(|&&(button, _)| pressed(button))
+        .fold(0, |all, (_, bit)| all | bit)
+}
+
 impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
-                buttons: BUTTONS
-                    .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
         }
@@ -575,5 +582,38 @@ fn pump() {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touchpad_click_and_back_both_map_to_view() {
+        const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
+        const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
+
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), VIEW);
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
+        assert_eq!(
+            buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK),
+            VIEW
+        );
+
+        let raw = Raw {
+            buttons: buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
+            axes: [0; AXES],
+        };
+        assert_eq!(raw.state().buttons, VIEW);
+        // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
+        assert_eq!(raw.down(), 0x0020);
+    }
+
+    #[test]
+    fn unmapped_sdl_buttons_do_not_leak_bits() {
+        // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
+        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
+        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
     }
 }

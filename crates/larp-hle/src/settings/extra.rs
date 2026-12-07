@@ -69,6 +69,51 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
+    Start {
+        key: "ds_trigger_strength",
+        store: Store::Menu,
+        values: &[
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Start {
+        key: "ds_lightbar",
+        store: Store::Menu,
+        values: &[
+            ("dynamic", "look.lightbar.dynamic"),
+            ("off", "menu.choice.off"),
+            ("blue", "look.lightbar.blue"),
+            ("red", "look.lightbar.red"),
+            ("amber", "look.lightbar.amber"),
+            ("magenta", "look.lightbar.magenta"),
+            ("white", "look.lightbar.white"),
+        ],
+        first: Some("LARP_DS_LIGHTBAR"),
+    },
+    Start {
+        key: "ds_haptics",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_HAPTICS"),
+    },
+    Start {
+        key: "haptics_gain",
+        store: Store::Menu,
+        values: &[
+            ("8", "+8 dB"),
+            ("0", "0 dB"),
+            ("4", "+4 dB"),
+            ("6", "+6 dB"),
+            ("10", "+10 dB"),
+            ("12", "+12 dB"),
+            ("14", "+14 dB"),
+        ],
+        first: Some("LARP_HAPTICS_GAIN_DB"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -293,6 +338,32 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
+    if o.key == "ds_trigger_strength" {
+        crate::modules::gameinput::set_dualsense_trigger_intensity(value);
+        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_lightbar" {
+        crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
+        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_haptics" {
+        let now = crate::modules::gameinput::set_dualsense_haptics(value);
+        println!(
+            "settings       menu: ds_haptics -> {}{}",
+            name(o.values[to].1),
+            if now { "" } else { " at the next start" }
+        );
+        return;
+    }
+    if o.key == "haptics_gain" {
+        if let Ok(db) = value.parse::<f32>() {
+            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
+        }
+        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));

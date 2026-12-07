@@ -130,8 +130,12 @@ impl Driver {
     }
 }
 
+/// The in-process retention cap tests give their stores: the default's,
+/// whatever `LARP_PIPELINE_BLOBS_MEMORY_MB` says in the environment.
+const CAP: u64 = RETAINED_MB_DEFAULT << 20;
+
 fn disk(root: &Path, identity: WindowsIdentity) -> Store {
-    Store::new(root, Scope::NativeWindows(Some(identity)))
+    Store::new(root, Scope::NativeWindows(Some(identity)), CAP)
 }
 
 fn entry(store: &Store) -> PathBuf {
@@ -245,7 +249,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         write(&scratch.0.join(folder), PSO, blob, false);
     }
 
-    let memory = Store::new(&scratch.0, Scope::NativeWindows(None));
+    let memory = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
     assert!(memory.entries.is_none());
     assert!(!driver.request(&memory, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]);
@@ -254,7 +258,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     drop(memory);
 
-    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None));
+    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
     assert!(!next_process.on_disk(PSO));
     assert_eq!(
         fs::read_dir(&scratch.0).unwrap().count(),
@@ -333,13 +337,139 @@ fn wine_preserves_existing_blob_paths_and_reads() {
     ] {
         let legacy = scratch.0.join(folder);
         write(&legacy, PSO, BLOB_A, false);
-        let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d });
+        let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, CAP);
         assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
         assert!(driver.request(&store, BLOB_A, true));
         driver.assert_calls(&[]);
         driver.request(&store, BLOB_A, false);
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
+}
+
+fn retained_names(retained: &Retained) -> Vec<&str> {
+    retained.order.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+/// The ledger matches the map: the same names, and bytes the sum of both.
+fn assert_ledger(map: &HashMap<String, Arc<[u8]>>, retained: &Retained) {
+    let mut names = retained_names(retained);
+    names.sort_unstable();
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(names, keys);
+    let ledger: u64 = retained.order.iter().map(|(_, len)| *len as u64).sum();
+    let held: u64 = map.values().map(|blob| blob.len() as u64).sum();
+    assert_eq!(retained.bytes, ledger);
+    assert_eq!(retained.bytes, held);
+}
+
+fn blob(len: usize) -> Arc<[u8]> {
+    vec![0xAB; len].into()
+}
+
+#[test]
+fn retained_blobs_evict_oldest_first_within_the_cap() {
+    let (mut map, mut retained) = (HashMap::new(), Retained::default());
+    retain(&mut map, &mut retained, "a", blob(4), 10);
+    retain(&mut map, &mut retained, "b", blob(4), 10);
+    assert_eq!(retained_names(&retained), ["a", "b"]);
+    assert_eq!(retained.bytes, 8);
+    retain(&mut map, &mut retained, "c", blob(4), 10);
+    assert_eq!(retained_names(&retained), ["b", "c"]);
+    assert!(!map.contains_key("a"));
+    assert_ledger(&map, &retained);
+    // Exactly at the cap stays.
+    retain(&mut map, &mut retained, "d", blob(2), 10);
+    assert_eq!(retained_names(&retained), ["b", "c", "d"]);
+    assert_eq!(retained.bytes, 10);
+    // One that needs two evicted.
+    retain(&mut map, &mut retained, "e", blob(7), 10);
+    assert_eq!(retained_names(&retained), ["d", "e"]);
+    assert_eq!(retained.bytes, 9);
+    assert_ledger(&map, &retained);
+}
+
+#[test]
+fn a_retained_blob_replaced_is_counted_once_and_as_the_newest() {
+    let (mut map, mut retained) = (HashMap::new(), Retained::default());
+    retain(&mut map, &mut retained, "a", blob(4), 10);
+    retain(&mut map, &mut retained, "b", blob(4), 10);
+    let replacement = blob(3);
+    retain(&mut map, &mut retained, "a", replacement.clone(), 10);
+    assert_eq!(retained_names(&retained), ["b", "a"]);
+    assert_eq!(retained.bytes, 7);
+    assert!(Arc::ptr_eq(&map["a"], &replacement));
+    assert_ledger(&map, &retained);
+    // The oldest is now "b", not the replaced "a".
+    retain(&mut map, &mut retained, "c", blob(4), 10);
+    assert_eq!(retained_names(&retained), ["a", "c"]);
+    assert_ledger(&map, &retained);
+    // The same name again and again never drifts.
+    for len in [1, 5, 2, 6] {
+        retain(&mut map, &mut retained, "c", blob(len), 10);
+        assert_ledger(&map, &retained);
+    }
+    assert_eq!(retained_names(&retained), ["a", "c"]);
+    assert_eq!(retained.bytes, 9);
+}
+
+#[test]
+fn a_blob_over_the_cap_is_not_retained_and_drops_the_one_it_replaces() {
+    let (mut map, mut retained) = (HashMap::new(), Retained::default());
+    retain(&mut map, &mut retained, "a", blob(4), 10);
+    retain(&mut map, &mut retained, "big", blob(11), 10);
+    assert_eq!(retained_names(&retained), ["a"]);
+    assert!(!map.contains_key("big"));
+    // A refused blob's replacement too large: the refused one goes as well.
+    retain(&mut map, &mut retained, "a", blob(11), 10);
+    assert!(map.is_empty());
+    assert_eq!(retained.bytes, 0);
+    assert_ledger(&map, &retained);
+}
+
+#[test]
+fn a_cap_of_zero_retains_nothing() {
+    let (mut map, mut retained) = (HashMap::new(), Retained::default());
+    retain(&mut map, &mut retained, "a", blob(4), 0);
+    retain(&mut map, &mut retained, "empty", blob(0), 0);
+    assert!(map.is_empty());
+    assert!(retained.order.is_empty());
+    assert_eq!(retained.bytes, 0);
+}
+
+/// The cap a store is given is the one it keeps to, whatever the
+/// environment says (`retained_cap_now` is read only for the run's store):
+/// with 0, a store without a folder reuses nothing, and with room, the same
+/// store reuses its blob.
+#[test]
+fn a_process_store_keeps_to_the_cap_it_is_given() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let none = Store::new(&scratch.0, Scope::NativeWindows(None), 0);
+    assert!(none.entries.is_none());
+    for _ in 0..2 {
+        assert!(!driver.request(&none, BLOB_A, true), "nothing retained to pass over for");
+        driver.assert_calls(&[Call::Compiled]);
+        assert!(!none.on_disk(PSO));
+    }
+    assert!(none.pending.lock().unwrap().is_empty());
+
+    let room = Store::new(&scratch.0, Scope::NativeWindows(None), BLOB_A.len() as u64);
+    assert!(!driver.request(&room, BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    assert!(room.on_disk(PSO));
+    assert!(driver.request(&room, BLOB_A, true), "retained: passed over");
+    assert!(!driver.request(&room, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
+
+#[test]
+fn retained_cap_reads_megabytes_with_a_default() {
+    assert_eq!(retained_cap(None), RETAINED_MB_DEFAULT << 20);
+    assert_eq!(retained_cap(Some("not a number")), RETAINED_MB_DEFAULT << 20);
+    assert_eq!(retained_cap(Some(" 16 ")), 16 << 20);
+    assert_eq!(retained_cap(Some("0")), 0);
+    assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
 }
 
 #[test]

@@ -347,9 +347,18 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+    // SAFETY: the system passed a non-null exception record above.
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -427,57 +436,128 @@ const CPP_MAGIC: usize = 0x1993_0520;
 ///
 /// # Safety
 /// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
+unsafe fn thrown(p: &[usize]) -> Option<String> {
+    if p.len() < 4 || p[0] != CPP_MAGIC || p[2] == 0 || p[3] == 0 {
+        return None;
+    }
+
+    // A corrupted count must not make the crash handler walk an unbounded
+    // array while the process is already failing.
+    const MAX_CATCHABLE_TYPES: usize = 64;
+    let rva = |at: usize| -> Option<usize> {
+        if at == 0 {
+            return None;
+        }
+        let value = unsafe { (at as *const u32).read_unaligned() } as usize;
+        (value != 0).then_some(value)
+    };
+
+    // SAFETY: for a live MSVC throw, ThrowInfo + 12 holds the catchable-type
+    // array RVA relative to the image base in p[3].
+    let types = p[3].checked_add(rva(p[2].checked_add(12)?)?)?;
+    let count = unsafe { (types as *const u32).read_unaligned() } as usize;
+    if count == 0 || count > MAX_CATCHABLE_TYPES {
+        return None;
+    }
+
+    let name = |i: usize| -> Option<String> {
+        let entry = types.checked_add(4usize.checked_add(i.checked_mul(4)?)?)?;
+        let catchable = p[3].checked_add(rva(entry)?)?;
+        let descriptor = p[3].checked_add(rva(catchable.checked_add(4)?)?)?;
+        let at = descriptor.checked_add(16)?;
+        // SAFETY: a live catchable type points to its TypeDescriptor; the
+        // decorated name begins after the two pointer-sized header fields.
+        Some(unsafe {
+            std::ffi::CStr::from_ptr(at as *const std::ffi::c_char)
                 .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
+                .into_owned()
+        })
+    };
+
+    // Do not read the first entry until the array's count has been checked.
+    let first = name(0)?;
+    let value = match first.as_str() {
+        // int, unsigned, long (HRESULT), unsigned long
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
+            let value = unsafe { (p[1] as *const u32).read_unaligned() };
+            format!(" = {value:#010x}")
+        }
+        // std::exception keeps its message after the table pointer.
+        _ if (0..count).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
+            if p[1] == 0 {
+                String::new()
+            } else {
+                let at = p[1].checked_add(std::mem::size_of::<usize>())?;
+                // SAFETY: the object is a live std::exception; its message
+                // pointer follows the vtable pointer.
+                let message = unsafe { (at as *const *const std::ffi::c_char).read_unaligned() };
                 if message.is_null() {
                     String::new()
                 } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
+                    format!(": {}", unsafe {
+                        std::ffi::CStr::from_ptr(message).to_string_lossy()
+                    })
                 }
             }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+        }
+        _ => String::new(),
+    };
+    Some(format!("{first}{value}"))
+}
+
+fn access_violation_detail(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+) -> String {
+    if record.NumberParameters < 2 {
+        return format!(
+            " (access violation details unavailable: {} exception parameter(s))",
+            record.NumberParameters
+        );
     }
+
+    let p = record.ExceptionInformation;
+    let kind = match p[0] {
+        0 => "read",
+        1 => "write",
+        _ => "execute",
+    };
+    format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
-    // SAFETY: the system passes valid exception pointers.
-    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    if info.is_null() {
+        let text = format!("larp: {what}: null exception pointers\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        let text = format!("larp: {what}: exception record or context is null\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: both pointers were checked above and come from the system.
+    let (record, context) = unsafe { (&*pointers.ExceptionRecord, &*pointers.ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
-        let kind = match p[0] {
-            0 => "read",
-            1 => "write",
-            _ => "execute",
-        };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+        access_violation_detail(record)
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
+        // SAFETY: the exception record has the four parameters required for an MSVC throw.
+        match unsafe { thrown(&p) } {
+            Some(thrown) => format!(" (C++ {thrown} thrown)"),
+            None => " (C++ exception metadata unavailable)".into(),
+        }
     } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
         // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
         format!(" (code {})", unsafe { instruction_bytes(at) })
@@ -814,5 +894,128 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C, align(8))]
+    struct ThrowStorage([u8; 128]);
+
+    fn put_u32(storage: &mut ThrowStorage, offset: usize, value: u32) {
+        // SAFETY: callers use offsets within the 128-byte test buffer.
+        unsafe {
+            storage
+                .0
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<u32>()
+                .write_unaligned(value);
+        }
+    }
+
+    #[test]
+    fn access_violation_without_two_parameters_has_no_memory_detail() {
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+        for count in [0, 1] {
+            record.NumberParameters = count;
+            assert_eq!(
+                access_violation_detail(&record),
+                format!(" (access violation details unavailable: {count} exception parameter(s))")
+            );
+        }
+    }
+
+    #[test]
+    fn thrown_rejects_null_throw_metadata() {
+        let parameters = [CPP_MAGIC, 0, 0, 0];
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_rejects_empty_catchable_type_array() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo::pCatchableTypeArray RVA.
+        put_u32(&mut storage, 32, 0); // Empty catchable type array.
+        let parameters = [CPP_MAGIC, 0, base, base];
+
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_handles_null_std_exception_object() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo::pCatchableTypeArray RVA.
+        put_u32(&mut storage, 32, 1); // One catchable type.
+        put_u32(&mut storage, 36, 48); // CatchableType RVA.
+        put_u32(&mut storage, 52, 64); // TypeDescriptor RVA.
+        let name = b".?AVexception@std@@\0";
+        // SAFETY: the name and its NUL terminator fit in the test buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                storage.0.as_mut_ptr().add(80),
+                name.len(),
+            );
+        }
+        let parameters = [CPP_MAGIC, 0, base, base];
+
+        assert_eq!(
+            unsafe { thrown(&parameters) },
+            Some(".?AVexception@std@@".into())
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+
+    #[test]
+    fn handler_ignores_null_exception_pointers() {
+        assert_eq!(
+            unsafe { handler(std::ptr::null_mut()) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod handler_record_tests {
+    use super::*;
+
+    #[test]
+    fn handler_ignores_missing_record_or_context() {
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+        let mut context: CONTEXT =
+            // SAFETY: CONTEXT is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+
+        let mut pointers = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { handler(&mut pointers) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+
+        pointers.ExceptionRecord = std::ptr::null_mut();
+        pointers.ContextRecord = &mut context;
+        assert_eq!(
+            unsafe { handler(&mut pointers) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
     }
 }

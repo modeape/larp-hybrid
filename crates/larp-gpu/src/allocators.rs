@@ -123,17 +123,46 @@ struct Taken {
     by_kind: [Vec<Arc<Pooled>>; 2],
 }
 
+fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
+    for item in items.drain(..) {
+        consume(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_preserving_capacity;
+
+    #[test]
+    fn draining_allocators_keeps_the_per_kind_vector_allocation() {
+        let mut allocators = Vec::with_capacity(8);
+        allocators.extend([1, 2, 3]);
+        let allocation = allocators.as_ptr();
+        let capacity = allocators.capacity();
+        let mut released = Vec::new();
+
+        drain_preserving_capacity(&mut allocators, |allocator| released.push(allocator));
+
+        assert_eq!(released, [1, 2, 3]);
+        assert!(allocators.is_empty());
+        assert_eq!(allocators.as_ptr(), allocation);
+        assert_eq!(allocators.capacity(), capacity);
+    }
+}
+
 impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
-            let mut state = lock(&pooled);
-            state.taken = false;
-            if state.leases == 0 {
-                drop(state);
-                free(pooled);
-            }
+        for kind in &mut self.by_kind {
+            drain_preserving_capacity(kind, |pooled| {
+                let mut state = lock(&pooled);
+                state.taken = false;
+                if state.leases == 0 {
+                    drop(state);
+                    free(pooled);
+                }
+            });
         }
     }
 }

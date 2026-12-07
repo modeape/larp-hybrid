@@ -78,8 +78,10 @@ static const uint SPLIT = 2;
 // budget was) every atomic crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
+groupshared uint changed_count;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -116,13 +118,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+    uint3 orig = uint3(0, 0, 0);
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        changed_count = 0;
+        group_all_fit = 0;
     }
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
+        orig = uint3(want.x, want.y, 0u);
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
         // and charges nothing (a window checker found 90 records of 2^24
@@ -136,6 +142,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        orig = given;
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
@@ -151,6 +158,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        orig = g;
         // A record over the most a dispatch runs is a slot the title has
         // not filled (all ones): empty, and not counted as asked either.
         // As 65,535 groups, its meshlets would read through the garbage
@@ -165,7 +173,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2) {
+    if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
@@ -179,62 +187,96 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest.
-        // Only the group's own records are walked.
-        uint before;
-        InterlockedOr(budget[0], 0, before);
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next <= c) ? BUDGET : (next + c);
+        // Pre-sum the group's cost once, breaking immediately with sticky
+        // `BUDGET + 1u` on overflow so `BUDGET - total_cost` can never
+        // underflow or wrap 32-bit unsigned arithmetic. When the whole group
+        // fits, the CAS retries in O(1) and skips the per-record `fits[]`
+        // pass; otherwise we fall back to the exact lane-order saturating walk.
+        uint total_cost = 0;
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            if (c > BUDGET - total_cost) {
+                total_cost = BUDGET + 1u;
+                break;
+            }
+            total_cost += c;
+        }
+        if (total_cost == 0) {
+            group_all_fit = 1u;
+        } else {
+            uint before;
+            InterlockedOr(budget[0], 0, before);
+            bool all_fit = false;
+            while (before < BUDGET) {
+                uint next;
+                if (total_cost <= BUDGET - before) {
+                    next = before + total_cost;
+                    all_fit = true;
+                } else {
+                    all_fit = false;
+                    next = before;
+                    for (uint j = 0; j < n; j++) {
+                        uint c = costs[j];
+                        if (c > 0 && next < BUDGET) {
+                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
+                        }
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                InterlockedCompareExchange(budget[0], before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            if (all_fit && before < BUDGET) {
+                group_all_fit = 1u;
+            } else {
+                uint at = before;
+                for (uint k = 0; k < n; k++) {
+                    uint c = costs[k];
+                    uint fit = 1;
+                    if (c > 0) {
+                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                        at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
+                    }
+                    fits[k] = fit;
                 }
             }
-            if (next == before) break;
-            uint prev;
-            InterlockedCompareExchange(budget[0], before, next, prev);
-            if (prev == before) break;
-            before = prev;
         }
-        uint at = before;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
-            }
-            fits[k] = fit;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+    if (active) {
+        // Diagnostics, budget words 5 and 6: aggregate changed records in
+        // group-shared memory instead of issuing per-thread global atomics,
+        // reusing the cached original words instead of re-reading src_args.
+        bool changed;
+        if (rkind <= 1) {
+            uint2 out2 = over ? uint2(0, 0) : draw_counts;
+            changed = out2.x != orig.x || out2.y != orig.y;
+        } else {
+            uint3 out3 = over ? uint3(0, 0, 0) : groups;
+            changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
+        }
+        if (changed) {
+            uint was;
+            InterlockedAdd(changed_count, 1u, was);
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && n > 0) {
         uint was;
-        InterlockedMax(budget[1], largest_asked, was);
-        InterlockedAdd(budget[2], all_asked, was);
+        if (rkind > 2 && all_asked != 0) {
+            InterlockedMax(budget[1], largest_asked, was);
+            InterlockedAdd(budget[2], all_asked, was);
+        }
+        InterlockedAdd(budget[6], n, was);
+        if (changed_count != 0) {
+            InterlockedAdd(budget[5], changed_count, was);
+        }
     }
     if (!active) {
         return;
-    }
-    bool over = fits[gi] == 0;
-    {
-        // Diagnostics, budget words 5 and 6: the records whose counts
-        // leave here other than the title wrote them (5), all (6).
-        bool changed;
-        if (rkind <= 1) {
-            uint2 out2 = over ? uint2(0, 0) : draw_counts;
-            changed = out2.x != src_args[src_at] || out2.y != src_args[src_at + 1u];
-        } else {
-            uint3 out3 = over ? uint3(0, 0, 0) : groups;
-            changed = out3.x != src_args[src_at] || out3.y != src_args[src_at + 1u] || out3.z != src_args[src_at + 2u];
-        }
-        uint noted;
-        InterlockedAdd(budget[6], 1u, noted);
-        if (changed) {
-            InterlockedAdd(budget[5], 1u, noted);
-        }
     }
     if (rkind <= 1) {
         if (over) {
@@ -737,6 +779,312 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod clamp_shader_tests {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::{Interface, PCSTR, s};
+
+    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+
+    #[test]
+    fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
+        assert!(SOURCE.contains("InterlockedAdd(budget[6], n, was)"));
+        assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));
+        assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
+        assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
+        assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
+
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                SOURCE.as_ptr().cast(),
+                SOURCE.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
+        let blob = code.expect("compiled DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn clamp_shader_executes_bit_exact_on_hardware() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let clamp = make_for(&device).expect("compile clamp pipeline");
+
+        // Helper for a mapped shared UAV buffer (CPU write-back + GPU read/write).
+        let make_shared = |bytes: u64| -> (ID3D12Resource, *mut u32) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buf,
+                    )
+                    .expect("CreateCommittedResource failed");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map failed");
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
+                (b, ptr.cast::<u32>())
+            }
+        };
+
+        // 1. Multi-group draw clamping fast path (70 records across 2 groups: 69 valid + 1 sentinel).
+        let (src, src_p) = make_shared(4096);
+        let (dst, dst_p) = make_shared(4096);
+        let (budget, budget_p) = make_shared(256);
+        // SAFETY: writing within the 4096-byte mapped src buffer (70 * 16 = 1120 bytes).
+        unsafe {
+            for i in 0..70u32 {
+                let base = (i * 4) as usize;
+                if i == 5 {
+                    // Unfilled sentinel slot (>= 2^23) -> clamped to (0, 0), changed = true.
+                    *src_p.add(base) = 1 << 24;
+                    *src_p.add(base + 1) = 1;
+                } else {
+                    *src_p.add(base) = 100;
+                    *src_p.add(base + 1) = 3;
+                }
+                *src_p.add(base + 2) = 7;
+                *src_p.add(base + 3) = 11;
+            }
+        }
+
+        // 1b. Single-group budget saturation slow path (deterministic lane order).
+        let (ov_src, ov_src_p) = make_shared(256);
+        let (ov_dst, ov_dst_p) = make_shared(256);
+        let (ov_budget, ov_budget_p) = make_shared(256);
+        // SAFETY: writing 4 draw records (64 bytes) and pre-seeding budget[0].
+        unsafe {
+            for i in 0..4u32 {
+                let base = (i * 4) as usize;
+                *ov_src_p.add(base) = if i == 3 { 0 } else { 500 };
+                *ov_src_p.add(base + 1) = if i == 3 { 0 } else { 2 }; // cost = 1000 each
+                *ov_src_p.add(base + 2) = i;
+                *ov_src_p.add(base + 3) = i + 10;
+            }
+            // Room for 2,500 -> records 0 & 1 fit (2,000), record 2 overflows (1,000 > 500),
+            // record 3 has cost 0 so still passes unchanged.
+            *ov_budget_p.add(0) = (1u32 << 27) - 2_500;
+        }
+
+        // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
+        let (split_src, split_src_p) = make_shared(256);
+        let (split_dst, split_dst_p) = make_shared(256);
+        let (split_budget, split_budget_p) = make_shared(256);
+        // SAFETY: writing 3 dwords into 256-byte buffer.
+        unsafe {
+            *split_src_p.add(0) = 115_200;
+            *split_src_p.add(1) = 1;
+            *split_src_p.add(2) = 1;
+        }
+
+        // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
+        let (mesh_src, mesh_src_p) = make_shared(256);
+        let (mesh_dst, mesh_dst_p) = make_shared(256);
+        let (mesh_budget, mesh_budget_p) = make_shared(256);
+        // SAFETY: writing 9 dwords into 256-byte buffer.
+        unsafe {
+            *mesh_src_p.add(0) = 10;
+            *mesh_src_p.add(1) = 1;
+            *mesh_src_p.add(2) = 1;
+            *mesh_src_p.add(3) = 50;
+            *mesh_src_p.add(4) = 1;
+            *mesh_src_p.add(5) = 1;
+            *mesh_src_p.add(6) = u32::MAX;
+            *mesh_src_p.add(7) = 1;
+            *mesh_src_p.add(8) = 1;
+        }
+
+        // 4. Upper-bound saturation stress test: 64 active draw records each at the
+        // max per-record draw cost (vertex_count = 1, instance_count = 1 << 26 -> cost = 2^26).
+        // Combined with the source invariant check above, verifies that only the first 2
+        // records (2 * 2^26 == BUDGET == 2^27) pass and records 2..64 are clamped to 0.
+        let (wrap_src, wrap_src_p) = make_shared(4096);
+        let (wrap_dst, wrap_dst_p) = make_shared(4096);
+        let (wrap_budget, wrap_budget_p) = make_shared(256);
+        // SAFETY: writing 64 * 16 = 1024 bytes into 4096-byte buffer.
+        unsafe {
+            for i in 0..64u32 {
+                let base = (i * 4) as usize;
+                *wrap_src_p.add(base) = 1;
+                *wrap_src_p.add(base + 1) = 1u32 << 26;
+                *wrap_src_p.add(base + 2) = i;
+                *wrap_src_p.add(base + 3) = i + 1;
+            }
+        }
+
+        // SAFETY: plain D3D12 command queue/list execution and fence sync.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("CreateCommandList");
+
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&dst, 0),
+                budget.GetGPUVirtualAddress(),
+                (&src, 0),
+                None,
+                (0, 16, 70),
+                0,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&ov_dst, 0),
+                ov_budget.GetGPUVirtualAddress(),
+                (&ov_src, 0),
+                None,
+                (0, 16, 4),
+                0,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&split_dst, 0),
+                split_budget.GetGPUVirtualAddress(),
+                (&split_src, 0),
+                None,
+                (2, 12, 1),
+                IN_PARTS,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&mesh_dst, 0),
+                mesh_budget.GetGPUVirtualAddress(),
+                (&mesh_src, 0),
+                None,
+                (10, 12, 3),
+                0,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
+                (&wrap_dst, 0),
+                wrap_budget.GetGPUVirtualAddress(),
+                (&wrap_src, 0),
+                None,
+                (0, 16, 64),
+                0,
+            ));
+
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+
+            // Verify Case 1 (70 draws across 2 groups: record 5 sentinel -> 0, all 69 valid preserved).
+            assert_eq!((*dst_p.add(0), *dst_p.add(1), *dst_p.add(2), *dst_p.add(3)), (100, 3, 7, 11));
+            assert_eq!((*dst_p.add(5 * 4), *dst_p.add(5 * 4 + 1)), (0, 0));
+            assert_eq!((*dst_p.add(69 * 4), *dst_p.add(69 * 4 + 1)), (100, 3));
+            assert_eq!(*budget_p.add(0), 69 * 300);
+            assert_eq!(*budget_p.add(1), 0, "non-mesh dispatch must not touch largest_asked");
+            assert_eq!(*budget_p.add(2), 0, "non-mesh dispatch must not touch all_asked");
+            assert_eq!(*budget_p.add(5), 1, "only sentinel draw changed");
+            assert_eq!(*budget_p.add(6), 70, "all 70 draw records counted");
+
+            // Verify Case 1b (budget saturation slow path).
+            assert_eq!((*ov_dst_p.add(0), *ov_dst_p.add(1)), (500, 2));
+            assert_eq!((*ov_dst_p.add(4), *ov_dst_p.add(5)), (500, 2));
+            assert_eq!((*ov_dst_p.add(8), *ov_dst_p.add(9)), (0, 0));
+            assert_eq!((*ov_dst_p.add(12), *ov_dst_p.add(13)), (0, 0));
+            assert_eq!(*ov_budget_p.add(0), 1u32 << 27, "budget should saturate cleanly");
+            assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
+            assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
+
+            // Verify Case 2 (compute split: 65535 + 49665 = 115200).
+            assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
+            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
+            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            assert_eq!(*split_budget_p.add(5), 0);
+            assert_eq!(*split_budget_p.add(6), 1);
+
+            // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
+            assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
+            assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 1, 1));
+            assert_eq!((*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)), (0, 0, 0));
+            assert_eq!(*mesh_budget_p.add(0), 60 * 128);
+            assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
+            assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
+            assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
+            assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
+
+            // Verify Case 4 (64 * 2^26 upper-bound saturation stress test: only records 0 and 1 fit).
+            for i in 0..64usize {
+                let expected = if i < 2 { (1, 1u32 << 26) } else { (0, 0) };
+                assert_eq!(
+                    (*wrap_dst_p.add(i * 4), *wrap_dst_p.add(i * 4 + 1)),
+                    expected,
+                    "record {i} mismatch in 64x2^26 upper-bound saturation test"
+                );
+            }
+            assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
+            assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
+            assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
         }
     }
 }

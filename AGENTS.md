@@ -18,15 +18,41 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Required fields for bug reports:** Exact LARP version/commit, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\larp.exe zip-logs` (plus `LARP_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
-## 3. Opening Pull Requests
-- **Check existing PRs first:** Search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; contribute to or reference existing work where possible.
-- **One focused change per PR:** No unrelated refactors, formatting sweeps, or mega-PR bundles.
+## 3. Opening Pull Requests ("Should This Land?" Gate)
+- **Check existing PRs first:** Search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
+- **Map to one Project Goal (`goal:*` label):** Every PR should clearly serve one of the 8 active goals:
+  1. `goal:shader-compile-speed` — Faster cold shader translation & pipeline compilation (bit-exact DXIL, zero visual regression)
+  2. `goal:pipeline-caching` — Reliable pipeline/blob caching & fewer rebuilds (preserving PR #376)
+  3. `goal:stability-crashes` — Fixing crashes, hangs, watchdogs, DXGI device removals, and VRAM/RAM leaks
+  4. `goal:frame-pacing-perf` — Measurable CPU/GPU frame-time p99 & hitch reductions (backed by before/after A/B numbers)
+  5. `goal:visual-accuracy` — Fixing confirmed shadow/lighting/reflection/upscaler bugs (with before/after screenshots)
+  6. `goal:amd-linux-parity` — Bringing Windows AMD Radeon and Linux/Proton/SteamOS to parity cleanly behind runtime gates
+  7. `goal:input-audio-ux` — Fixing controller/KBM input bugs, audio stutter/crackle, and clean F10/launcher UX
+  8. `goal:security-ci` — Supply-chain hardening, CI speed/reliability, and anti-malware defenses
+- **Explicit Non-Goals (will be declined or parked):**
+  - **Env-var sprawl:** No new `LARP_*` environment variables or `options.ini` switches unless the PR states a concrete plan to either promote it to default or remove it.
+  - **Game mods / DMCA risk:** This repo is strictly a compatibility layer. Requests or PRs involving game content mods, copyrighted assets, trademarked icons/logos, or third-party repacks are off the table.
+  - **Unmeasured micro-optimizations:** Perf PRs that add locks, `unsafe`, or code complexity without real before/after benchmarks or frame-time p99 numbers will be parked/declined.
+  - **Mega-PR bundles & speculative refactors:** One focused change per PR so `git bisect` stays clean.
+- **State net cost:** In the PR body, state approximate lines added/removed, any new `LARP_*` flags, and any new hot-path work.
 - **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`larp translate --jobs 8 <path>` wall time — note `translate` requires an explicit `<path>`, with no `LARP_GAME_DIR` fallback — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `larp-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `larp-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
 - **Regression test required (code/bugfix PRs):** Add a unit test covering the fixed edge case or invariant (not required for pure `docs/`, `locales/*.json`, or `linux/*.sh` PRs).
 - **Honest verification:** Only check build/test/hardware boxes you actually ran.
 
 ## 4. Reviewing Pull Requests (Humans & Review Agents)
+- **Step 1 — "Should This Land?" Gate (BEFORE line-by-line code review):**
+  Ask first: *Does this solve a real problem under one of the 8 goals? Does the benefit clearly outweigh the complexity, env-var cost, and maintenance risk? Are there overlapping open PRs?*
+  Every reviewer (human or AI) has 4 explicit verdicts:
+  - **`APPROVE`** — Passes both "Should This Land?" and correctness/safety checks (with hardware A/B evidence when required).
+  - **`REQUEST-CHANGES`** — Wanted change, needs concrete fixes or missing A/B hardware benchmarks.
+  - **`PARK`** (add `parked` label) — Potentially useful, but missing proof, superseded by an active stack, or stale/unresponsive author; close with a clear summary so it can be reopened cleanly later.
+  - **`DECLINE`** (add `declined` label) — Fails the "Should This Land?" gate (non-goal, env-var bloat, unmeasured complexity, or duplicate of a better PR); close rather than nitpicking forever.
+- **Review related PRs together, merge separately:** When multiple open PRs touch the same issue, area, or non-hub files, review the group together, pick the merge order, and park/close duplicates — do **not** squash unrelated PRs into one mega-PR (keep `git bisect` intact).
 - **Always read all existing reviews and comments first** so you never repeat already-raised points or miss fixes pushed in later commits.
 - **Verify against the exact PR head SHA** and real source lines — never guess line numbers or spec rules.
 - **Be concrete and concise:** Cite `file:line`, explain the exact bug/spec rule, and use `COMMENT` (not `APPROVE`) if runtime/hardware checks are still needed.
-- **Fork CI safety:** Never click "Approve and run" on a first-time fork PR modifying `.github/workflows/`, `**/build.rs`, or `**/Cargo.toml` without inspecting those changes first.
+- **Fork CI safety:** Never click "Approve and run" on a first-time fork PR modifying `.github/workflows/`, `**/.cargo/`, `**/build.rs`, `**/Cargo.toml`, or launcher/shell scripts without inspecting every changed line first.
+
+## 5. Release Candidates & Revert-First Policy
+- **Soak before tagging stable:** Test release candidates on Windows NVIDIA, Windows AMD, and Linux/Proton (pre-release channels) before cutting a stable tag.
+- **Revert first on regressions:** When a merged PR causes a confirmed visual, crash, or performance regression, **revert it first** cleanly instead of stacking speculative band-aid fixes on top of a broken commit.

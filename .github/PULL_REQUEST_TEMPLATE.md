@@ -1,14 +1,20 @@
 ## Summary
 <!-- Briefly explain what this PR fixes or improves and link any related issue(s), e.g. Fixes #123 -->
 
+## Should This Land? (Required — see `AGENTS.md` §3)
+- **Project Goal (`goal:*`):** *(shader-compile-speed / pipeline-caching / stability-crashes / frame-pacing-perf / visual-accuracy / amd-linux-parity / input-audio-ux / security-ci)*
+- **Net cost:** *(approx. lines changed, any new hot-path work, or `unsafe`)*
+- **New `LARP_*` env vars / settings:** *(None — OR name each new flag and state the plan to make it default or remove it)*
+- **Overlapping open PRs:** *(None — OR list related/competing PR numbers and how this fits/supersedes them)*
+
 ## Root Cause / Motivation
 <!-- For bug fixes: what exact code path, D3D12/Vulkan spec rule, or driver behavior caused the bug? -->
 
 ## Shader / Pipeline Cache Impact
 <!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, or blob keys (eligible for `v1.2.1 (Cache: NONE)`)
+- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
 - [ ] **PARTIAL** — changes specific shaders or replacement shaders only
-- [ ] **FULL** — changes shader translation or cache layout globally (batched into `v1.2.2 (Cache: FULL)`)
+- [ ] **FULL** — changes shader translation or cache layout globally (batched into the active `Cache: FULL` milestone)
 
 ## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
 <!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->

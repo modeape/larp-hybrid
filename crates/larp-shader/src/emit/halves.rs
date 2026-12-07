@@ -91,7 +91,7 @@ impl<'a> Lower<'a> {
     /// it leaves alone); a phi carries the value on, and its own uses
     /// count. False without a use.
     pub(super) fn read_only_as_halves(&self, value: Value) -> bool {
-        read_only_as_halves_with(self.x.p, &self.readers, value)
+        read_only_as_halves_with(self.x.p, self.readers, value)
     }
 
     /// Whether `inst` is a format load of whole dwords (not d16) whose

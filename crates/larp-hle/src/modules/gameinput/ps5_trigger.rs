@@ -3,6 +3,96 @@
 //! object's +0x10) are the PS5 handler's; the encodings are the pad's own.
 //! Ported from lobomfz/VIctory-xmem#273 (`pad_effects.rs`, `dualsense.rs`).
 
+/// PS5-style adaptive trigger effect intensity (`LARP_DS_TRIGGER_STRENGTH` and
+/// live F10 setting): scales resistance and vibration amplitude while keeping
+/// active zones non-zero on `Weak`/`Medium` and cleanly releasing on `Off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Intensity {
+    Strong = 0,
+    Medium = 1,
+    Weak = 2,
+    Off = 3,
+}
+
+impl Intensity {
+    pub(super) fn parse(raw: Option<&str>) -> Self {
+        let Some(val) = raw.map(str::trim) else {
+            return Self::Strong;
+        };
+        if val.eq_ignore_ascii_case("off")
+            || val == "0"
+            || val.eq_ignore_ascii_case("false")
+            || val.eq_ignore_ascii_case("none")
+        {
+            return Self::Off;
+        }
+        if val.eq_ignore_ascii_case("weak") || val.eq_ignore_ascii_case("low") {
+            return Self::Weak;
+        }
+        if val.eq_ignore_ascii_case("medium") || val.eq_ignore_ascii_case("mid") {
+            return Self::Medium;
+        }
+        Self::Strong
+    }
+
+    pub(super) fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Medium,
+            2 => Self::Weak,
+            3 => Self::Off,
+            _ => Self::Strong,
+        }
+    }
+
+    fn scale_strength(self, strength: u8) -> u8 {
+        let s = strength.clamp(1, 8);
+        match self {
+            Self::Strong => s,
+            Self::Medium => ((u16::from(s) * 2 + 1) / 3).clamp(1, 8) as u8,
+            Self::Weak => ((u16::from(s) + 1) / 3).clamp(1, 8) as u8,
+            Self::Off => 0,
+        }
+    }
+}
+
+/// Scales an encoded 11-byte DualSense trigger payload (`0x21` Feedback,
+/// `0x25` Weapon, `0x26` Vibration) by `intensity`.
+///
+/// - `Strong` returns `effect` unchanged.
+/// - `Off` returns `[0; 11]` so the pad loop releases any active trigger (`0x05`).
+/// - `Medium` and `Weak` scale each active zone's 1..=8 strength while keeping
+///   every active zone >= 1 so active effects never accidentally latch at 0.
+pub(super) fn scale_encoded(mut effect: [u8; 11], intensity: Intensity) -> [u8; 11] {
+    if intensity == Intensity::Strong || effect[0] == 0 {
+        return effect;
+    }
+    if intensity == Intensity::Off {
+        return [0u8; 11];
+    }
+    match effect[0] {
+        0x21 | 0x26 => {
+            let active = u16::from_le_bytes([effect[1], effect[2]]);
+            let packed = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
+            let mut scaled = 0u32;
+            for zone in 0..10 {
+                if active & (1u16 << zone) != 0 {
+                    let s = (((packed >> (3 * zone)) & 7) as u8) + 1;
+                    let next = intensity.scale_strength(s);
+                    scaled |= u32::from(next.saturating_sub(1) & 7) << (3 * zone);
+                }
+            }
+            effect[3..7].copy_from_slice(&scaled.to_le_bytes());
+        }
+        0x25 => {
+            let s = (effect[3] & 7) + 1;
+            effect[3] = intensity.scale_strength(s).saturating_sub(1) & 7;
+        }
+        _ => {}
+    }
+    effect
+}
+
 /// A trigger effect, as the title describes it (the PS5 build's modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trigger {
@@ -266,5 +356,41 @@ mod tests {
         );
         assert_eq!(decode(2, &v), Some(Trigger::Off));
         assert_eq!(decode(0, &v), None);
+    }
+
+    #[test]
+    fn intensity_parser_trims_and_scales_encoded_effects() {
+        assert_eq!(Intensity::parse(None), Intensity::Strong);
+        assert_eq!(Intensity::parse(Some("strong ")), Intensity::Strong);
+        assert_eq!(Intensity::parse(Some(" Medium ")), Intensity::Medium);
+        assert_eq!(Intensity::parse(Some("weak")), Intensity::Weak);
+        assert_eq!(Intensity::parse(Some(" LOW ")), Intensity::Weak);
+        assert_eq!(Intensity::parse(Some("off ")), Intensity::Off);
+        assert_eq!(Intensity::parse(Some("0 ")), Intensity::Off);
+
+        // Weapon strength 8 (encoded 7): Strong=7, Medium=4 (strength 5), Weak=2 (strength 3), Off=released.
+        let weapon = encode(Trigger::Weapon { start: 2, end: 6, strength: 8 });
+        assert_eq!(scale_encoded(weapon, Intensity::Strong), weapon);
+        assert_eq!(scale_encoded(weapon, Intensity::Medium)[3], 4);
+        assert_eq!(scale_encoded(weapon, Intensity::Weak)[3], 2);
+        assert_eq!(scale_encoded(weapon, Intensity::Off), [0u8; 11]);
+
+        // Multi-zone vibration preserves active mask and frequency while scaling each zone.
+        let vib = encode(Trigger::MultiVibration {
+            frequency: 42,
+            amplitudes: [0, 0, 0, 0, 0, 0, 0, 2, 8, 0],
+        });
+        let med = scale_encoded(vib, Intensity::Medium);
+        assert_eq!(med[0], 0x26);
+        assert_eq!(&med[1..3], &vib[1..3]);
+        assert_eq!(med[9], 42);
+        let med_packed = u32::from_le_bytes(med[3..7].try_into().unwrap());
+        assert_eq!((med_packed >> 21) & 7, 0); // strength 2 -> 1 (encoded 0)
+        assert_eq!((med_packed >> 24) & 7, 4); // strength 8 -> 5 (encoded 4)
+
+        let weak = scale_encoded(vib, Intensity::Weak);
+        let weak_packed = u32::from_le_bytes(weak[3..7].try_into().unwrap());
+        assert_eq!((weak_packed >> 21) & 7, 0); // active zone stays >= 1
+        assert_eq!((weak_packed >> 24) & 7, 2); // strength 8 -> 3 (encoded 2)
     }
 }

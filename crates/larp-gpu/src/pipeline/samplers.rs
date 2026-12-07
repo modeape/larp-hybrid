@@ -122,9 +122,39 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         name.extend((place as u32).to_le_bytes());
         if TITLE.get(place) != Some(&w) {
             name.extend(run().to_le_bytes());
+            RUN_OWN.set(true);
         }
     }
     name
+}
+
+thread_local! {
+    /// A name [`places`] made on this thread since [`take_run_own`] holds
+    /// this run's own number.
+    static RUN_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a name [`places`] made on this thread since the last call holds
+/// this run's own number: its blob is never read in a later run, which must
+/// not pass the pipeline over for it (`super::manifest`).
+pub(crate) fn take_run_own() -> bool {
+    RUN_OWN.replace(false)
+}
+
+/// What [`places`] puts in this run's names, for the identity of the
+/// pipelines' warm manifest (`super::manifest`): nothing where the order does
+/// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
+/// run's own places when it refused one.
+pub(crate) fn identity() -> &'static [u8] {
+    let Some(made) = MADE.get() else {
+        return b"unordered";
+    };
+    let made = made.lock().unwrap_or_else(|e| e.into_inner());
+    if made.samplers.starts_with(&TITLE) {
+        b"title places"
+    } else {
+        b"this run's places"
+    }
 }
 
 /// A number of this run's own.
@@ -211,21 +241,36 @@ mod tests {
         assert_eq!(distinct.len(), TITLE.len());
     }
 
-    /// Needs an NVIDIA card: every listed sampler is accepted and has its
-    /// index as its place; one not listed gets a name of this run's own.
+    /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
+    /// list: every listed sampler is accepted and has its index as its place;
+    /// one not listed gets a name of this run's own. Skipped elsewhere.
     #[test]
-    #[ignore = "needs an NVIDIA card"]
+    #[ignore = "needs an NVIDIA card on native Windows"]
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
+        if crate::host::on_wine() || !nvidia(device) {
+            assert_eq!(identity(), b"unordered");
+            eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
+            return;
+        }
+        assert_eq!(identity(), b"title places");
+        let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
             assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
+            assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[sampler(&other)]);
         assert_eq!(name.len(), 14 + 4 + 16);
+        assert!(take_run_own(), "one not listed has this run's own");
+        assert!(!take_run_own(), "taken");
         assert_eq!(name, places(device, &[sampler(&other)]));
+        assert!(take_run_own());
         assert!(places(device, &[]).is_empty());
+        assert!(!take_run_own());
+        // Samplers made past the list leave the identity as it was.
+        assert_eq!(identity(), b"title places");
     }
 }

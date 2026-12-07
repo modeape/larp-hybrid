@@ -1,9 +1,11 @@
-//! On/off switches read from the environment.
+//! On/off switches, and variables that take one of a few words, read from
+//! the environment.
 //!
-//! The words: `1`, `on`, `true` and `yes` turn a switch on; `0`, `off`,
-//! `false`, `no` and an empty value turn it off. Case is ignored, and so is
-//! surrounding whitespace, which cmd keeps: `set LARP_X=0 && ...` stores
-//! `"0 "`. Any other value turns the switch on, with a warning.
+//! The switch words: `1`, `on`, `true` and `yes` turn a switch on; `0`,
+//! `off`, `false`, `no` and an empty value turn it off. Any other value turns
+//! the switch on, with a warning. A word variable ([`word`]) takes one of the
+//! words its reader lists. Both ignore case, and surrounding whitespace,
+//! which cmd keeps: `set LARP_X=0 && ...` stores `"0 "`.
 
 use std::ffi::OsStr;
 
@@ -26,6 +28,31 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
             true
         }
     }
+}
+
+/// Read the word variable `name` from the environment: the one of `words`
+/// it is set to, `None` when unset or empty, and `None` with a warning for
+/// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
+/// a caller that needs a fixed answer caches it.
+pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
+    word_in(name, std::env::var_os(name).as_deref(), words)
+}
+
+/// Read a word variable from a value already read, as [`word`] does; `name`
+/// is only for the warning. For a reader that keeps its own value parser.
+pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Option<&'a str> {
+    let raw = value?;
+    let lossy = raw.to_string_lossy();
+    let said = lossy.trim();
+    if said.is_empty() {
+        return None;
+    }
+    let found = words.iter().copied().find(|w| w.eq_ignore_ascii_case(said));
+    if found.is_none() {
+        let list = words.join(", ");
+        tracing::warn!("{name}: {raw:?} is none of {list}; ignored");
+    }
+    found
 }
 
 /// What a switch's raw value says.
@@ -51,7 +78,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on};
+    use super::{Said, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -102,5 +129,66 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    const WORDS: &[&str] = &["fast", "title", "free"];
+
+    fn word_str(value: &str) -> Option<&'static str> {
+        word_in("LARP_TEST", Some(OsStr::new(value)), WORDS)
+    }
+
+    #[test]
+    fn word_unset_and_empty_are_none() {
+        assert_eq!(word_in("LARP_TEST", None, WORDS), None, "unset");
+        for value in ["", " ", "\r\n"] {
+            assert_eq!(word_str(value), None, "{value:?} reads as unset");
+        }
+    }
+
+    #[test]
+    fn word_finds_each_listed_word_whatever_its_case_and_padding() {
+        for (value, word) in [
+            ("fast", "fast"),
+            ("title", "title"),
+            ("free", "free"),
+            ("FREE", "free"),
+            ("FAST", "fast"),
+            ("Title", "title"),
+            (" free ", "free"),
+            ("free\r", "free"),
+        ] {
+            assert_eq!(word_str(value), Some(word), "{value:?} should be {word:?}");
+        }
+    }
+
+    #[test]
+    fn word_reads_other_values_as_unset() {
+        // `fre` and `freely` are near the word `free`; `1` is a switch word,
+        // not one of these.
+        for value in ["fre", "freely", "fast title", "\"free\"", "1", "0"] {
+            assert_eq!(word_str(value), None, "{value:?} should not be a word");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn word_reads_a_value_that_is_not_utf8_as_unset() {
+        use std::os::unix::ffi::OsStrExt;
+        let value = OsStr::from_bytes(b"fre\xffe");
+        assert_eq!(word_in("LARP_TEST", Some(value), WORDS), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn word_reads_a_value_that_is_not_utf16_text_as_unset() {
+        use std::os::windows::ffi::OsStringExt;
+        // `free` with a lone surrogate in it.
+        let value = std::ffi::OsString::from_wide(&[0x66, 0x72, 0xD800, 0x65, 0x65]);
+        assert_eq!(word_in("LARP_TEST", Some(&value), WORDS), None);
+    }
+
+    #[test]
+    fn word_with_no_words_reads_everything_as_unset() {
+        assert_eq!(word_in("LARP_TEST", Some(OsStr::new("fast")), &[]), None);
     }
 }

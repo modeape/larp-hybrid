@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 
-use super::{Scope, Store, cached_blob, end, name, path_of, pipeline_in};
+use super::{RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, name, path_of, pipeline_in};
 use crate::host;
 
 const WORDS: usize = 64;
@@ -208,7 +208,7 @@ fn native_windows_compute_blob_dispatch() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)));
+    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
     let root = host::root_signature_from_params(
         &device,
         &[host::root_param_descriptor(
@@ -251,7 +251,7 @@ fn native_windows_compute_blob_dispatch() {
     );
     drop(store);
 
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)));
+    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
     let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
     assert_eq!(
         warm_attempts,

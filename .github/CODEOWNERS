@@ -2,11 +2,19 @@
 # approve, and queue PRs once CI is green (GitHub enforces no self-approval).
 * @gamingwithhomie @larpcity/maintainers @ZerefDragnee1l @vanya890 @ambrosia-works @SteamEngineAmur @ExzoTikStyle @Logan1h @prikhi @erdtreefaithful @owsware @aptenstudio @Kal0s-design @kadiratesdev @smacket-dev @MertBak
 
-# Strictly repository-admin only (CI/workflows, build scripts, dependencies, and PR #376 blob scoping).
+# Strictly repository-admin only (CI/workflows, build scripts, cargo config,
+# dependencies, executable launcher/shell scripts, and PR #376 blob scoping).
 /.github/ @gamingwithhomie
+**/.cargo/ @gamingwithhomie
 **/Cargo.toml @gamingwithhomie
 /Cargo.lock @gamingwithhomie
 **/build.rs @gamingwithhomie
+/docs/launchers/ @gamingwithhomie
+/linux/ @gamingwithhomie
+*.bat @gamingwithhomie
+*.cmd @gamingwithhomie
+*.ps1 @gamingwithhomie
+*.sh @gamingwithhomie
 /crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie
 
 # Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off

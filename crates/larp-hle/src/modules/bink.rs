@@ -52,21 +52,13 @@ const INTRO: (u32, u32, u32) = (3840, 2160, 450);
 /// Whether the first movie has been looked at ([`Mode::Intro`]).
 static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_SKIP_BINK` (`0`, `1` or `all`), as [`larp_core::switch::word`]
+/// reads it.
 fn parse_mode(value: Option<&OsStr>) -> Mode {
-    let Some(value) = value.and_then(OsStr::to_str) else {
-        return Mode::Off;
-    };
-    match value.trim() {
-        "" | "0" => Mode::Off,
-        "1" => Mode::NotLooping,
-        v if v.eq_ignore_ascii_case("all") => Mode::All,
-        v => {
-            tracing::warn!(
-                value = v,
-                "LARP_SKIP_BINK: expected 1 or all; not skipping"
-            );
-            Mode::Off
-        }
+    match larp_core::switch::word_in("LARP_SKIP_BINK", value, &["0", "1", "all"]) {
+        Some("1") => Mode::NotLooping,
+        Some("all") => Mode::All,
+        _ => Mode::Off,
     }
 }
 

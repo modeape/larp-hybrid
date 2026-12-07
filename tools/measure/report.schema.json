@@ -1,0 +1,418 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "larp-measure-report@1",
+  "title": "larp measurement report",
+  "description": "Redacted report for one tools/measure run, written by tools/measure/analyze.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "tag",
+    "utc",
+    "scene_id",
+    "console",
+    "status",
+    "exit_code",
+    "identity",
+    "host",
+    "capture",
+    "metrics",
+    "measure_sec",
+    "env",
+    "extra_args",
+    "flags",
+    "evidence",
+    "source"
+  ],
+  "properties": {
+    "schema": {
+      "const": "larp-measure-report@1"
+    },
+    "tag": {
+      "type": "string",
+      "minLength": 1
+    },
+    "utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$"
+    },
+    "scene_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "console": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "status": {
+      "enum": [
+        "pass",
+        "fail",
+        "inconclusive"
+      ]
+    },
+    "exit_code": {
+      "enum": [
+        0,
+        1,
+        2
+      ]
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "larp_sha256",
+        "larp_name",
+        "game_sha256",
+        "save_sha256",
+        "settings_sha256",
+        "options_sha256",
+        "presentmon_sha256",
+        "presentmon_version"
+      ],
+      "properties": {
+        "larp_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "larp_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "game_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "save_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "settings_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "options_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "presentmon_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "presentmon_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gpu",
+        "driver",
+        "cpu",
+        "ram_bytes",
+        "os",
+        "windows_build",
+        "python"
+      ],
+      "properties": {
+        "gpu": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "driver": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cpu": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ram_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "os": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "windows_build": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "python": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "valid",
+        "reason",
+        "load_s",
+        "seconds",
+        "presents",
+        "samples",
+        "samples_with_picture",
+        "integrity",
+        "presentmon_exit",
+        "title_exit_code"
+      ],
+      "properties": {
+        "valid": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "load_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "seconds": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "presents": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "samples": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "samples_with_picture": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "integrity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "presentmon_exit": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "title_exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fps",
+        "median_ms",
+        "p95_ms",
+        "p99_ms",
+        "max_ms",
+        "frames_over_250ms",
+        "frames_over_500ms",
+        "frames_over_1000ms",
+        "card_vram_mb",
+        "process_vram_mb",
+        "working_set_mb",
+        "busy_threads"
+      ],
+      "properties": {
+        "fps": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "median_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p95_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p99_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_ms": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "frames_over_250ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "frames_over_500ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "frames_over_1000ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "card_vram_mb": {
+          "$ref": "#/$defs/stat"
+        },
+        "process_vram_mb": {
+          "$ref": "#/$defs/stat"
+        },
+        "working_set_mb": {
+          "$ref": "#/$defs/stat"
+        },
+        "busy_threads": {
+          "$ref": "#/$defs/stat"
+        }
+      }
+    },
+    "measure_sec": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "extra_args": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "flags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary_sha256",
+        "csv_sha256",
+        "log_sha256"
+      ],
+      "properties": {
+        "summary_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "csv_sha256": {
+          "$ref": "#/$defs/hash"
+        },
+        "log_sha256": {
+          "$ref": "#/$defs/hash"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "hash": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "stat": {
+      "anyOf": [
+        {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min": {
+              "type": "number"
+            },
+            "median": {
+              "type": "number"
+            },
+            "max": {
+              "type": "number"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

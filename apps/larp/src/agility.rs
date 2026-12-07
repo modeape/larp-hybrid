@@ -89,7 +89,14 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
         (0..sections).find_map(|i| {
             let s = table + i * 40;
             let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
+            // A corrupt or hostile header can hold an `va` near `u32::MAX`
+            // whose end wraps; checked arithmetic treats that as no match.
+            // The offset `rva - va + raw` can overflow the same way.
+            let end = va.checked_add(size.max(raw_size))?;
+            if va <= rva && rva < end {
+                return (rva - va).checked_add(raw).map(|off| off as usize);
+            }
+            None
         })
     };
     let exports = offset(u32_at(optional + 112)?)?;
@@ -149,5 +156,63 @@ mod tests {
     fn a_file_that_is_no_pe_exports_no_version() {
         assert_eq!(exported_sdk_version(&[0u8; 256]), None);
         assert_eq!(exported_sdk_version(b"MZ"), None);
+    }
+
+    /// A synthetic minimal PE32+ with one section mapping rva `va` (and the
+    /// export directory built at it) to file offset 0x200, `size` bytes.
+    fn synthetic_pe(va: u32, size: u32) -> Vec<u8> {
+        let (pe, raw) = (0x80usize, 0x200usize);
+        let optional = pe + 24;
+        let table = optional + 120; // SizeOfOptionalHeader
+        // The export directory is the first data directory, at rva `va`.
+        let at = |rva: u32| raw + (rva.wrapping_sub(va)) as usize;
+        let mut dll = vec![0u8; raw + size as usize];
+        // The bytes to write, at rvas from `va`, as (rva, bytes) pairs.
+        let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut put = |rva: u32, bytes: Vec<u8>| writes.push((rva, bytes));
+        dll[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        dll[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        dll[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        dll[pe + 20..pe + 22].copy_from_slice(&120u16.to_le_bytes()); // SizeOfOptionalHeader
+        dll[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
+        dll[optional + 112..optional + 116].copy_from_slice(&va.to_le_bytes());
+        // One name, "D3D12SDKVersion", whose function points at the value.
+        // (Wrapping: a section whose end wraps u32 holds no export data.)
+        put(va.wrapping_add(24), (1u32).to_le_bytes().to_vec()); // NumberOfNames
+        put(va.wrapping_add(28), va.wrapping_add(0x28).to_le_bytes().to_vec()); // AddressOfFunctions
+        put(va.wrapping_add(32), va.wrapping_add(0x2c).to_le_bytes().to_vec()); // AddressOfNames
+        put(va.wrapping_add(36), va.wrapping_add(0x30).to_le_bytes().to_vec()); // AddressOfNameOrdinals
+        put(va.wrapping_add(0x28), va.wrapping_add(0x42).to_le_bytes().to_vec());
+        put(va.wrapping_add(0x2c), va.wrapping_add(0x32).to_le_bytes().to_vec());
+        put(va.wrapping_add(0x30), (0u16).to_le_bytes().to_vec()); // ordinal 0
+        put(va.wrapping_add(0x32), b"D3D12SDKVersion\0".to_vec());
+        put(va.wrapping_add(0x42), (620u32).to_le_bytes().to_vec());
+        // Only write what fits inside the section: a section whose end
+        // wraps u32 holds no export data, and the parser must reject it.
+        for (rva, bytes) in writes {
+            let start = at(rva);
+            if start + bytes.len() <= dll.len() {
+                dll[start..start + bytes.len()].copy_from_slice(&bytes);
+            }
+        }
+        // The single section header: VirtualSize, VirtualAddress,
+        // SizeOfRawData, PointerToRawData.
+        dll[table + 8..table + 12].copy_from_slice(&size.to_le_bytes());
+        dll[table + 12..table + 16].copy_from_slice(&va.to_le_bytes());
+        dll[table + 16..table + 20].copy_from_slice(&size.to_le_bytes());
+        dll[table + 20..table + 24].copy_from_slice(&(raw as u32).to_le_bytes());
+        dll
+    }
+
+    #[test]
+    fn a_well_formed_synthetic_pe32_exports_its_version() {
+        assert_eq!(exported_sdk_version(&synthetic_pe(0x1000, 0x60)), Some(620));
+    }
+
+    #[test]
+    fn a_section_whose_end_wraps_u32_exports_no_version() {
+        // `va + size` overflows u32: checked arithmetic treats it as no
+        // match rather than panicking (debug) or wrapping (release).
+        assert_eq!(exported_sdk_version(&synthetic_pe(u32::MAX - 8, 16)), None);
     }
 }

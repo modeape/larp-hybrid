@@ -227,55 +227,46 @@ unsafe fn notch(owner: usize, player: usize) {
     }
 }
 
+/// The five bytes of `call PRODUCER` at `CALL_SITE`.
+const EXPECTED_CALL: [u8; 5] = {
+    let rel = (PRODUCER as isize - (CALL_SITE + 5) as isize) as i32;
+    let b = rel.to_le_bytes();
+    [0xE8, b[0], b[1], b[2], b[3]]
+};
+
 /// Wraps the vehicle producer's call so the PS5 notch block runs after it.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
 pub unsafe fn install(base: usize, size: usize, log: bool, active: bool) {
-    use windows_sys::Win32::System::Memory::{
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
-    };
     if CALL_SITE + 5 > size {
         return;
     }
-    let site = (base + CALL_SITE) as *mut u8;
-    // SAFETY: inside the mapped image (checked above); nothing runs yet.
-    unsafe {
-        let rel = std::ptr::read_unaligned(site.add(1) as *const i32);
-        if *site != 0xe8
-            || (base + CALL_SITE + 5).wrapping_add(rel as isize as usize) != base + PRODUCER
-        {
-            tracing::warn!(
-                "R2 notch: not installed, the call is not the expected one (another build?)"
-            );
-            return;
-        }
-        BASE.store(base, Ordering::Relaxed);
-        LOG.store(log as usize, Ordering::Relaxed);
-        ACTIVE.store(active, Ordering::Relaxed);
-        let page = match crate::tls::near(base, size) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(error = %e, "R2 notch: not installed, no page near the image");
-                return;
+    let target = base + CALL_SITE;
+    // SAFETY: inside the mapped image (`CALL_SITE + 5 <= size`), `producer`
+    // has the vehicle producer's signature and lives for the process, and
+    // nothing of the image runs yet. `detour::call_site` checks `EXPECTED_CALL`,
+    // validates 32-bit displacement reach, restores page protections, and
+    // flushes the instruction cache on both the relay and the call site.
+    if let Err(error) =
+        unsafe { crate::detour::call_site(target, &EXPECTED_CALL, producer as *const () as usize) }
+    {
+        match error {
+            crate::detour::DetourError::OtherCode(_) => {
+                tracing::warn!(
+                    "R2 notch: not installed, the call is not the expected one (another build?)"
+                );
             }
-        };
-        // mov rax, imm64; jmp rax
-        let mut code = vec![0x48, 0xb8];
-        code.extend((producer as *const () as usize).to_le_bytes());
-        code.extend([0xff, 0xe0]);
-        std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
-        let mut old = 0;
-        VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old);
-        let rel = (page as isize - (base + CALL_SITE + 5) as isize) as i32;
-        if VirtualProtect(site as _, 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            tracing::warn!("R2 notch: not installed, the call would not become writable");
-            return;
+            error => {
+                tracing::warn!(%error, "R2 notch: not installed");
+            }
         }
-        std::ptr::write_unaligned(site.add(1) as *mut i32, rel);
-        VirtualProtect(site as _, 5, old, &mut old);
+        return;
     }
+    BASE.store(base, Ordering::Relaxed);
+    LOG.store(log as usize, Ordering::Relaxed);
+    ACTIVE.store(active, Ordering::Relaxed);
     if active {
         tracing::info!(
             "R2 notch: the PS5 vehicle block runs after the title's vehicle trigger producer"
@@ -310,5 +301,15 @@ mod tests {
         assert!(!decide(0, true, false, 0.0, &mut r));
         // At rest with a reset record: -1 is within reach only of -1.
         assert!(decide(0, true, false, -1.0, &mut r));
+    }
+
+    #[test]
+    fn expected_call_targets_producer() {
+        assert_eq!(EXPECTED_CALL[0], 0xE8);
+        let rel = i32::from_le_bytes(EXPECTED_CALL[1..5].try_into().unwrap());
+        assert_eq!(
+            (CALL_SITE + 5).wrapping_add_signed(rel as isize),
+            PRODUCER
+        );
     }
 }
