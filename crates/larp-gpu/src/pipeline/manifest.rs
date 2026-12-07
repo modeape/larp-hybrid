@@ -445,8 +445,9 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), every switch a translation reads
+/// (`host_uses_wave32`), whether the host is NVIDIA's (`host_nvidia`),
+/// whether SM 6.2 native FP16 is active (`native_fp16`), the host's float
+/// lowering mode (`host_float_bits`), every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
@@ -467,7 +468,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     crate::descriptor::host::probe_view_limit();
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&[
+        u8::from(larp_shader::emit::host_uses_wave32()),
+        u8::from(larp_shader::emit::native_fp16()),
+        u8::from(larp_shader::emit::host_nvidia()),
+    ]);
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
