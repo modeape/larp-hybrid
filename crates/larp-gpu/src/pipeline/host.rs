@@ -402,6 +402,10 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// It unpacks raw-view alignment shifts from bits 29..30 of
+    /// `SLOT_TABLES` words (`true` for translated shaders, `false` for HLSL
+    /// replacements that read plain slot indices and `t<SLOT_SHIFTS>`).
+    pub(crate) packed_shifts: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -528,6 +532,7 @@ impl Plan {
             .collect();
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
+            packed_shifts: !t.replaced,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,

@@ -843,6 +843,16 @@ fn reads_positions(file: &File) -> bool {
     })
 }
 
+/// Whether a container binds the raw-view shift table (`t<SLOT_SHIFTS> space1`).
+fn reads_shifts(bindings: &[Binding]) -> bool {
+    bindings.iter().any(|b| {
+        b.kind == 4
+            && !b.structure
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper).contains(&u32::from(SLOT_SHIFTS))
+    })
+}
+
 /// vkd3d-proton's hash of a shader (`vkd3d_shader_hash`, FNV-1 over the
 /// bytes): the name of its dumps (`VKD3D_SHADER_DUMP_PATH`).
 fn fnv1(bytes: &[u8]) -> u64 {
@@ -989,7 +999,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1002,6 +1012,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // Translated table-bound shaders unpack raw-view shifts from `SLOT_TABLES`
+    // and no longer declare `SLOT_SHIFTS`; keep declaring it for replacements
+    // that still bind `t<SLOT_SHIFTS>`.
+    if reads_shifts(&file.bindings) && !with.root_srvs.contains(&SLOT_SHIFTS) {
+        with.root_srvs.push(SLOT_SHIFTS);
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1308,6 +1324,39 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn reads_shifts_detects_raw_slot_shifts_srv_only() {
+        use super::{Binding, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, reads_shifts};
+
+        let raw_shifts = Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_SHIFTS),
+            upper: u32::from(SLOT_SHIFTS),
+            structure: false,
+        };
+        assert!(reads_shifts(&[raw_shifts]));
+
+        let range_with_shifts = Binding {
+            kind: 4,
+            space: ROOT_CBV_SPACE,
+            lower: u32::from(SLOT_TABLES),
+            upper: u32::from(SLOT_SHIFTS),
+            structure: false,
+        };
+        assert!(reads_shifts(&[range_with_shifts]));
+
+        // Structure SRV, wrong kind (UAV), wrong space, or different register must not match.
+        assert!(!reads_shifts(&[Binding { structure: true, ..raw_shifts }]));
+        assert!(!reads_shifts(&[Binding { kind: 7, ..raw_shifts }]));
+        assert!(!reads_shifts(&[Binding { space: 0, ..raw_shifts }]));
+        assert!(!reads_shifts(&[Binding {
+            lower: u32::from(SLOT_TABLES),
+            upper: u32::from(SLOT_TABLES),
+            ..raw_shifts
+        }]));
     }
 }
 

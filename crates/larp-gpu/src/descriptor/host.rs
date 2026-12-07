@@ -1168,6 +1168,12 @@ impl HostHeap {
         self.shifts.as_ref().map(|s| &s.0)
     }
 
+    /// CPU shadow of raw view shifts by host slot (`Shifts::held`), for
+    /// packing into `SLOT_TABLES` words without reading upload memory back.
+    pub(crate) fn shifts_held(&self) -> Option<&[std::sync::atomic::AtomicU8]> {
+        self.shifts.as_ref().map(|s| &*s.2.held)
+    }
+
     /// Host slot `index` now holds a view that begins `shift` bytes before
     /// the console's view it was made from (0: any view but a raw buffer
     /// view made so; see the field). Written with the slot's descriptor,
