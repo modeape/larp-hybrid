@@ -1,8 +1,8 @@
 # Windows Launcher Templates (KB+M, Xbox, PlayStation)
 
-Ready-to-use, pure-ASCII `.bat` launchers for the root of a `Larp\` runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
+Ready-to-use, pure-ASCII `.bat` launchers for the root of a LarpCity `Larp\` runtime folder (next to `bin\`, `controls.ini`, `cache\`, and `data\`).
 
-Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`.
+Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`. The console window of each play launcher is titled `LarpCity - Series S/X (...)`; folder, file and `LARP_*` variable names are unchanged.
 
 ## Quick Usage
 

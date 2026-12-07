@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Larp - Series S (Xbox Gamepad)
+title LarpCity - Series S (Xbox Gamepad)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 

@@ -123,13 +123,15 @@ if __name__ == "__main__":
     if not rows:
         parser.error("No complete windows in this UTC range")
     result = summarize(rows)
-    if any(args.output.with_suffix(ext).exists() for ext in (".csv", ".json")):
+    csv_path = args.output.parent / (args.output.name + ".csv")
+    json_path = args.output.parent / (args.output.name + ".json")
+    if csv_path.exists() or json_path.exists():
         parser.error("Choose a new output name")
-    with args.output.with_suffix(".csv").open("x", newline="", encoding="utf-8") as dest:
+    with csv_path.open("x", newline="", encoding="utf-8") as dest:
         writer = csv.DictWriter(dest, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
         writer.writeheader()
         writer.writerows(rows)
     out = json.dumps(result, indent=2)
-    with args.output.with_suffix(".json").open("x", encoding="utf-8") as dest:
+    with json_path.open("x", encoding="utf-8") as dest:
         dest.write(out + "\n")
     print(out)

@@ -226,12 +226,20 @@ fn controls_path() -> PathBuf {
 }
 
 fn controls_value(key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(controls_path()).ok()?;
-    text.lines().find_map(|l| {
-        let t = l.split([';', '#']).next()?.trim();
-        let (k, v) = t.split_once('=')?;
-        k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_owned())
-    })
+    controls_value_at(&controls_path(), key)
+}
+
+/// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
+/// it (UTF-16 or a code page too).
+fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
+    controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
+}
+
+/// `key`'s value in a `controls.ini` text as the game reads it
+/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
+/// byte order mark skipped.
+fn controls_value_in(text: &str, key: &str) -> Option<String> {
+    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
@@ -256,9 +264,11 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
         .lines()
         .map(|l| {
             let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
-            if k.is_some_and(|k| k.eq_ignore_ascii_case(key)) {
+            // (A byte order mark before the first key is kept, not taken as part of it.)
+            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
                 found = true;
-                format!("{key} = {to}")
+                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
+                format!("{bom}{key} = {to}")
             } else {
                 l.to_owned()
             }
@@ -595,6 +605,39 @@ mod tests {
         );
     }
 
+    /// A start option's row reads a UTF-16 controls.ini, and a first key
+    /// after a UTF-8 byte order mark, as the game does: the value in the
+    /// file, not the default.
+    #[test]
+    fn a_row_reads_its_value_from_a_utf16_or_bom_controls_ini() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-read16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let wide = dir.join("wide.ini");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&wide, bytes).expect("the file written");
+        let bom = dir.join("bom.ini");
+        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("the file written");
+        let (from_wide, from_bom) = (controls_value_at(&wide, "sensitivity"), controls_value_at(&bom, "sensitivity"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_wide.as_deref(), Some("2"));
+        assert_eq!(from_bom.as_deref(), Some("1.5"));
+    }
+
+    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
+    /// order mark is changed in place, not written a second time at the end.
+    #[test]
+    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "sensitivity", "3").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
+    }
+
     /// A missing controls.ini is made with the one line; one that is there
     /// but cannot be read (here a folder by that name) is not written over.
     #[test]
@@ -662,6 +705,17 @@ mod tests {
         assert_eq!(after_again.as_deref(), Some("borderless"));
         assert_eq!(after_off, None);
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
+    }
+
+    #[test]
+    fn a_controls_row_shows_the_value_the_game_reads() {
+        // `crate::modules::gameinput::mouse` takes a key's last line, skips
+        // empty values and a byte order mark; the row must show the same.
+        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
+        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
+        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
+        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
     }
 
     #[test]

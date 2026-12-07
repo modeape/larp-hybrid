@@ -1010,16 +1010,17 @@ impl Decoder {
     /// Goes on from what another decoder of the same channels carried
     /// ([`Decoder::carry`]); one of other channels is not taken.
     pub fn resume(&mut self, carry: &Carry) -> bool {
-        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels
+            || (0..self.channels).any(|c| {
+                let len = usize::from(carry.block_len[c]);
+                !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two()
+            })
+        {
             return false;
         }
         self.reset();
         for c in 0..self.channels {
-            let len = usize::from(carry.block_len[c]);
-            if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
-                return false;
-            }
-            self.ch[c].prev_block_len = len;
+            self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
             for i in 0..FRAME_SAMPLES / 2 {
                 self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
             }
@@ -2531,5 +2532,23 @@ mod tests {
         assert!(dec.decode(&frame, total_bits, &mut out).is_err());
         assert_eq!(out.len(), FRAME_SAMPLES);
         assert!(out.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn resume_rejects_invalid_block_len_without_clobbering_state() {
+        let mut dec = Decoder::new(2, 48_000);
+        let initial = Carry {
+            block_len: [128, 256],
+            samples: (0..FRAME_SAMPLES).map(|i| ((i % 100) as i16) * 100).collect(),
+        };
+        assert!(dec.resume(&initial));
+        let before = dec.carry();
+
+        let bad = Carry {
+            block_len: [256, 100],
+            samples: vec![4096; FRAME_SAMPLES],
+        };
+        assert!(!dec.resume(&bad));
+        assert_eq!(dec.carry(), before);
     }
 }

@@ -4177,13 +4177,24 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
+///
+/// Uses `RWStructuredBuffer<uint>` (like `indirect.rs` and `host.rs`) instead of
+/// `RWByteAddressBuffer::Load4`: Wine's builtin `d3dcompiler_47` (vkd3d-shader) does not
+/// implement `Load4` on `RWByteAddressBuffer`, which otherwise fails compilation and disables
+/// host ray tracing on Linux/Proton unless native Microsoft `d3dcompiler_47.dll` is installed.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
+RWStructuredBuffer<uint> pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    uint s = source >> 2;
+    uint d = dest >> 2;
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+        uint off = 4u * q;
+        pool[d + off]      = pool[s + off];
+        pool[d + off + 1u] = pool[s + off + 1u];
+        pool[d + off + 2u] = pool[s + off + 2u];
+        pool[d + off + 3u] = pool[s + off + 3u];
     }
 }
 ";
@@ -5297,6 +5308,38 @@ mod live_parts_tests {
             )
         };
         assert!(res.is_ok(), "TRIANGLES shader failed to compile: {res:?}");
+        let blob = code.expect("compiled DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn copy_shader_uses_structured_uav_and_compiles() {
+        use super::{COPY, D3DCompile, ID3DBlob, PCSTR, s};
+
+        assert!(COPY.contains("RWStructuredBuffer<uint>"));
+        assert!(!COPY.contains("RWByteAddressBuffer"));
+        assert!(!COPY.contains(".Load4("));
+
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                COPY.as_ptr().cast(),
+                COPY.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(res.is_ok(), "COPY shader failed to compile: {res:?}");
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);

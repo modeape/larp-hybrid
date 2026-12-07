@@ -4628,6 +4628,32 @@ mod tests {
     fn the_host_takes_every_null_view_description() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::core::Interface;
+        // Turning the debug layer on removes every device the process has
+        // made already, the host's that the other hardware tests share among
+        // them, and every later one then fails to make a device (0x887A0007).
+        // So this runs in a process of its own.
+        const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "descriptor::host::tests::the_host_takes_every_null_view_description",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("the test binary started again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
         // SAFETY: plain D3D12 calls on objects made here; slot 0 of the heap.
         unsafe {
             let mut debug: Option<ID3D12Debug> = None;

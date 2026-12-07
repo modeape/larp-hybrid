@@ -731,7 +731,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -1533,6 +1533,100 @@ mod queue_tests {
             name: std::ptr::null(),
         }
     }
+
+    #[test]
+    fn submit_keeps_command_capacity_and_global_read_order_across_batches() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+        let mut capacity = None;
+        let mut address = None;
+        for (batch, id) in [1, 2, 1].into_iter().enumerate() {
+            let lane = lanes.lanes.get_mut(&id).unwrap();
+            for item in 0..4 {
+                let mut request = test_req(16, 0);
+                request.tag = (batch * 4 + item) as u64;
+                lane.unsubmitted.push(Command::Read(request, None));
+            }
+            if id == 1 {
+                let held = *capacity.get_or_insert(lane.unsubmitted.capacity());
+                let at = *address.get_or_insert(lane.unsubmitted.as_ptr());
+                assert_eq!(lane.unsubmitted.capacity(), held);
+                assert_eq!(lane.unsubmitted.as_ptr(), at);
+            }
+            lanes.submit(id);
+            let lane = &lanes.lanes[&id];
+            assert!(lane.unsubmitted.is_empty());
+            if id == 1 {
+                assert_eq!(lane.unsubmitted.capacity(), capacity.unwrap());
+                assert_eq!(lane.unsubmitted.as_ptr(), address.unwrap());
+            }
+        }
+        assert_eq!(lanes.next_seq, 12);
+        let mut reads: Vec<_> = lanes.lanes.values().flat_map(|lane| {
+            lane.reads.iter().map(|(seq, request, _, _)| (*seq, request.tag))
+        }).collect();
+        reads.sort_unstable();
+        assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
+        lanes.submit(1);
+        assert_eq!(lanes.next_seq, 12);
+        assert_eq!(lanes.lanes[&1].unsubmitted.capacity(), capacity.unwrap());
+    }
+
+    fn status_array_for_test(count: u32) -> Array {
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(create_status_array(std::ptr::null(), count, std::ptr::null(), std::ptr::null(), &mut raw), S_OK);
+        raw.cast()
+    }
+
+    fn test_status(array: Array, index: u32) -> Command {
+        add_ref_instance(array);
+        unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
+        Command::Status(Status { array, index, submitted: Stamp::now() })
+    }
+
+    #[test]
+    fn repeated_submit_preserves_status_boundaries_and_releases_status_ownership() {
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        for _ in 0..3 {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            lane.unsubmitted.push(test_status(array, 0));
+            lane.unsubmitted.push(Command::Read(test_req(16, 0), None));
+            lane.unsubmitted.push(test_status(array, 1));
+            lanes.submit(1);
+            assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 3);
+            let first = lanes.start().unwrap();
+            let second = lanes.start().unwrap();
+            lanes.finish(&second, Err(E_INVALIDARG));
+            assert_eq!(status_result(array, 0), E_PENDING);
+            assert_eq!(status_result(array, 1), E_PENDING);
+            lanes.finish(&first, Ok(()));
+            assert_eq!(status_result(array, 0), S_OK);
+            assert_eq!(status_result(array, 1), E_INVALIDARG);
+            assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+            assert!(lanes.lanes[&1].statuses.is_empty());
+            assert!(lanes.lanes[&1].running.is_empty());
+        }
+        release(array);
+    }
+
+    #[test]
+    fn closing_unsubmitted_status_releases_ownership_without_completing_it() {
+        let queue = queue_for_test();
+        let array = status_array_for_test(1);
+        enqueue_status(queue, array, 0);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 2);
+        close(queue);
+        assert_eq!(status_result(array, 0), E_PENDING);
+        assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
+        release(queue);
+        release(array);
+    }
+
+    include!("dstorage/submit_bench.rs");
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes

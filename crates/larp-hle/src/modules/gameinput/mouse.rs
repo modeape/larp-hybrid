@@ -246,14 +246,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "move_up",
         aliases: &["moveup"],
         label: "Move forward / Gas",
-        about: "Move forward on foot, or accelerate in a vehicle.",
+        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
         default_text: "W",
     },
     ControlMeta {
         key: "move_down",
         aliases: &["movedown"],
         label: "Move backward / Brake",
-        about: "Move backward on foot, or brake/reverse in a vehicle.",
+        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise RMB.",
         default_text: "S",
     },
     ControlMeta {
@@ -584,10 +584,10 @@ struct Bindings {
     focus_vks: Vec<u8>,
     left_trigger_vk: u8,
     right_trigger_vk: u8,
-    move_up: u8,
-    move_down: u8,
-    move_left: u8,
-    move_right: u8,
+    move_up: Vec<u8>,
+    move_down: Vec<u8>,
+    move_left: Vec<u8>,
+    move_right: Vec<u8>,
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
@@ -762,7 +762,7 @@ fn normalize_rebind_vk(vk: u8) -> u8 {
     }
 }
 
-fn parse_ini_text(text: &str) -> HashMap<String, String> {
+pub(crate) fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let t = line.split([';', '#']).next().unwrap_or("").trim();
@@ -830,6 +830,41 @@ struct LiveStore {
     profile: Profile,
 }
 
+/// The places a `controls.ini` is looked for, in order: `searched` (the
+/// environment's, the Larp folder's, the folder of `larp.exe`, the working
+/// folder), then the folder of the title's `settings.ini` (its data folder,
+/// by `LARP_DATA_DIR` or in the user's folder), each place once (the folder
+/// of `larp.exe` is often the working folder).
+/// The first of `candidates` that can be read, with its text (an empty
+/// file counts: it is the user's, and says "no custom keys"); and the
+/// places tried, in order, up to and with it.
+fn first_controls(candidates: &[PathBuf]) -> (Option<(PathBuf, String)>, Vec<String>) {
+    let mut tried = Vec::new();
+    for path in candidates {
+        tried.push(path.display().to_string());
+        if let Some(text) = read_controls(path) {
+            return (Some((path.clone(), text)), tried);
+        }
+    }
+    (None, tried)
+}
+
+fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -> Vec<PathBuf> {
+    if let Some(dir) = settings.parent().filter(|d| !d.as_os_str().is_empty()) {
+        searched.push(dir.join("controls.ini"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    searched.retain(|p| seen.insert(place_key(p)));
+    searched
+}
+
+/// What makes two candidate paths one place on Windows: its paths ignore
+/// case and take either slash, so `C:\Games\Larp` and `c:/games/larp` name
+/// the same folder.
+fn place_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
 fn default_controls_save_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
         let trimmed = explicit.trim();
@@ -875,6 +910,29 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
         }
     }
     out
+}
+
+fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Vec<u8> {
+    for &name in names {
+        if let Some(raw) = custom.get(name) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+                return Vec::new();
+            }
+            let mut parsed = Vec::new();
+            for part in trimmed.split(',') {
+                if let Some(vk) = parse_vk(part.trim())
+                    && !parsed.contains(&vk)
+                {
+                    parsed.push(vk);
+                }
+            }
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    vec![default]
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
@@ -965,10 +1023,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         focus_vks: key_for(&["focus"], 0x14),
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
         right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: single_key(&["moveup", "move_up"], b'W'),
-        move_down: single_key(&["movedown", "move_down"], b'S'),
-        move_left: single_key(&["moveleft", "move_left"], b'A'),
-        move_right: single_key(&["moveright", "move_right"], b'D'),
+        move_up: key_list(custom, &["moveup", "move_up"], b'W'),
+        move_down: key_list(custom, &["movedown", "move_down"], b'S'),
+        move_left: key_list(custom, &["moveleft", "move_left"], b'A'),
+        move_right: key_list(custom, &["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
@@ -1096,22 +1154,19 @@ fn store() -> &'static Mutex<LiveStore> {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
-        let mut tried: Vec<String> = Vec::new();
-        for path in &candidates {
-            tried.push(path.display().to_string());
-            if let Some(text) = read_controls(path) {
-                custom = parse_ini_text(&text);
-                raw_text = text;
-                loaded_path = Some(path.clone());
-                tracing::info!(
-                    path = %path.display(),
-                    entries = custom.len(),
-                    "loaded custom controls.ini"
-                );
-                break;
-            }
+        let candidates = controls_candidates(candidates, &crate::runtime::title().settings_file());
+        let (found, tried) = first_controls(&candidates);
+        if let Some((path, text)) = found {
+            custom = parse_ini_text(&text);
+            raw_text = text;
+            tracing::info!(
+                path = %path.display(),
+                entries = custom.len(),
+                "loaded custom controls.ini"
+            );
+            loaded_path = Some(path);
         }
-        if custom.is_empty() {
+        if loaded_path.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
                 "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Larp folder (next to options.ini), or set LARP_CONTROLS_INI to its full path"
@@ -1599,7 +1654,7 @@ impl Profile {
     pub(crate) fn parse(text: &str) -> Option<Profile> {
         match text.trim().to_ascii_lowercase().as_str() {
             "modern" | "default" => Some(Profile::Modern),
-            "classic" | "gta5" => Some(Profile::Classic),
+            "classic" => Some(Profile::Classic),
             "custom" => Some(Profile::Custom),
             _ => None,
         }
@@ -1923,7 +1978,6 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         }
         first
     };
-    let one = |vk: u8| if vk != 0 { vec![vk] } else { Vec::new() };
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
@@ -1956,10 +2010,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
         (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
         (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
-        (C::LeftStickUp, one(cfg.move_up)),
-        (C::LeftStickDown, one(cfg.move_down)),
-        (C::LeftStickLeft, one(cfg.move_left)),
-        (C::LeftStickRight, one(cfg.move_right)),
+        (C::LeftStickUp, cfg.move_up.clone()),
+        (C::LeftStickDown, cfg.move_down.clone()),
+        (C::LeftStickLeft, cfg.move_left.clone()),
+        (C::LeftStickRight, cfg.move_right.clone()),
     ]
 }
 
@@ -2632,16 +2686,23 @@ fn apply_driving_overrides(
             0.0
         }
     };
+    let on_any = |vks: &[u8]| -> f32 {
+        if any_bound_vk_held(keys, mb, vks) {
+            1.0
+        } else {
+            0.0
+        }
+    };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
     if cinematic {
-        *left_trigger = (*left_trigger).max(on(cfg.move_down));
-        *right_trigger = (*right_trigger).max(on(cfg.move_up));
+        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
+        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
+        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -2749,8 +2810,8 @@ fn apply_flight_overrides(
     let free = |vks: &[u8]| -> f32 {
         if vks.iter().any(|&vk| !f.claims(vk) && bound_vk_held(keys, mb, vk)) { 1.0 } else { 0.0 }
     };
-    *left_x = (held(&f.roll_right) - held(&f.roll_left) + free(&[cfg.move_right]) - free(&[cfg.move_left])).clamp(-1.0, 1.0);
-    *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
+    *left_x = (held(&f.roll_right) - held(&f.roll_left) + free(&cfg.move_right) - free(&cfg.move_left)).clamp(-1.0, 1.0);
+    *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&cfg.move_up) - free(&cfg.move_down)).clamp(-1.0, 1.0);
     *right_trigger = right_trigger.max(held(&f.throttle_up));
     *left_trigger = left_trigger.max(held(&f.throttle_down));
     // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
@@ -2777,13 +2838,6 @@ fn stronger(key: f32, mouse: f32) -> f32 {
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
@@ -2796,6 +2850,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
+    };
+    let on_any = |vks: &[u8]| -> f32 {
+        if any_bound_vk_held(keys, mb, vks) {
+            1.0
+        } else {
+            0.0
+        }
     };
 
     // Where the player sits, read only when a seat feature is on.
@@ -2848,8 +2909,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let scope_zoom = scroll_scope_zoom() && !driving && !flying && !wheel_open && left_trigger > 0.5;
     buttons |= wheel_button_for(wheel, scope_zoom);
 
-    let mut left_y = on(cfg.move_up) - on(cfg.move_down);
-    let mut left_x = on(cfg.move_right) - on(cfg.move_left);
+    let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
+    let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
         apply_driving_overrides(
             &cfg,
@@ -3026,6 +3087,31 @@ mod tests {
     }
 
     #[test]
+    fn directional_controls_accept_comma_separated_alternatives() {
+        use larp_core::pad::PadControl as C;
+        let custom = parse_ini_text(
+            "move_up = W, Up, W\nmove_down = S, Down\nmove_left = A, Left\nmove_right = D, Right\n",
+        );
+        let cfg = build_bindings(&custom);
+        assert_eq!(cfg.move_up, vec![b'W', 0x26]);
+        assert_eq!(cfg.move_down, vec![b'S', 0x28]);
+        assert_eq!(cfg.move_left, vec![b'A', 0x25]);
+        assert_eq!(cfg.move_right, vec![b'D', 0x27]);
+
+        let bound = bound_keys_of(&cfg);
+        assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W', 0x26]);
+        assert_eq!(keys_of(&bound, C::LeftStickDown), vec![b'S', 0x28]);
+        assert_eq!(keys_of(&bound, C::LeftStickLeft), vec![b'A', 0x25]);
+        assert_eq!(keys_of(&bound, C::LeftStickRight), vec![b'D', 0x27]);
+        assert!(any_bound_vk_held(&[ks(0x26)], 0, &cfg.move_up));
+        assert!(any_bound_vk_held(&[ks(b'W')], 0, &cfg.move_up));
+        assert!(!any_bound_vk_held(&[ks(b'X')], 0, &cfg.move_up));
+
+        let unbound = build_bindings(&parse_ini_text("move_up = none\n"));
+        assert!(unbound.move_up.is_empty());
+    }
+
+    #[test]
     fn reset_controls_text_preserves_keyboard_driving_on_and_off() {
         for (enabled, expected) in [(false, "0"), (true, "1")] {
             let parsed = parse_ini_text(&default_controls_ini_text(enabled));
@@ -3083,8 +3169,8 @@ mod tests {
     }
 
     #[test]
-    fn older_classic_and_gta5_files_take_the_mouse_shortcut_without_overwriting_edits() {
-        for (name, jump, melee) in [("classic", "MOUSE3, B", None), ("gta5", "none", Some("MOUSE3, B"))] {
+    fn older_classic_files_take_the_mouse_shortcut_without_overwriting_edits() {
+        for (name, jump, melee) in [("classic", "MOUSE3, B", None), ("an-older-name", "none", Some("MOUSE3, B"))] {
             let mut text = "sensitivity = 2.0\n".to_owned();
             let mut entries = preset_entries(Profile::Classic);
             entries.insert("profile".into(), name.into());
@@ -3110,6 +3196,30 @@ mod tests {
         let mut entries = parse_ini_text(&text);
         assert_eq!(load_profile(&mut text, &mut entries), Profile::Custom);
         assert_eq!(text, "profile = classic\ncover = E\n");
+    }
+
+    #[test]
+    fn an_unknown_profile_name_on_the_classic_layout_loads_as_classic_unchanged() {
+        // A file written with an older name for the Classic PC profile, layout untouched.
+        let mut text = "sensitivity = 1.5\n".to_owned();
+        let mut entries = preset_entries(Profile::Classic);
+        entries.insert("profile".into(), "an-older-name".into());
+        for (key, value) in &entries {
+            text = upsert_ini_key(&text, key, &[], value);
+        }
+        entries = parse_ini_text(&text);
+        let before = entries.clone();
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+        for (key, value) in &before {
+            assert_eq!(entries.get(key), Some(value), "{key} kept");
+        }
+        assert_eq!(parse_ini_text(&text), entries);
+
+        // The same name on a layout that is neither preset stays the user's own.
+        let mut text = "profile = an-older-name\ncover = E\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Custom);
+        assert_eq!(text, "profile = an-older-name\ncover = E\n");
     }
 
     #[test]
@@ -3173,6 +3283,16 @@ mod tests {
         // On foot H does nothing; driving, H is headlights (B).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+    }
+
+    /// W / S drive only with keyboard_driving on (#2278); their help says so.
+    #[test]
+    fn the_gas_and_brake_rows_name_the_keyboard_driving_toggle() {
+        for key in ["move_up", "move_down"] {
+            let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
+            assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
+            assert!(m.about.contains("restart"), "{key}: {}", m.about);
+        }
     }
 
     #[test]
@@ -3327,10 +3447,10 @@ mod tests {
             focus_vks: vec![0x14],
             left_trigger_vk: b'Z',
             right_trigger_vk: b'X',
-            move_up: b'W',
-            move_down: b'S',
-            move_left: b'A',
-            move_right: b'D',
+            move_up: vec![b'W'],
+            move_down: vec![b'S'],
+            move_left: vec![b'A'],
+            move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
             walk_vks: Vec::new(),
@@ -3578,7 +3698,7 @@ mod tests {
     }
 
     #[test]
-    fn classic_preset_flies_with_upstream_gta_vi_keys_and_the_numpad() {
+    fn classic_preset_flies_with_upstream_console_keys_and_the_numpad() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         let f = &b.flight;
         // Throttle: Num+ / Num- (LMB / RMB are the throttle triggers themselves).
@@ -3658,7 +3778,7 @@ mod tests {
     }
 
     #[test]
-    fn pilot_seat_keys_map_to_gta_vi_pad_flight_controls() {
+    fn pilot_seat_keys_map_to_console_pad_flight_controls() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         // Each action by its upstream key and by its numpad key: the same pad input.
         // W / Num8 nose down (stick forward), S / Num5 nose up (stick back): no throttle.
@@ -3783,6 +3903,91 @@ mod tests {
         let d = default_bindings();
         assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, true), LEFT_SHOULDER);
         assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn controls_candidates_add_the_data_folder_last_and_each_place_once() {
+        let bin = PathBuf::from("/larp/bin/controls.ini");
+        let got = controls_candidates(
+            vec![
+                PathBuf::from("/larp/controls.ini"),
+                bin.clone(),
+                bin.clone(),
+            ],
+            std::path::Path::new("/data/7952987A/settings.ini"),
+        );
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from("/larp/controls.ini"),
+                bin,
+                PathBuf::from("/data/7952987A/controls.ini"),
+            ]
+        );
+    }
+
+    #[test]
+    fn controls_candidates_take_a_folder_once_whatever_its_case_or_slashes() {
+        let got = controls_candidates(
+            vec![
+                PathBuf::from(r"C:\Games\Larp\controls.ini"),
+                PathBuf::from(r"c:\games\larp\CONTROLS.INI"),
+                PathBuf::from("c:/Games/Larp/controls.ini"),
+            ],
+            std::path::Path::new(r"C:\GAMES\LARP\settings.ini"),
+        );
+        // The first spelling met is the one kept.
+        assert_eq!(got, vec![PathBuf::from(r"C:\Games\Larp\controls.ini")]);
+    }
+
+    #[test]
+    fn first_controls_takes_the_first_readable_file_even_when_empty() {
+        let root = std::env::temp_dir().join(format!("larp-controls-first-{}", std::process::id()));
+        let (high, data) = (root.join("larp"), root.join("data").join("7952987A"));
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let missing = root.join("bin").join("controls.ini");
+        std::fs::write(data.join("controls.ini"), "sensitivity=2.5\n").unwrap();
+
+        // Only the title's data folder has one: it is loaded, its keys read.
+        let order = [
+            missing.clone(),
+            high.join("controls.ini"),
+            data.join("controls.ini"),
+        ];
+        let (found, tried) = first_controls(&order);
+        let (path, text) = found.unwrap();
+        assert_eq!(path, data.join("controls.ini"));
+        assert_eq!(
+            parse_ini_text(&text).get("sensitivity").map(String::as_str),
+            Some("2.5")
+        );
+        assert_eq!(tried.len(), 3);
+
+        // An empty file earlier in the order wins: loaded (no warning), no keys.
+        std::fs::write(high.join("controls.ini"), "").unwrap();
+        let (found, tried) = first_controls(&order);
+        let (path, text) = found.unwrap();
+        assert_eq!(path, high.join("controls.ini"));
+        assert!(parse_ini_text(&text).is_empty());
+        assert_eq!(tried.len(), 2);
+
+        // None anywhere: nothing loaded, every place tried.
+        let none = [missing.clone(), root.join("nowhere").join("controls.ini")];
+        assert_eq!(
+            first_controls(&none),
+            (None, none.iter().map(|p| p.display().to_string()).collect())
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn controls_candidates_skip_a_settings_file_with_no_folder() {
+        let got = controls_candidates(
+            vec![PathBuf::from("controls.ini")],
+            std::path::Path::new("settings.ini"),
+        );
+        assert_eq!(got, vec![PathBuf::from("controls.ini")]);
     }
 
     #[cfg(windows)]

@@ -21,9 +21,28 @@ jobs:
             const text = `${issue.title || ''}\n${issue.body || ''}`;
             const labels = [];
 
-            if (/Windows \(AMD Radeon\)|-amd\b|\bRX\s*[679]\d{2,3}|\bRDNA\s*[234]/i.test(text)) labels.push('amd');
-            if (/Linux \/ SteamOS \/ Proton|\bproton\b|\bvkd3d\b|\bRADV\b|\bSteamOS\b/i.test(text)) labels.push('linux-proton');
-            if (/Windows \(NVIDIA\)|\bRTX\s*[2345]\d{2,3}/i.test(text)) labels.push('windows-nvidia');
+            // The issue form's own answers. Pasted logs mention Proton, vkd3d and GPU names on every
+            // platform, so when the reporter picked a platform, trust that instead of scanning the text.
+            const field = (name) => {
+              const m = new RegExp(`###\\s*${name}[^\\n]*\\n+([\\s\\S]*?)(?=\\n###\\s|$)`, 'i').exec(issue.body || '');
+              return m ? m[1].trim() : '';
+            };
+            const platform = field('Platform');
+            const hardware = field('Hardware');
+            const amdGpu = /\bRadeon\b|\bRX\s*[5679]\d{2,3}|\bRDNA\s*[1234]/i;
+            const linux = /Linux|SteamOS|Proton/i;
+            // Only trust the form when its answer names an OS; "Built from source" alone falls back to the scan.
+            const named = linux.test(platform) || /Windows/i.test(platform);
+
+            if (named) {
+              if (linux.test(platform)) labels.push('linux-proton');
+              if (/AMD|Radeon/i.test(platform) || (linux.test(platform) && amdGpu.test(hardware))) labels.push('amd');
+              if (/Windows/i.test(platform) && /NVIDIA/i.test(platform)) labels.push('windows-nvidia');
+            } else {
+              if (/Windows \(AMD Radeon\)|-amd\b|\bRX\s*[679]\d{2,3}|\bRDNA\s*[234]/i.test(text)) labels.push('amd');
+              if (/Linux \/ SteamOS \/ Proton|\bproton\b|\bvkd3d\b|\bRADV\b|\bSteamOS\b/i.test(text)) labels.push('linux-proton');
+              if (/Windows \(NVIDIA\)|\bRTX\s*[2345]\d{2,3}/i.test(text)) labels.push('windows-nvidia');
+            }
 
             const isBug = (issue.labels || []).some(l => l.name === 'bug') || /^\[Bug\]/i.test(issue.title || '');
             const hasLog = /user-attachments\/files\/|\.log\b|\.zip\b|larp-logs-|```[\s\S]{80,}```/i.test(issue.body || '');

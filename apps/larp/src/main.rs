@@ -260,18 +260,25 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // First thing on the execute path, before anything that can load a
-            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
-            // pulls in a `winmm.dll` proxy beside larp.exe as its own
-            // dependency. A proxy or mod reads the process' name once, in its
+            // Save the real profile name, then apply the mod alias before
+            // querying the driver. Loading `nvapi64.dll` can pull in a
+            // `winmm.dll` proxy beside larp.exe as its own dependency.
+            // A proxy or mod reads the process' name once, in its
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
+            #[cfg(windows)]
+            let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
+            #[cfg(windows)]
+            let heap = nvprofile::query_heap_mb(&own);
+            #[cfg(not(windows))]
+            let heap = None;
+            larp_hle::settings::shader_heap_is(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check();
+                advisor::check(heap);
                 mods::load_all(host);
             }
             run::run(
@@ -289,10 +296,7 @@ fn main() -> Result<()> {
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
+            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
@@ -306,7 +310,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, Cli};
     use clap::Parser;
 
     #[test]
@@ -354,15 +358,27 @@ mod tests {
                 .is_ok()
         );
     }
+
+    #[test]
+    fn config_distinguishes_a_game_file_from_its_directory() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
+        assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+}
+
+fn describe_game_dir(path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(p) if p.is_dir() => p.display().to_string(),
+        Some(p) if p.is_file() => format!("{}  (expected a directory, got a file)", p.display()),
+        Some(p) => format!("{}  (does not exist)", p.display()),
+        None => "(not set)".to_owned(),
+    }
 }
 
 fn show_config() -> Result<()> {
     let cfg = larp_core::Config::load()?;
-    let game = match &cfg.game_dir {
-        Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
-    };
+    let game = describe_game_dir(cfg.game_dir.as_deref());
     let tag = larp_core::i18n::language();
     let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
     println!("language    : {tag} ({lang_name})");

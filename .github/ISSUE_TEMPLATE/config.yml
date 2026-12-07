@@ -4,8 +4,8 @@ contact_links:
     url: https://fluxer.gg/AIsq2bg7
     about: Ask general installation, controls, or tuning questions on Fluxer before opening an issue.
   - name: Troubleshooting & Crash Guide
-    url: https://github.com/gamingwithhomie/larp/blob/main/docs/troubleshooting-and-crashes.md
+    url: https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md
     about: Check known errors (0x887A0005/0006, exit codes, black world, audio, cache) first.
   - name: Frequently Asked Questions
-    url: https://github.com/gamingwithhomie/larp/blob/main/docs/faq.md
+    url: https://github.com/larpcity/larp/blob/main/docs/faq.md
     about: Read the FAQ for common questions on saves, performance, upscalers, and updates.

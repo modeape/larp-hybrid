@@ -82,7 +82,56 @@ fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
     unreachable!("the finite directory cannot contain every u64 suffix")
 }
 
+/// Rejects entries whose size, or the running archive offset they push past
+/// `u32::MAX`, cannot be represented in a 32-bit zip, instead of silently
+/// truncating them in the headers. Pure: takes `(name, len)` pairs, no data.
+fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
+    // The EOCD entry counts are 16-bit fields.
+    if entries.len() > usize::from(u16::MAX) {
+        anyhow::bail!(
+            "zip has {} entries, more than the u16::MAX ({}) a classic zip can hold",
+            entries.len(),
+            u16::MAX
+        );
+    }
+    let mut offset: u64 = 0;
+    // Central directory bytes: 46-byte header + name, per entry. The EOCD
+    // central-directory size is a 32-bit field.
+    let mut central: u64 = 0;
+    for (name, len) in entries {
+        let len = u64::try_from(*len).unwrap_or(u64::MAX);
+        let name_len = u64::try_from(name.len()).unwrap_or(u64::MAX);
+        // The local and central headers write the name length as u16.
+        if name_len > u64::from(u16::MAX) {
+            anyhow::bail!(
+                "zip entry {name:?} has a name of {name_len} bytes, longer than u16::MAX ({})",
+                u16::MAX
+            );
+        }
+        // Local header (30 bytes) + name + data, the bytes this entry adds.
+        // Saturating: a fabricated len near usize::MAX must not overflow here.
+        let entry = 30u64.saturating_add(name_len).saturating_add(len);
+        offset = offset.saturating_add(entry);
+        central = central.saturating_add(46u64.saturating_add(name_len));
+        if len > u32::MAX as u64 || offset > u32::MAX as u64 {
+            anyhow::bail!(
+                "zip entry {name:?} does not fit in a 32-bit zip (size {len} bytes, running offset {offset})"
+            );
+        }
+    }
+    // The EOCD central-directory size is a 32-bit field.
+    if central > u32::MAX as u64 {
+        anyhow::bail!(
+            "zip central directory would be {central} bytes, larger than u32::MAX ({})",
+            u32::MAX
+        );
+    }
+    Ok(())
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+    let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
+    validate_zip_sizes(&sizes)?;
     // create_new closes the race between choosing a free name and creating it.
     let mut f = OpenOptions::new()
         .write(true)
@@ -95,7 +144,8 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     for (name, data) in entries {
         let name_bytes = name.as_bytes();
         let crc = crc32(data);
-        let size = data.len() as u32;
+        // Checked above by validate_zip_sizes: both fit in u32.
+        let size = u32::try_from(data.len()).expect("entry size validated before writing");
 
         // Local file header
         let mut local = Vec::with_capacity(30 + name_bytes.len());
@@ -136,15 +186,18 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name_bytes);
 
-        offset = offset.wrapping_add((local.len() + data.len()) as u32);
+        // Checked above: the running offset cannot exceed u32::MAX.
+        offset += u32::try_from(local.len() + data.len()).expect("entry size validated before writing");
     }
 
     let cd_offset = offset;
-    let cd_size = central.len() as u32;
+    // Checked above by validate_zip_sizes: fits in u32.
+    let cd_size = u32::try_from(central.len()).expect("central directory size validated before writing");
     f.write_all(&central)?;
 
     // End of central directory record
-    let count = entries.len() as u16;
+    // Checked above by validate_zip_sizes: fits in u16.
+    let count = u16::try_from(entries.len()).expect("entry count validated before writing");
     f.write_all(&0x0605_4B50u32.to_le_bytes())?;
     f.write_all(&0u16.to_le_bytes())?;
     f.write_all(&0u16.to_le_bytes())?;
@@ -305,7 +358,144 @@ pub fn run() -> Result<()> {
 
 #[cfg(test)]
 mod zip_path_tests {
-    use super::{next_zip_path, write_zip, write_zip_unique, write_zip_unique_with};
+    use super::{
+        next_zip_path, validate_zip_sizes, write_zip, write_zip_unique, write_zip_unique_with,
+    };
+
+    /// The checked-arithmetic guard must not change a byte for valid inputs:
+    /// two small Store entries, with the exact bytes the format prescribes
+    /// (signatures, sizes, offsets 37 and 77, central dir of 102 bytes, EOCD).
+    #[test]
+    fn write_zip_bytes_match_the_store_format_for_valid_entries() {
+        let dir = std::env::temp_dir().join(format!("larp-zip-golden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("golden.zip");
+        let entries = vec![
+            ("a.txt".to_owned(), b"hi".to_vec()),
+            ("b.txt".to_owned(), b"there".to_vec()),
+        ];
+        write_zip(&dest, &entries).unwrap();
+        let zip = std::fs::read(&dest).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let local = |name: &[u8], data: &[u8]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            v.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            v.extend_from_slice(&(1u16 << 11).to_le_bytes()); // UTF-8 names
+            v.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+            v.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            v.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            v.extend_from_slice(&super::crc32(data).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            v.extend_from_slice(name);
+            v
+        };
+        let central = |name: &[u8], data: &[u8], offset: u32| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            v.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            v.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            v.extend_from_slice(&(1u16 << 11).to_le_bytes()); // UTF-8 names
+            v.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+            v.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            v.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            v.extend_from_slice(&super::crc32(data).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            v.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            v.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            v.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            v.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            v.extend_from_slice(&offset.to_le_bytes());
+            v.extend_from_slice(name);
+            v
+        };
+        let mut want = Vec::new();
+        want.extend(local(b"a.txt", b"hi"));
+        want.extend(b"hi"); // entry 1 starts at 0, ends at offset 37
+        want.extend(local(b"b.txt", b"there"));
+        want.extend(b"there"); // entry 2 starts at 37, ends at offset 77
+        want.extend(central(b"a.txt", b"hi", 0));
+        want.extend(central(b"b.txt", b"there", 37));
+        want.extend_from_slice(&0x0605_4B50u32.to_le_bytes()); // EOCD
+        want.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        want.extend_from_slice(&0u16.to_le_bytes()); // start disk
+        want.extend_from_slice(&2u16.to_le_bytes()); // entries on disk
+        want.extend_from_slice(&2u16.to_le_bytes()); // total entries
+        want.extend_from_slice(&102u32.to_le_bytes()); // central dir size
+        want.extend_from_slice(&77u32.to_le_bytes()); // central dir offset
+        want.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        assert_eq!(zip, want, "the zip bytes for valid entries are unchanged");
+    }
+
+    /// Sizes that cannot be represented in a 32-bit zip are rejected, not
+    /// silently truncated by the `as u32` casts they replace.
+    #[test]
+    fn oversized_entries_are_rejected_instead_of_truncated() {
+        // A size past u32::MAX: rejected (pre-fix this truncated to 16).
+        let huge: usize = (1usize << 32) + 16;
+        let error = validate_zip_sizes(&[("big.log", huge)]).unwrap_err();
+        assert!(error.to_string().contains("big.log"), "{error}");
+        // The largest size that still fits exactly, with its header bytes: ok.
+        let fits = u32::MAX as usize - 30 - "max.log".len();
+        assert!(validate_zip_sizes(&[("max.log", fits)]).is_ok());
+        // u32::MAX alone pushes the running offset past u32::MAX: rejected.
+        assert!(validate_zip_sizes(&[("max.log", u32::MAX as usize)]).is_err());
+    }
+
+    /// The 16-bit name-length field (`name_bytes.len() as u16`) must not
+    /// truncate: names longer than u16::MAX bytes are rejected.
+    #[test]
+    fn oversized_names_are_rejected_instead_of_truncated() {
+        // u16::MAX bytes of 'a': the largest name that fits, ok.
+        let max_name = "a".repeat(u16::MAX as usize);
+        let max_data = u32::MAX as usize - 30 - max_name.len();
+        assert!(validate_zip_sizes(&[(&max_name, max_data)]).is_ok());
+        // One byte longer: the header's u16 name length would wrap to 0.
+        let over_name = "a".repeat(u16::MAX as usize + 1);
+        let error = validate_zip_sizes(&[(&over_name, 1)]).unwrap_err();
+        assert!(error.to_string().contains("u16::MAX"), "{error}");
+    }
+
+    /// The EOCD entry counts are 16-bit: more than u16::MAX entries are
+    /// rejected instead of wrapping the count.
+    #[test]
+    fn too_many_entries_are_rejected_instead_of_truncated() {
+        // u16::MAX tiny entries: the count still fits, ok.
+        let max_entries: Vec<(&str, usize)> =
+            (0..u16::MAX).map(|_| ("e", 0)).collect();
+        assert_eq!(max_entries.len(), usize::from(u16::MAX));
+        assert!(validate_zip_sizes(&max_entries).is_ok());
+        // One entry more: `entries.len() as u16` would wrap to 0.
+        let over_entries: Vec<(&str, usize)> =
+            (0..=u16::MAX).map(|_| ("e", 0)).collect();
+        let error = validate_zip_sizes(&over_entries).unwrap_err();
+        assert!(error.to_string().contains("u16::MAX"), "{error}");
+    }
+
+    /// The EOCD central-directory size is 32-bit: a directory past u32::MAX
+    /// bytes is rejected instead of truncating `central.len() as u32`.
+    #[test]
+    fn oversized_central_directory_is_rejected_instead_of_truncated() {
+        // u16::MAX entries whose running local offset (65535 * 65530 ≈
+        // 4.2945 GB) stays within u32::MAX, but whose central directory
+        // (65535 * 65546 bytes) does not: only the central check can catch
+        // this, so the message must name the central directory.
+        let big_name = "b".repeat(65_500);
+        let entries: Vec<(&str, usize)> = vec![(&big_name, 0); u16::MAX as usize];
+        let error = validate_zip_sizes(&entries).unwrap_err();
+        assert!(
+            error.to_string().contains("central directory"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn zip_path_uses_a_suffix_instead_of_replacing_an_existing_archive() {

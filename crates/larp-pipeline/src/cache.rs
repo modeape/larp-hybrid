@@ -69,12 +69,25 @@ impl Cache {
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output.
-        let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        // Write-then-rename so readers never see partial output. A stale
+        // `.tmp-*` leftover from a previously crashed process must not
+        // poison the conversion: retry with a fresh name on AlreadyExists.
+        let tmp;
+        let mut file = loop {
+            let candidate = tempfile_in(dir);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    tmp = candidate;
+                    break file;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
         let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
@@ -131,10 +144,11 @@ impl Drop for Flight<'_> {
     }
 }
 
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn tempfile_in(dir: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    use std::sync::atomic::Ordering;
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".tmp-{}-{n}", std::process::id()))
 }
 
@@ -228,6 +242,28 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn stale_tmp_file_does_not_poison_conversion() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let key = CacheKey::new(&converter, b"stale-tmp");
+        let path = cache.path_for(&key);
+        let out_dir = path.parent().unwrap();
+        std::fs::create_dir_all(out_dir).unwrap();
+        // Occupy the next batch of temp names this process would generate so
+        // the write path is guaranteed to hit a stale `.tmp-*` file.
+        let base = TMP_COUNTER.load(Ordering::Relaxed);
+        for i in base..base + 64 {
+            let stale = out_dir.join(format!(".tmp-{}-{i}", std::process::id()));
+            std::fs::write(&stale, b"junk").unwrap();
+        }
+        let published = cache
+            .get_or_convert(&converter, b"stale-tmp")
+            .expect("stale .tmp file must not fail the conversion");
+        assert_eq!(std::fs::read(&published).unwrap(), b"stale-tmp");
     }
 
     #[test]

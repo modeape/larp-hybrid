@@ -70,6 +70,26 @@ class FrameTests(unittest.TestCase):
             with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "line 1"):
                 list(frame_report.windows([line]))
 
+    def test_cli_preserves_dotted_output_stems(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            log = root / "run.log"
+            log.write_text(
+                "2026-01-01T00:00:01Z times between presents over 2 frames: "
+                "median 10, 95th percentile 12, longest 15\n"
+                "100 fps, 10 ms/frame, 8 draws/frame; dropped per frame: 0\n",
+                encoding="utf-8",
+            )
+            args = [sys.executable, frame_report.__file__, log,
+                    "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"]
+            for stem in ("build-1.2.1", "build-1.2.2"):
+                subprocess.run([*args, root / stem], check=True, capture_output=True)
+                for ext in (".csv", ".json"):
+                    self.assertTrue((root / (stem + ext)).is_file())
+            repeat = subprocess.run([*args, root / stem], capture_output=True, text=True)
+            self.assertEqual(repeat.returncode, 2)
+            self.assertIn("Choose a new output name", repeat.stderr)
+
     def test_cli_rejects_invalid_intervals_before_writing(self):
         start = "2026-01-01T00:00:00Z"
         with tempfile.TemporaryDirectory() as folder:

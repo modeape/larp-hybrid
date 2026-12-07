@@ -153,7 +153,6 @@ impl Block {
             return None;
         }
         let buffer = buffer?;
-        crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
         let mut data = std::ptr::null_mut();
         // SAFETY: our read-back buffer; mapped for its life, so the whole
         // range may be read at any time.
@@ -163,6 +162,8 @@ impl Block {
             }
             std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
         }
+        // Count only resources that were successfully mapped for readback.
+        crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
         add(MADE, 1);
         add(MADE_BYTES, size);
         Some(Block { buffer, data: data as usize, size })

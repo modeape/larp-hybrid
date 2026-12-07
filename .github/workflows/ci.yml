@@ -40,6 +40,9 @@ jobs:
             echo "All linux/ scripts passed LF and bash -n checks."
           fi
 
+      - name: Test PR guardrail cache classification
+        run: node --test .github/tests/pr-guardrails-cache.test.cjs
+
       - name: Validate locales JSON files
         run: |
           if [ -d locales ]; then
@@ -158,6 +161,10 @@ jobs:
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo check --workspace --features diagnostics
+
+      - name: Run shader tests with diagnostics
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test -p larp-shader --features diagnostics
 
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'

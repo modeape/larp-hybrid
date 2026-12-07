@@ -167,7 +167,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file)?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -359,6 +359,7 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -385,7 +386,15 @@ fn parse_tls(
             if va == 0 {
                 break;
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            // Header values are untrusted: the callback RVA must lie inside
+            // the image, not merely be convertible from a VA.
+            let rva = va_to_rva(va, image_base)?;
+            if rva >= size_of_image {
+                return Err(PeError::Malformed(format!(
+                    "TLS callback RVA {rva:#x} is outside the image (size {size_of_image:#x})"
+                )));
+            }
+            callback_rvas.push(rva);
         }
     }
     Ok(Some(TlsInfo {
@@ -399,4 +408,79 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IMAGE_BASE: u64 = 0x140_000_000;
+    const SIZE_OF_IMAGE: u32 = 0x2000;
+
+    /// Builds a minimal PE32+ whose TLS directory's callback array has
+    /// `first_callback_va` in its first slot, followed by a null terminator.
+    fn build_pe_with_tls_callback(first_callback_va: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 0x400];
+        data[0] = b'M';
+        data[1] = b'Z';
+        data[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew
+
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // File header at 0x84.
+        data[0x84..0x86].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+        data[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        data[0x94..0x96].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+
+        // Optional header at 0x98.
+        let opt = 0x98;
+        data[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // Magic (PE32+)
+        data[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // entry point
+        data[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        data[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        data[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        data[opt + 56..opt + 60].copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
+        data[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        data[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem (CUI)
+        data[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // TLS data directory (index 9).
+        let tls_dir = opt + 112 + 9 * 8;
+        data[tls_dir..tls_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes()); // rva
+        data[tls_dir + 4..tls_dir + 8].copy_from_slice(&0x28u32.to_le_bytes()); // size
+
+        // Section header at 0x188: one ".tls" section, RVA 0x1000, file 0x200.
+        let sh = 0x188;
+        data[sh..sh + 4].copy_from_slice(b".tls");
+        data[sh + 8..sh + 12].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualSize
+        data[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        data[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        data[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+
+        // TLS directory at file offset 0x200 (RVA 0x1000); callback array at
+        // RVA 0x1100 (file offset 0x300).
+        let callbacks = 0x200 + layout::TLS64_ADDRESS_OF_CALLBACKS;
+        data[callbacks..callbacks + 8].copy_from_slice(&(IMAGE_BASE + 0x1100).to_le_bytes());
+
+        // Callback array: first slot, then a null terminator.
+        data[0x300..0x308].copy_from_slice(&first_callback_va.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn tls_callback_rva_outside_image_is_rejected() {
+        let data = build_pe_with_tls_callback(IMAGE_BASE + 0xF000_0000);
+        let err = ImageInfo::parse(&data)
+            .expect_err("callback RVA beyond size_of_image must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(_)),
+            "expected Malformed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn tls_callback_rva_inside_image_parses() {
+        let data = build_pe_with_tls_callback(IMAGE_BASE + 0x1200);
+        let info = ImageInfo::parse(&data).expect("in-image callback RVA must parse");
+        let tls = info.tls.expect("TLS directory present");
+        assert_eq!(tls.callback_rvas, vec![0x1200]);
+    }
 }
