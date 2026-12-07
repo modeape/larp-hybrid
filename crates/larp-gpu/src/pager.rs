@@ -248,6 +248,7 @@ fn lower_budget() {
         );
         return;
     }
+    let scale = std::env::var("LARP_STREAM_CATEGORIES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("scale"));
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -256,8 +257,10 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+            c[1] = category_budget(c[0], asked, own, scale);
+            if c[1] != c[0] {
+                at.write_volatile(c[1]);
+            }
         }
     }
     // SAFETY: the title's pool budget, as above.
@@ -272,6 +275,21 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// One of the title's category budgets (`category`) once the pool's goes
+/// from `own` to `asked` ([`lower_budget`]). By default a category keeps
+/// the title's budget, capped at the new pool budget: lowering the small
+/// categories with the pool (1 to 16 MB at the title's) left the map
+/// screen waiting on its loading screen forever at 2000 MB. `scale`
+/// (`LARP_STREAM_CATEGORIES=scale`) lowers each by the pool's ratio, as
+/// before, a multiple of 64 KiB.
+fn category_budget(category: u64, asked: u64, own: u64, scale: bool) -> u64 {
+    if scale {
+        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    } else {
+        category.min(asked)
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1262,6 +1280,18 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn category_budgets_keep_the_titles_by_default() {
+        const MB: u64 = 1 << 20;
+        let (own, asked) = (3977 * MB, 2000 * MB);
+        for c in [1029 * MB, 96 * MB, 16 * MB, 8 * MB, MB, 0] {
+            assert_eq!(category_budget(c, asked, own, false), c);
+        }
+        assert_eq!(category_budget(4000 * MB, asked, own, false), asked);
+        assert_eq!(category_budget(MB, asked, own, true), 512 * 1024);
+        assert_eq!(category_budget(16 * MB, asked, own, true) & 0xFFFF, 0);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
