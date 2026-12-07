@@ -414,18 +414,33 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
+#[inline]
+fn asked_any_in(j: &Journal, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> Option<bool> {
+    ahead_covers(&j.ahead, first, last)
+        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+}
+
+#[inline]
+fn writes_ahead_into(j: &Journal, first: usize, last: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    if ahead_covers(&j.ahead, first, last) {
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        Some(j.ahead_asked)
+    } else {
+        None
+    }
+}
+
 /// Zero-allocation check of whether any page written in `[start, end)` matches
 /// `pred` when the submission's ahead asking covers the range. Returns `None`
 /// if the kernel would have to be asked.
 pub(crate) fn asked_any(
     start: usize,
     end: usize,
-    mut pred: impl FnMut(usize, u64) -> bool,
+    pred: impl FnMut(usize, u64) -> bool,
 ) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    ahead_covers(&j.ahead, first, last)
-        .then(|| j.written.range(first..last).any(|(&p, &w)| pred(p, w)))
+    asked_any_in(&j, first, last, pred)
 }
 
 /// Zero-allocation variant of [`writes`]: fills `out` (cleared first) with
@@ -442,17 +457,15 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if ahead_covers(&j.ahead, first, last) {
-            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
-            return Some(j.ahead_asked);
+        if let Some(asked) = writes_ahead_into(&j, first, last, out) {
+            return Some(asked);
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if ahead_covers(&j.ahead, first, last) {
-        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
-        return Some(j.ahead_asked);
+    if let Some(asked) = writes_ahead_into(j, first, last, out) {
+        return Some(asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -2481,5 +2494,40 @@ mod tests {
             ROUNDS * queries.len(),
             old_ahead_ms / new_ahead_ms
         );
+    }
+
+    #[test]
+    fn asked_any_and_writes_ahead_into_reuse_buffer_and_honor_ahead_bounds() {
+        let mut j = Journal {
+            asked: 42,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: vec![(10, 20), (30, 40)],
+            ahead_asked: 42,
+            kept: false,
+        };
+        j.written.insert(12, 39);
+        j.written.insert(15, 42);
+        j.written.insert(35, 41);
+
+        // Uncovered range returns None without touching `out`.
+        let mut out = Vec::with_capacity(16);
+        let cap_before = out.capacity();
+        assert_eq!(asked_any_in(&j, 5, 15, |_, _| true), None);
+        assert_eq!(writes_ahead_into(&j, 20, 30, &mut out), None);
+        assert!(out.is_empty());
+
+        // Covered range checks predicate without allocating.
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w >= 42), Some(true));
+        assert_eq!(asked_any_in(&j, 10, 20, |_, w| w > 42), Some(false));
+        assert_eq!(asked_any_in(&j, 16, 20, |_, _| true), Some(false));
+
+        // Covered writes fill `out` in order and preserve caller capacity across reuse.
+        assert_eq!(writes_ahead_into(&j, 10, 20, &mut out), Some(42));
+        assert_eq!(out, vec![(12, 39), (15, 42)]);
+        out.clear();
+        assert_eq!(writes_ahead_into(&j, 30, 40, &mut out), Some(42));
+        assert_eq!(out, vec![(35, 41)]);
+        assert_eq!(out.capacity(), cap_before);
     }
 }
