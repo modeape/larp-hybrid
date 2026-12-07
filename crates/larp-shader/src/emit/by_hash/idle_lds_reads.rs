@@ -56,4 +56,5 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
 ]
