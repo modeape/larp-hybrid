@@ -1476,7 +1476,7 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {
-        Bin(u8, V, V),
+        Bin(u8, u8, V, V),
         Cast(u8, Ty, V),
         Cmp(u8, V, V),
         Select(V, V, V),
@@ -1493,7 +1493,7 @@ mod tests {
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                     && matches!(types[inst.ty.0 as usize], TypeDef::Int(_));
                 let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
-                RefKey::Bin(*op as u8, a, b)
+                RefKey::Bin(*op as u8, inst.flags, a, b)
             }
             Op::Cast(op, v) => RefKey::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => RefKey::Cmp(*p, *a, *b),
@@ -1521,24 +1521,24 @@ mod tests {
                 for &b in &vals {
                     // Commutative int Add (reversed on round 1 -> must collide!)
                     let (x, y) = if round == 1 { (b, a) } else { (a, b) };
-                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Add, x, y) });
+                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Add, x, y), flags: 0 });
                     // Non-commutative float Add (reversed -> must NOT collide when a != b!)
-                    insts.push(Inst { ty: f32t, op: Op::Bin(Bin::Add, x, y) });
+                    insts.push(Inst { ty: f32t, op: Op::Bin(Bin::Add, x, y), flags: 0 });
                     // Non-commutative int Sub
-                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Sub, x, y) });
+                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Sub, x, y), flags: 0 });
                 }
             }
             for k in 0..16u32 {
-                insts.push(Inst { ty: f32t, op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]) });
-                insts.push(Inst { ty: i1t, op: Op::Cmp(pred::EQ, vals[(k % 6) as usize], vals[((k + 1) % 6) as usize]) });
-                insts.push(Inst { ty: i32t, op: Op::Select(vals[0], vals[(k % 6) as usize], vals[((k + 2) % 6) as usize]) });
-                insts.push(Inst { ty: i32t, op: Op::Extract(vals[(k % 6) as usize], k % 4) });
-                insts.push(Inst { ty: i32t, op: Op::Call(k % 3, vec![vals[0], vals[(k % 6) as usize], vals[((k + 3) % 6) as usize]]) });
-                insts.push(Inst { ty: i32t, op: Op::Gep(i32t, V::Global(0), vec![vals[0], vals[(k % 6) as usize]]) });
-                insts.push(Inst { ty: i32t, op: Op::Load(vals[(k % 6) as usize]) });
+                insts.push(Inst { ty: f32t, op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]), flags: 0 });
+                insts.push(Inst { ty: i1t, op: Op::Cmp(pred::EQ, vals[(k % 6) as usize], vals[((k + 1) % 6) as usize]), flags: 0 });
+                insts.push(Inst { ty: i32t, op: Op::Select(vals[0], vals[(k % 6) as usize], vals[((k + 2) % 6) as usize]), flags: 0 });
+                insts.push(Inst { ty: i32t, op: Op::Extract(vals[(k % 6) as usize], k % 4), flags: 0 });
+                insts.push(Inst { ty: i32t, op: Op::Call(k % 3, vec![vals[0], vals[(k % 6) as usize], vals[((k + 3) % 6) as usize]]), flags: 0 });
+                insts.push(Inst { ty: i32t, op: Op::Gep(i32t, V::Global(0), vec![vals[0], vals[(k % 6) as usize]]), flags: 0 });
+                insts.push(Inst { ty: i32t, op: Op::Load(vals[(k % 6) as usize]), flags: 0 });
             }
-            insts.push(Inst { ty: i32t, op: Op::Phi(vec![(vals[0], 0)]) });
-            insts.push(Inst { ty: i32t, op: Op::Store(vals[0], vals[1]) });
+            insts.push(Inst { ty: i32t, op: Op::Phi(vec![(vals[0], 0)]), flags: 0 });
+            insts.push(Inst { ty: i32t, op: Op::Store(vals[0], vals[1]), flags: 0 });
         }
 
         let mut set = InstSet::default();
