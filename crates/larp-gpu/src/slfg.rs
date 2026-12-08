@@ -1038,6 +1038,8 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// The `hud_less_buffer_format` `slDLSSGSetOptions` was last given.
+    hudless_format: u32,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -1176,7 +1178,10 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    // The format of the frame without the interface, as drawn now: a change
+    // (the first drawn, a new swap chain format) is given to DLSS-G too.
+    let format = hudless_format();
+    if on == state.on && generated == state.generated && format == state.hudless_format {
         return;
     }
     if on {
@@ -1189,7 +1194,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
-        options.hud_less_buffer_format = hudless_format();
+        options.hud_less_buffer_format = format;
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
@@ -1203,6 +1208,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
         state.on = on;
         state.generated = generated;
+        state.hudless_format = format;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1238,6 +1244,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                state.hudless_format = format;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
