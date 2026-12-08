@@ -78,6 +78,8 @@ struct Hudless {
     next: usize,
     /// Textures of an earlier size or format, with the draws left before
     /// they are let go: presents recorded with them may still be in flight.
+    /// Counted down only by draws: while none are made (frame generation
+    /// switched off), they wait, one ring's worth at most, for the next.
     retired: Vec<(ID3D12Resource, u32)>,
     /// The texture drawn for the present about to be made, with its size.
     drawn: Option<(ID3D12Resource, [u32; 2])>,
@@ -200,11 +202,25 @@ pub(crate) fn draw_hudless(
                 drawn
             }
             Bare::Whole => {
-                // As the window's picture is made: the same copy.
-                list.ResourceBarrier(&[t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(&target, scene);
-                list.ResourceBarrier(&[t(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
-                true
+                // As the window's picture is made: the same copy, which
+                // needs the window's size and a format of its family
+                // ("copied whole" in `crate::host` means both). A copy that
+                // does not fit does nothing, and the texture would hold an
+                // earlier frame: then none is tagged.
+                let d = scene.GetDesc();
+                let fits = d.Width == u64::from(size[0]) && d.Height == size[1] && crate::host::swap_format(d.Format) == Some(out);
+                debug_assert!(fits, "a whole-copied picture of {}x{} format {} for a window of {size:?} format {}", d.Width, d.Height, d.Format.0, out.0);
+                if fits {
+                    list.ResourceBarrier(&[t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(&target, scene);
+                    list.ResourceBarrier(&[t(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                } else {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(picture = ?(d.Width, d.Height, d.Format.0), window = ?(size, out.0), "Streamline: the whole-copied picture does not fit the window; no frame without the interface tagged (said once)");
+                    }
+                }
+                fits
             }
         }
     };
