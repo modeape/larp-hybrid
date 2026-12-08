@@ -311,14 +311,24 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Unmakes any shader-visible descriptor slots across all live heaps whose
 /// view table entry has ended (`forget`, because its title `Resource` was
-/// released), releasing both alias-pool and committed texture/buffer references.
-pub(crate) fn unmake_ended_views() -> usize {
+/// released) since `after` up to `upto`, releasing both alias-pool and
+/// committed texture/buffer references.
+///
+/// Uses the ordered `ENDED` log (`ended_in(after, upto)`) so each sweep is
+/// O(ended) instead of scanning all shader-visible slots. Only falls back to
+/// checking tracked table-entry keys if `ENDED` wrapped.
+pub(crate) fn unmake_ended_views(after: u64, upto: u64) -> usize {
+    let ended = ended_in(after, upto);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut total = 0;
-    for &(_, _, h) in heaps.iter() {
+    for &(start, _, h) in heaps.iter() {
         // SAFETY: registered heaps are live (removed in Drop under SHADER_HEAPS write lock).
-        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
-            total += host.unmake_ended_views();
+        let heap = unsafe { &*(h as *const Heap) };
+        let Some(step) = increment(heap.desc.kind) else {
+            continue;
+        };
+        if let Some(Some(host)) = heap.host.get() {
+            total += host.unmake_ended_views(start, u64::from(step), ended.as_deref());
         }
     }
     total

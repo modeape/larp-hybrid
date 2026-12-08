@@ -1287,31 +1287,55 @@ fn sweep() {
 }
 
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
-/// (`descriptor::forget`), only when no GPU flights are in flight (`!behind`)
-/// and at most once per `SWEEP_INTERVAL_MS` so streaming bursts do not trigger
-/// repeated O(view_heap) scans under the submission lock.
-fn sweep_ended_views(behind: bool, now: u64) {
+/// (`descriptor::forget`), only when no GPU flights are in flight (`!flying`)
+/// so no submitted command list can observe a nulled slot or released resource.
+fn sweep_ended_views(flying: bool, now: u64) {
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    const SWEEP_INTERVAL_MS: u64 = 5000;
-    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
-    if !should_sweep_ended_views(behind, now, last_ms, SWEEP_INTERVAL_MS) {
-        return;
-    }
     let ended_now = crate::descriptor::ended_count();
     let last_ended = LAST_ENDED.load(Ordering::Relaxed);
-    if ended_now > last_ended {
+    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
+    if should_sweep_ended_views(flying, ended_now, last_ended, now, last_ms) {
         LAST_ENDED.store(ended_now, Ordering::Relaxed);
         LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
-        let ended_n = crate::descriptor::unmake_ended_views();
+        let ended_n = crate::descriptor::unmake_ended_views(last_ended, ended_now);
         if ended_n > 0 {
             tracing::debug!(unmade_ended_slots = ended_n, "descriptor: unmade slots for ended views");
         }
     }
 }
 
-fn should_sweep_ended_views(behind: bool, now: u64, last_ms: u64, interval_ms: u64) -> bool {
-    !behind && now >= last_ms.saturating_add(interval_ms)
+fn should_sweep_ended_views(flying: bool, ended_now: u64, last_ended: u64, now_ms: u64, last_ms: u64) -> bool {
+    !flying && ended_now > last_ended && (ended_now >= last_ended + 32 || now_ms >= last_ms + 5000)
+}
+
+#[cfg(test)]
+mod ended_views_sweep_tests {
+    use super::should_sweep_ended_views;
+
+    #[test]
+    fn ended_views_sweep_respects_no_flight_gate_and_thresholds() {
+        // Gate directly on `!flying`: even if `late == false` (so `behind = late && flying`
+        // would be false), `flying == true` must still block sweeping.
+        for (late, flying) in [(false, true), (true, true)] {
+            let _behind = late && flying;
+            assert!(!should_sweep_ended_views(flying, 100, 0, 10_000, 0));
+        }
+
+        // No new ended views -> skip.
+        assert!(!should_sweep_ended_views(false, 10, 10, 10_000, 0));
+
+        // Under both 32-entry and 5s thresholds -> skip.
+        assert!(!should_sweep_ended_views(false, 41, 10, 5_999, 1_000));
+
+        // >= 32 ended views -> sweep immediately even before 5s.
+        assert!(should_sweep_ended_views(false, 42, 10, 1_500, 1_000));
+
+        // >= 5s elapsed is a no-flight retry interval only: still blocked while `flying == true`.
+        assert!(!should_sweep_ended_views(true, 11, 10, 6_000, 1_000));
+        // >= 5s elapsed with >= 1 ended view and `!flying` -> sweep.
+        assert!(should_sweep_ended_views(false, 11, 10, 6_000, 1_000));
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -10889,7 +10913,7 @@ impl Host {
         let now = now_ms();
         if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
             sweep();
-            sweep_ended_views(behind, now);
+            sweep_ended_views(flying(), now);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
     }
