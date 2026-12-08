@@ -1129,7 +1129,9 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
         if o.def.key == LOD_KEY {
-            lod_want(scale.map(|_| val));
+            // Held only as a positive scale: a base of 0 or less is put back as it is
+            // (above), and the hold's consumer divides by what it holds.
+            lod_want(scale.map(|_| val).filter(|v| v.is_finite() && *v > 0.0));
         }
     }
 }
@@ -1352,9 +1354,16 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, apply_draw_scale, applying, env, file, get, legacy_ui_size, lod_hold,
-        lod_say, menu, parse, parse_scale_env, put, state,
+        LOD_WANT, Opt, Pick, State, apply_draw_scale, applying, env, file, get, legacy_ui_size,
+        lod_hold, lod_say, menu, parse, parse_scale_env, put, state,
     };
+
+    /// Held by the tests that set [`super::STATE`] or write [`LOD_WANT`] (both process-wide).
+    static GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn globals() -> std::sync::MutexGuard<'static, ()> {
+        GLOBALS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1414,10 +1423,10 @@ mod tests {
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first. Sets [`super::STATE`] under [`globals`].
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _globals = globals();
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1516,6 +1525,7 @@ mod tests {
 
     #[test]
     fn draw_scale_scales_restores_and_respects_overrides() {
+        let _globals = globals();
         let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
         let draw_def = find("draw_scale");
         let lod_def = find("object_detail_distance");
@@ -1578,5 +1588,49 @@ mod tests {
             assert!((get(block, grass_def.target).unwrap() - 1.0).abs() < 1e-6);
             assert!((get(block, cull_def.target).unwrap() - 1.0).abs() < 1e-6);
         }
+    }
+
+    /// Through the title's apply ([`applying`]): `draw_scale` without an explicit
+    /// `object_detail_distance` has the LOD hold keep the scaled distance (the title's LOD
+    /// start-up would undo it otherwise); a base of 0 or less is not held; an explicit
+    /// value is held as written; no `draw_scale` holds nothing.
+    #[test]
+    fn the_lod_hold_follows_draw_scale_through_the_apply() {
+        let _globals = globals();
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+        let (draw_def, lod_def) = (find("draw_scale"), find("object_detail_distance"));
+        let half = draw_def.choices.iter().position(|c| c.text == "50%");
+        let lod_2x = lod_def.choices.iter().position(|c| (c.value - 2.0).abs() < 1e-6);
+        assert!(half.is_some() && lod_2x.is_some());
+        // `draw` and `lod` picked, the block's distance at `base`: what the hold keeps.
+        let held = |draw: Pick, lod: Pick, base: f64| {
+            let opt = |def, pick: Pick| Opt { def, wanted: pick, running: pick, queued: None, title: None, env: None };
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: vec![opt(draw_def, draw), opt(lod_def, lod)],
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe {
+                put(block, lod_def.target, base);
+                applying(block);
+            }
+            state().take();
+            match LOD_WANT.swap(0, Ordering::Relaxed) {
+                0 => None,
+                bits => Some(f32::from_bits(bits)),
+            }
+        };
+        assert_eq!(held(half, None, 1.0), Some(0.5));
+        assert_eq!(held(half, None, -1.0), None);
+        assert_eq!(held(half, None, 0.0), None);
+        assert_eq!(held(half, lod_2x, 1.0), Some(2.0));
+        assert_eq!(held(None, None, 1.0), None);
     }
 }
