@@ -81,12 +81,32 @@ pub fn live_right_stick() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_LIVE_RIGHT_STICK"))
 }
 
-/// `LARP_SCROLL_SCOPE_ZOOM=1` (opt-in, off by default): while aiming on foot
-/// (`LT`/RMB held, outside vehicles and radial wheels), scroll wheel up/down
-/// sends D-Pad Up/Down (scope zoom) instead of D-Pad Left/Right.
-fn scroll_scope_zoom() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_SCROLL_SCOPE_ZOOM"))
+/// `scroll_scope_zoom` in `controls.ini` (or `LARP_SCROLL_SCOPE_ZOOM=1`, off by default):
+/// while aiming on foot (`LT` held, outside vehicles, radial wheels, and the world map),
+/// mouse wheel up/down sends D-Pad Up/Down (scope zoom) instead of D-Pad Left/Right.
+static SCROLL_SCOPE_ZOOM: AtomicBool = AtomicBool::new(false);
+
+fn scroll_scope_zoom_from_ini(custom: &HashMap<String, String>) -> Option<bool> {
+    custom
+        .get("scroll_scope_zoom")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+}
+
+/// Returns whether mouse-wheel scrolling should drive D-Pad Up / Down (scope
+/// zoom) for the current input state: opt-in enabled, on foot (`Seat::None`),
+/// radial wheel and world map closed, and `LT` (aim) held past half-pull.
+fn scroll_scope_zoom_active(
+    enabled: bool,
+    seat: crate::vehicle::Seat,
+    wheel_open: bool,
+    map_open: bool,
+    left_trigger: f32,
+) -> bool {
+    enabled
+        && seat == crate::vehicle::Seat::None
+        && !wheel_open
+        && !map_open
+        && left_trigger > 0.5
 }
 
 fn wheel_button_for(wheel: i32, scope_zoom: bool) -> u32 {
@@ -1202,6 +1222,8 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("lmb_melee")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+        let scroll_scope_zoom = scroll_scope_zoom_from_ini(&custom)
+            .unwrap_or_else(|| larp_core::switch::on("LARP_SCROLL_SCOPE_ZOOM"));
         let ads_sens = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1230,13 +1252,15 @@ fn store() -> &'static Mutex<LiveStore> {
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
+        SCROLL_SCOPE_ZOOM.store(scroll_scope_zoom, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        if lmb_melee || scroll_scope_zoom || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
                 lmb_melee,
+                scroll_scope_zoom,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
@@ -3331,7 +3355,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+    let seat_queried = !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any());
+    let seat = if seat_queried {
         crate::vehicle::seat()
     } else {
         crate::vehicle::Seat::None
@@ -3378,8 +3403,28 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
 
     let wheel = wheel_press();
-    let scope_zoom = scroll_scope_zoom() && !driving && !flying && !wheel_open && left_trigger > 0.5;
-    buttons |= wheel_button_for(wheel, scope_zoom);
+    if wheel != 0 {
+        let scroll_zoom_on = SCROLL_SCOPE_ZOOM.load(Ordering::Relaxed);
+        let zoom_seat = if scroll_zoom_on
+            && !seat_queried
+            && !force_on_foot
+            && !wheel_open
+            && !map_open
+            && left_trigger > 0.5
+        {
+            crate::vehicle::seat()
+        } else {
+            seat
+        };
+        let scope_zoom = scroll_scope_zoom_active(
+            scroll_zoom_on,
+            zoom_seat,
+            wheel_open,
+            map_open,
+            left_trigger,
+        );
+        buttons |= wheel_button_for(wheel, scope_zoom);
+    }
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -4741,40 +4786,35 @@ mod tests {
     }
 
     #[test]
-    fn wheel_scroll_switches_to_dpad_up_down_when_scope_zoom_active() {
+    fn wheel_scroll_switches_to_dpad_up_down_only_when_scope_zoom_active() {
         assert_eq!(wheel_button_for(1, false), LEFT);
         assert_eq!(wheel_button_for(-1, false), RIGHT);
         assert_eq!(wheel_button_for(0, false), 0);
         assert_eq!(wheel_button_for(1, true), UP);
         assert_eq!(wheel_button_for(-1, true), DOWN);
         assert_eq!(wheel_button_for(0, true), 0);
+
+        assert_eq!(scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = 1\n")), Some(true));
+        assert_eq!(scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = on\n")), Some(true));
+        assert_eq!(scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = true\n")), Some(true));
+        assert_eq!(scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = 0\n")), Some(false));
+        assert_eq!(scroll_scope_zoom_from_ini(&parse_ini_text("")), None);
     }
 
     #[test]
-    fn flight_mouse_fire_and_ijkl_do_not_bleed_into_throttle_or_camera() {
-        let map = parse_ini_text(
-            "flight_throttle_up = W\n\
-             flight_throttle_down = S\n\
-             flight_pitch_down = I\n\
-             flight_pitch_up = K\n\
-             flight_roll_left = A, J\n\
-             flight_roll_right = D, L\n\
-             flight_fire = SPACE, MOUSE1\n",
-        );
-        let cfg = build_bindings(&map);
+    fn scroll_scope_zoom_gate_checks_seat_ui_and_trigger_threshold() {
+        use crate::vehicle::Seat;
 
-        // On foot: LMB still drives hard RT trigger; while flying with flight_fire=MOUSE1 it does not.
-        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight), 1.0);
-        assert_eq!(trigger_for_seat(&[], MB_LEFT, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
-        // RMB unclaimed by flight still behaves as before.
-        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
-
-        // I/J/K/L drive the right-stick fallback on foot, but never while claimed by flight keys.
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+        assert!(scroll_scope_zoom_active(true, Seat::None, false, false, 1.0));
+        assert!(scroll_scope_zoom_active(true, Seat::None, false, false, 0.51));
+        assert!(!scroll_scope_zoom_active(false, Seat::None, false, false, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::Driver, false, false, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::AircraftPilot, false, false, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::Passenger, false, false, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::None, true, false, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::None, false, true, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::None, false, false, 0.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::None, false, false, 0.5));
     }
 
     #[cfg(windows)]

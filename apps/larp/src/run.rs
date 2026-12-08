@@ -274,7 +274,7 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // Hybrid PC culling / LOD (`LARP_SMALL_CULL`, `LARP_LOD_SCALE`, `LARP_VEHICLE_LOD_BIAS`)
+    // Hybrid PC culling / vehicle LOD (`LARP_SMALL_CULL`, `LARP_VEHICLE_LOD_BIAS`)
     // and GI ray-tracing preset (`LARP_RT_PRESET`), before any title thread starts.
     // SAFETY: mapped title image of `size_of_image` bytes; no title thread runs yet.
     unsafe {

@@ -1128,6 +1128,9 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         };
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
+        if o.def.key == LOD_KEY {
+            lod_want(scale.map(|_| val));
+        }
     }
 }
 

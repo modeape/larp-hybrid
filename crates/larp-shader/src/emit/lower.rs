@@ -5548,9 +5548,11 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// Whether SM 6.2 native 16-bit `half` codegen is active for this shader.
+    /// Whether SM 6.2 native 16-bit `half` codegen is active for this instruction.
+    /// Falls back to software f32->f16 narrowing inside round-toward-zero (`MODE` bits 3:2 == 3)
+    /// regions so console-exact RTZ rounding (e.g. 16-bit interpolation) is preserved.
     fn native_f16_on(&self) -> bool {
-        super::native_fp16()
+        super::native_fp16() && self.mode16 != Some(3)
     }
 
     fn i32_low16_to_half(&mut self, low16: V) -> V {

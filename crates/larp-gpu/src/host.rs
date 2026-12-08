@@ -1288,18 +1288,19 @@ fn sweep() {
 
 /// Sweeps shader-visible descriptor slots whose `VIEWS` table entry has ended
 /// (`descriptor::forget`), only when no GPU flights are in flight (`!behind`)
-/// so no submitted command list can observe a nulled slot or released resource.
+/// and at most once per `SWEEP_INTERVAL_MS` so streaming bursts do not trigger
+/// repeated O(view_heap) scans under the submission lock.
 fn sweep_ended_views(behind: bool, now: u64) {
     static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if !should_sweep_ended_views(behind, now, LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed)) {
+    const SWEEP_INTERVAL_MS: u64 = 5000;
+    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
+    if !should_sweep_ended_views(behind, now, last_ms, SWEEP_INTERVAL_MS) {
         return;
     }
     let ended_now = crate::descriptor::ended_count();
     let last_ended = LAST_ENDED.load(Ordering::Relaxed);
-    if ended_now > last_ended
-        && (ended_now >= last_ended + 32 || now >= LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed) + 5000)
-    {
+    if ended_now > last_ended {
         LAST_ENDED.store(ended_now, Ordering::Relaxed);
         LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
         let ended_n = crate::descriptor::unmake_ended_views();
@@ -1309,8 +1310,8 @@ fn sweep_ended_views(behind: bool, now: u64) {
     }
 }
 
-fn should_sweep_ended_views(behind: bool, now: u64, last_ms: u64) -> bool {
-    !behind && now >= last_ms
+fn should_sweep_ended_views(behind: bool, now: u64, last_ms: u64, interval_ms: u64) -> bool {
+    !behind && now >= last_ms.saturating_add(interval_ms)
 }
 
 /// The number of the last submission finished (waited for, or landed).
