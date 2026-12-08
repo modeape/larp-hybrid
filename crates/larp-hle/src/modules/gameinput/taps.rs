@@ -3,8 +3,9 @@
 //! reading once a frame, and a busy scene stalls it for hundreds of ms.
 //! A press and release between two reads still reaches one read with the
 //! button down; two presses reach three reads as down, up, down. A press
-//! waits [`KEEP`] for a read. Never replay taps on a later device or after
-//! a long stall; analog stick motion follows its own rules.
+//! waits [`KEEP`] for a read. Never replay taps on a later device, after
+//! a long stall, or when another device's hold of the button ends; analog
+//! stick motion follows its own rules.
 use super::PadState;
 
 /// How long an unread press waits for the title: longer than the hitches
@@ -19,6 +20,8 @@ pub(super) struct Taps {
     previous: u16,
     /// Down in the reading the title read last.
     shown: u16,
+    /// Lifted at the last poll, for an unread press.
+    lifted: u16,
     /// Presses per button the title has not read yet.
     unread: [u8; 16],
     /// When they go stale: [`KEEP`] after the newest.
@@ -57,6 +60,7 @@ impl Taps {
                 }
             }
         }
+        self.lifted = lift;
         keys.buttons = (keys.buttons | u32::from(press & 0x3fff)) & !u32::from(lift & 0x3fff);
         if press & (1 << 14) != 0 {
             keys.left_trigger = 1.0;
@@ -74,9 +78,16 @@ impl Taps {
     }
 
     /// The title read `pad`: a button it now sees down, and did not before,
-    /// was a press read.
+    /// was a press read. One seen down while the keys lifted it for a press
+    /// is held by another device (a physical pad): the press went into that
+    /// hold, and kept it would come after the hold ends, as a press of its own.
     pub(super) fn read(&mut self, pad: PadState) {
         let seen = bits(pad);
+        let mut held = seen & self.lifted;
+        while held != 0 {
+            self.unread[held.trailing_zeros() as usize] = 0;
+            held &= held - 1;
+        }
         let mut read = seen & !self.shown;
         while read != 0 {
             let i = read.trailing_zeros() as usize;
@@ -91,6 +102,13 @@ impl Taps {
 mod tests {
     use super::*;
     use crate::modules::gameinput::{A, B, LEFT};
+
+    fn pad(buttons: u32) -> PadState {
+        PadState {
+            buttons,
+            ..PadState::default()
+        }
+    }
 
     /// What the title sees reading `t` after a poll with `keys` at `now` ms.
     fn read(t: &mut Taps, keys: PadState, now: u64) -> PadState {
@@ -192,5 +210,50 @@ mod tests {
         t.poll(tap, true, 2_000_000);
         assert_eq!(t.poll(rest, false, 2_008_000), rest);
         assert_eq!(t.poll(rest, true, 2_016_000), rest);
+    }
+
+    // From larpcity/larp#3596 (mihalij).
+    #[test]
+    fn a_physical_pad_does_not_hide_a_queued_keyboard_release() {
+        let neutral = PadState::default();
+        let held = pad(A);
+        let mut taps = Taps::default();
+        taps.poll(held, true, 8_000);
+        let press = taps.poll(held, true, 16_000);
+        taps.read(press);
+
+        taps.poll(neutral, true, 24_000);
+        let release = taps.poll(neutral, true, 32_000);
+        assert_eq!(release.buttons & A, 0);
+        taps.read(held); // The physical pad still holds A, so the release was not observed.
+        let release = taps.poll(neutral, true, 40_000);
+        assert_eq!(release.buttons & A, 0);
+        taps.read(release);
+    }
+
+    // From the review of larpcity/larp#3364 (byburak3525): a keyboard tap at
+    // 200 ms while a pad holds the same button until `pad_release_ms`, the
+    // title reading every 32 ms. No read may go up -> down once the pad let go.
+    #[test]
+    fn a_keyboard_tap_inside_a_pad_hold_does_not_press_after_it() {
+        for pad_release_ms in [400, 700, 1100] {
+            let physical = |ms: u64| if ms < pad_release_ms { A } else { 0 };
+            let mut taps = Taps::default();
+            let mut was = false;
+            for ms in (8..=pad_release_ms + 400).step_by(8) {
+                let key = if (200..216).contains(&ms) { A } else { 0 };
+                let keys = taps.poll(pad(key), true, ms * 1000);
+                if ms % 32 == 0 {
+                    let merged = pad(keys.buttons | physical(ms));
+                    taps.read(merged);
+                    let down = merged.buttons & A != 0;
+                    assert!(
+                        !(down && !was && ms >= pad_release_ms),
+                        "a late press at {ms} ms (the pad let go at {pad_release_ms} ms)"
+                    );
+                    was = down;
+                }
+            }
+        }
     }
 }
