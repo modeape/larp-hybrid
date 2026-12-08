@@ -421,26 +421,93 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
 
 /// Starts `command`, a `larp` that waits (30 s at most,
 /// [`wait_for_previous`]) until this process has ended before it reads
-/// anything of the title's or the layer's.
-pub(crate) fn spawn_after_us(mut command: std::process::Command) -> std::io::Result<std::process::Child> {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    let mut me: HANDLE = std::ptr::null_mut();
-    // SAFETY: an inheritable duplicate of our own process handle.
-    let duplicated = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            &mut me,
-            0,
-            1,
-            DUPLICATE_SAME_ACCESS,
-        )
-    } != 0;
-    if duplicated {
-        command.env(RELAUNCHED_FROM, (me as usize).to_string());
+/// anything of the title's or the layer's. Nothing is started if the
+/// handle it would wait on cannot be made: a new run that did not wait
+/// could read the files this one is still writing.
+pub(crate) fn spawn_after_us(command: std::process::Command) -> std::io::Result<std::process::Child> {
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    let own = || {
+        let mut me: HANDLE = std::ptr::null_mut();
+        // SAFETY: an inheritable duplicate of our own process handle.
+        let made = unsafe {
+            DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &mut me, 0, 1, DUPLICATE_SAME_ACCESS)
+        };
+        if made == 0 { Err(std::io::Error::last_os_error()) } else { Ok(me as usize) }
+    };
+    // SAFETY: the duplicate made above, which no child holds.
+    spawn_after(command, own, |me| unsafe {
+        CloseHandle(me as HANDLE);
+    })
+}
+
+/// [`spawn_after_us`] with the handle's making (`own`) and closing
+/// (`close`, for a child that could not be started) given. A
+/// [`RELAUNCHED_FROM`] this process inherited is not passed on: it names a
+/// handle of the run before this one.
+fn spawn_after(
+    mut command: std::process::Command,
+    own: impl FnOnce() -> std::io::Result<usize>,
+    close: impl FnOnce(usize),
+) -> std::io::Result<std::process::Child> {
+    command.env_remove(RELAUNCHED_FROM);
+    let me = own()?;
+    command.env(RELAUNCHED_FROM, me.to_string());
+    let child = command.spawn();
+    if child.is_err() {
+        close(me);
     }
-    command.spawn()
+    child
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::{RELAUNCHED_FROM, spawn_after};
+
+    /// A command that leaves `marker` behind if it runs, with what it saw
+    /// of [`RELAUNCHED_FROM`].
+    fn marking(marker: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new("cmd");
+        // Raw: cmd reads its own quoting, not the escapes `arg` writes.
+        std::os::windows::process::CommandExt::raw_arg(&mut command, format!("/c echo [%{RELAUNCHED_FROM}%]> \"{}\"", marker.display()));
+        command
+    }
+
+    fn marker(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("larp-spawn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn no_run_is_started_when_the_handle_it_waits_on_cannot_be_made() {
+        let path = marker("refused");
+        let mut closed = false;
+        let spawned = spawn_after(marking(&path), || Err(std::io::Error::from_raw_os_error(8)), |_| closed = true);
+        assert_eq!(spawned.err().and_then(|e| e.raw_os_error()), Some(8));
+        assert!(!closed, "nothing was made, so nothing is closed");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!path.exists(), "a child ran without the handle");
+    }
+
+    #[test]
+    fn a_started_run_is_given_this_run_s_handle_and_not_an_inherited_one() {
+        let path = marker("started");
+        let mut command = marking(&path);
+        command.env(RELAUNCHED_FROM, "999");
+        let mut child = spawn_after(command, || Ok(1234), |_| panic!("the child started")).expect("spawn");
+        assert!(child.wait().expect("wait").success());
+        let seen = std::fs::read_to_string(&path).expect("marker");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(seen.trim(), "[1234]");
+    }
+
+    #[test]
+    fn the_handle_is_closed_when_the_run_cannot_be_started() {
+        let mut closed = None;
+        let command = std::process::Command::new("larp-no-such-program-to-start");
+        assert!(spawn_after(command, || Ok(77), |me| closed = Some(me)).is_err());
+        assert_eq!(closed, Some(77));
+    }
 }
 
 /// In a relaunched `larp`: waits (30 s at most) for the process it
