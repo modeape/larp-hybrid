@@ -11789,9 +11789,11 @@ impl<'a> Lower<'a> {
                     return Err("a mixed-precision result");
                 };
                 if native_f16 {
-                    let f16t = self.s.f16_ty();
-                    let h_val = self.s.m.cast(c, Cast::FpTrunc, r, f16t);
-                    let h = self.half_to_i32_low16(h_val);
+                    // Narrowed on the bits as the software path does ([`Self::f16_narrow`]),
+                    // not with the host's `fptrunc`, whose rounding of a halfway value is the
+                    // driver's: the result then matches the non-native path by construction.
+                    let h = self.f16_narrow(r);
+                    let h_val = self.i32_low16_to_half(h);
                     let old_val = inst.read(Reg::V(reg));
                     let old = match old_val.map(|o| self.i32_of(o)) {
                         Some(Ok(o)) => o,
