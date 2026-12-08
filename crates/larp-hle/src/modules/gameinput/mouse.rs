@@ -102,7 +102,13 @@ fn wheel_button_for(wheel: i32, scope_zoom: bool) -> u32 {
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+/// The poll after a wheel notch's press shows none ([`wheel_press`]).
+static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// Buttons that went down since the last poll: a click whose up message
+/// came before the poll (the window's messages handled in a burst after a
+/// stall) still shows down to it once ([`mouse_down`]).
+static MOUSE_PRESSED: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -1999,6 +2005,8 @@ pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    WHEEL_GAP.store(false, Ordering::Relaxed);
+    MOUSE_PRESSED.store(0, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
@@ -2732,7 +2740,7 @@ pub fn handle_window_message(
                 }
                 return false;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            mouse_down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -2743,7 +2751,7 @@ pub fn handle_window_message(
         }
         wm::WM_RBUTTONDOWN => {
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+                mouse_down(MB_RIGHT);
             }
             false
         }
@@ -2759,7 +2767,7 @@ pub fn handle_window_message(
                 return true;
             }
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+                mouse_down(MB_MIDDLE);
             }
             false
         }
@@ -2782,9 +2790,9 @@ pub fn handle_window_message(
             }
             if owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                    mouse_down(MB_X1);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                    mouse_down(MB_X2);
                 }
             }
             false
@@ -3226,6 +3234,44 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+/// A mouse button went down (its window message).
+fn mouse_down(bit: u32) {
+    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+    MOUSE_PRESSED.fetch_or(bit, Ordering::Relaxed);
+}
+
+/// The mouse buttons a poll sees: held now, or pressed since the last poll.
+fn polled_mouse_buttons(captured: bool) -> u32 {
+    let pressed = MOUSE_PRESSED.swap(0, Ordering::Relaxed);
+    if captured {
+        MOUSE_BUTTONS.load(Ordering::Relaxed) | pressed
+    } else {
+        0
+    }
+}
+
+/// One wheel notch (`WHEEL_DELTA`, 120) a press, and a poll with none
+/// between two, so quick notches stay presses of their own (`taps` keeps
+/// them for the title) instead of merging into one long press. At most
+/// [`WHEEL_BACKLOG`] notches wait. Up / away from the player is positive.
+fn wheel_press() -> i32 {
+    const NOTCH: i32 = 120;
+    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    let mut notch = 0;
+    let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+        notch = acc.clamp(-NOTCH, NOTCH);
+        let most = WHEEL_BACKLOG * NOTCH;
+        Some((acc - notch).clamp(-most, most))
+    });
+    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
+    notch
+}
+
+/// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
+const WHEEL_BACKLOG: i32 = 8;
+
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
 /// mouse button frees the hard mouse button; in the pilot's seat, any key or
@@ -3274,11 +3320,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
-    } else {
-        0
-    };
+    let mb = polled_mouse_buttons(captured);
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
             1.0
@@ -3335,7 +3377,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = wheel_press();
     let scope_zoom = scroll_scope_zoom() && !driving && !flying && !wheel_open && left_trigger > 0.5;
     buttons |= wheel_button_for(wheel, scope_zoom);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
@@ -3825,6 +3867,30 @@ mod tests {
         ARMED_AIMING.store(true, Ordering::Relaxed);
         discard_motion();
         assert!(!ARMED_AIMING.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn each_wheel_notch_is_a_press_of_its_own_and_a_long_scroll_is_cut_short() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        discard_motion();
+        // Three notches up between two polls, then one down.
+        WHEEL_ACCUM.store(3 * 120, Ordering::Relaxed);
+        let polls: Vec<i32> = (0..7).map(|_| wheel_press()).collect();
+        assert_eq!(polls, [120, 0, 120, 0, 120, 0, 0]);
+        WHEEL_ACCUM.fetch_add(-120, Ordering::Relaxed);
+        assert_eq!(wheel_press(), -120);
+        // A smooth-scrolling wheel's part notch is a press too.
+        assert_eq!(wheel_press(), 0);
+        WHEEL_ACCUM.store(30, Ordering::Relaxed);
+        assert_eq!(wheel_press(), 30);
+        // Twenty quick notches: one now and the backlog's.
+        discard_motion();
+        WHEEL_ACCUM.store(20 * 120, Ordering::Relaxed);
+        let presses = (0..60).filter(|_| wheel_press() != 0).count();
+        assert_eq!(presses, 1 + WHEEL_BACKLOG as usize);
+        discard_motion();
     }
 
 
@@ -4495,10 +4561,12 @@ mod tests {
             CAPTURE_HWND.store(0, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(0);
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            MOUSE_PRESSED.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            WHEEL_GAP.store(false, Ordering::Relaxed);
             saved
         }
     }
@@ -4785,6 +4853,10 @@ mod tests {
             0,
         ));
         assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        // Down and up both before a poll (a burst after a stall): that poll
+        // still sees the click, the next one does not.
+        assert_ne!(polled_mouse_buttons(true) & MB_LEFT, 0);
+        assert_eq!(polled_mouse_buttons(true) & MB_LEFT, 0);
         assert!(MockOsGuard::take_ops().is_empty());
 
         // (c) Background TITLE_HWND focus loss, deactivation, resize, or teardown must NOT
