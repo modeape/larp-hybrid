@@ -126,7 +126,7 @@ mod tests {
         let jump = PadState { buttons: A, ..rest };
         let mut t = Taps::default();
         t.poll(jump, true, 8_000);
-        // Released 60 ms later; the title's next read comes after an 800 ms frame.
+        // Released 8 ms later; the title's next read comes after an 800 ms frame.
         for now in (16..800).step_by(8) {
             t.poll(rest, true, now * 1000);
         }
