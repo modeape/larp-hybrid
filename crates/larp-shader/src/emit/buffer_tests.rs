@@ -2060,17 +2060,119 @@ mod gpu {
         );
     }
 
-    /// Runs `shader` (`build_table_copy_cs`) on `host` with `table_words` in
-    /// `SLOT_TABLES` (no `SLOT_SHIFTS` bound), placing:
-    /// - slot 0: raw UAV over a zero-initialized 64-byte output buffer
-    /// - slot `heap_view_slot()`: raw SRV over `heap_words` (for `BYTES_IN_HEAP`)
-    /// - slot `heap_view_slot() + 1`: raw SRV over `src_words` (for packed shifts)
+    /// Builds a 1-thread compute shader where `s[8:11]` is table entry 0
+    /// (raw UAV) and `s[12:15]` is a mixed `Source::Phi` merging table entry 1
+    /// (raw SRV, taken when `s0 != 0`) and a bindless `ResourceHeap` descriptor
+    /// at byte offset `s1` (taken when `s0 == 0`), copying 1 dword to the UAV.
+    fn build_mixed_phi_copy_cs() -> HostShader {
+        let mut words = vec![
+            // s5 = 0 (table high dword), s7 = 0 (heap high dword), s16 = 32 (table entry 1)
+            s_mov_b32(5, 0x80),
+            s_mov_b32(7, 0x80),
+            s_mov_b32(16, 128 + 32),
+        ];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4_at(12, 4, 16));
+        // s_cmp_eq_u32 s0, 0; s_cbranch_scc0 +2 (skip heap load when s0 != 0)
+        words.push(0xBF00_0000 | 0x06 << 16 | 128 << 8);
+        words.push(0xBF80_0000 | 4 << 16 | 2);
+        words.extend_from_slice(&s_load_dwordx4_at(12, 6, 1));
+        // buffer_load_dword v0, off, s[12:15], 0 offset:0
+        words.extend_from_slice(&mubuf(0x0C, 0, 0, 12, false, 0));
+        // buffer_store_dword v0, off, s[8:11], 0 offset:0
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::ResourceHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                threads: [1, 1, 1],
+                rsrc2: 8 << 1,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    }
+
+    /// Runs `shader` (`build_table_copy_cs` or `build_mixed_phi_copy_cs`) on
+    /// `host` with `table_words` in `SLOT_TABLES` (and optional `shifts_words`
+    /// in `SLOT_SHIFTS`), placing:
+    /// - slot 0: raw UAV over a zero-initialized 64-byte DEFAULT output buffer
+    /// - slot `heap_view_slot()`: raw SRV over DEFAULT `heap_words` (`BYTES_IN_HEAP`)
+    /// - slot `heap_view_slot() + 1`: raw SRV over DEFAULT `src_words`
     fn run_packed_shift_copy(
         host: &Host,
         shader: &HostShader,
         src_words: &[u32; 16],
         heap_words: &[u32; 16],
         table_words: [u32; 2],
+        shifts_words: Option<&[u32]>,
+        user_consts: [u32; 4],
     ) -> Result<[u32; 4], String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
@@ -2092,9 +2194,14 @@ mod gpu {
                 .map_err(|e| e.to_string())?;
             let dst = buffer(device, 64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let zeros = buffer(device, 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            let src = buffer(device, 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            let heap_buf = buffer(device, 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let src = buffer(device, 64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let src_stage = buffer(device, 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let heap_buf = buffer(device, 64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let heap_stage = buffer(device, 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let lists = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let lists_stage = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let shifts_buf = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let shifts_stage = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let back = buffer(device, 64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 
             let mut p = std::ptr::null_mut();
@@ -2102,19 +2209,27 @@ mod gpu {
             std::ptr::write_bytes(p.cast::<u8>(), 0, 64);
             zeros.Unmap(0, None);
 
-            src.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            src_stage.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::copy_nonoverlapping(src_words.as_ptr(), p.cast::<u32>(), src_words.len());
-            src.Unmap(0, None);
+            src_stage.Unmap(0, None);
 
-            heap_buf.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            heap_stage.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::copy_nonoverlapping(heap_words.as_ptr(), p.cast::<u32>(), heap_words.len());
-            heap_buf.Unmap(0, None);
+            heap_stage.Unmap(0, None);
 
-            lists.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            lists_stage.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
             p.cast::<u32>().add(0).write(table_words[0]);
             p.cast::<u32>().add(1).write(table_words[1]);
-            lists.Unmap(0, None);
+            lists_stage.Unmap(0, None);
+
+            shifts_stage.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+            if let Some(sw) = shifts_words {
+                let count = sw.len().min(64);
+                std::ptr::copy_nonoverlapping(sw.as_ptr(), p.cast::<u32>(), count);
+            }
+            shifts_stage.Unmap(0, None);
 
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -2173,13 +2288,19 @@ mod gpu {
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + srv_slot as usize * step },
             );
 
-            // Clear `dst` to zeros before dispatching.
+            // Populate DEFAULT buffers from UPLOAD staging before dispatching.
             list.CopyBufferRegion(&dst, 0, &zeros, 0, 64);
-            list.ResourceBarrier(&[transition(
-                &dst,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            list.CopyBufferRegion(&src, 0, &src_stage, 0, 64);
+            list.CopyBufferRegion(&heap_buf, 0, &heap_stage, 0, 64);
+            list.CopyBufferRegion(&lists, 0, &lists_stage, 0, 256);
+            list.CopyBufferRegion(&shifts_buf, 0, &shifts_stage, 0, 256);
+            list.ResourceBarrier(&[
+                transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&heap_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&lists, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&shifts_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
@@ -2198,11 +2319,21 @@ mod gpu {
                     (1, s) if s == super::super::SLOT_TABLES => {
                         list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress());
                     }
+                    (1, s) if s == super::super::SLOT_SHIFTS => {
+                        list.SetComputeRootShaderResourceView(param, shifts_buf.GetGPUVirtualAddress());
+                    }
                     other => return Err(format!("unexpected root view {other:?}")),
                 }
             }
             let dwords = shader.user_data_dwords().max(1) as usize;
-            let ud = vec![0u32; dwords];
+            let mut ud = vec![0u32; dwords];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => user_consts[u.dword as usize],
+                    (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                    _ => 0,
+                };
+            }
             list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
             list.Dispatch(1, 1, 1);
             list.ResourceBarrier(&[transition(
@@ -2234,8 +2365,8 @@ mod gpu {
     }
 
     /// Verifies on hardware + WARP (and under `LARP_TEST_GBV=1` Debug Layer)
-    /// that packed 2-bit alignment shifts in `SLOT_TABLES` bits 29..30 apply to
-    /// both raw SRVs and raw UAVs (0, 4, 8, 12 bytes) without binding
+    /// that packed 2-bit alignment shifts in `SLOT_TABLES` bits 29..=30 apply
+    /// to both raw SRVs and raw UAVs (0, 4, 8, 12 bytes) without binding
     /// `SLOT_SHIFTS`, and that `BYTES_IN_HEAP` entries continue to read from
     /// `heap_view_slot()` at `units * 16`.
     #[test]
@@ -2272,7 +2403,104 @@ mod gpu {
             };
             clear_debug_messages(&host);
             for (label, table_words, expected) in cases {
-                match run_packed_shift_copy(&host, &shader, &src_words, &heap_words, table_words) {
+                match run_packed_shift_copy(&host, &shader, &src_words, &heap_words, table_words, None, [0; 4]) {
+                    Ok(got) if got != expected => {
+                        wrong.push(format!("{backend} {label}: got {got:#x?}, want {expected:#x?}"));
+                    }
+                    Ok(_) => {}
+                    Err(e) => wrong.push(format!("{backend} {label}: {e}")),
+                }
+            }
+            let messages = match debug_messages(&host) {
+                Ok(messages) => messages,
+                Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
+                Err(_) => Vec::new(),
+            };
+            for (severity, m) in messages {
+                eprintln!("{backend} debug layer ({severity}): {m}");
+                if gbv && severity <= 2 {
+                    wrong.push(format!("{backend}: debug layer message of severity {severity}: {m}"));
+                }
+            }
+            ran.push(backend);
+        }
+        assert!(!ran.is_empty(), "neither hardware nor WARP D3D12 backend ran");
+        if gbv {
+            assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: hardware backend did not run");
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Verifies on hardware + WARP (and under `LARP_TEST_GBV=1` Debug Layer)
+    /// that a mixed `Table` + `ResourceHeap` `Source::Phi` keeps `SLOT_SHIFTS`
+    /// (`t253`), masks bits 29..=30 via `in_heap` before indexing `t253` and
+    /// the view heap on the table arm, handles `BYTES_IN_HEAP` on the table
+    /// arm, and reads `t253` normally on the `ResourceHeap` arm.
+    #[test]
+    fn mixed_table_and_heap_phi_masks_packed_shift_before_reading_slot_shifts() {
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        let shader = build_mixed_phi_copy_cs();
+        assert!(shader.root_srvs.contains(&super::super::SLOT_TABLES));
+        assert!(
+            shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "mixed Table + ResourceHeap phi must keep SLOT_SHIFTS: {:?}",
+            shader.root_srvs
+        );
+        let srv_slot = super::super::heap_view_slot() + 1;
+        let src_words: [u32; 16] = std::array::from_fn(|i| 0xC000_0000 | (i as u32 * 4));
+        let heap_words: [u32; 16] = std::array::from_fn(|i| 0xD000_0000 | (i as u32 * 4));
+
+        let mut shifts_4 = vec![0u32; (srv_slot + 2) as usize];
+        shifts_4[srv_slot as usize] = 4;
+        let mut shifts_8 = vec![0u32; (srv_slot + 2) as usize];
+        shifts_8[srv_slot as usize] = 8;
+
+        let cases: [(&str, [u32; 2], &[u32], [u32; 4], [u32; 4]); 3] = [
+            (
+                "table_packed_shift",
+                [4 << 27, srv_slot | (4 << 27)],
+                &shifts_4,
+                [1, 0, 0, 0],
+                [0, src_words[1], 0, 0],
+            ),
+            (
+                "table_in_heap",
+                [8 << 27, super::super::BYTES_IN_HEAP | 2],
+                &shifts_4,
+                [1, 0, 0, 0],
+                [0, 0, heap_words[8], 0],
+            ),
+            (
+                "heap_arm",
+                [0, 0],
+                &shifts_8,
+                [0, srv_slot * 32, 0, 0],
+                [src_words[2], 0, 0, 0],
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        let mut ran = Vec::new();
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let host = match checked_device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{backend}: no device: {e}");
+                    continue;
+                }
+            };
+            clear_debug_messages(&host);
+            for &(label, table_words, shifts_words, user_consts, expected) in &cases {
+                match run_packed_shift_copy(
+                    &host,
+                    &shader,
+                    &src_words,
+                    &heap_words,
+                    table_words,
+                    Some(shifts_words),
+                    user_consts,
+                ) {
                     Ok(got) if got != expected => {
                         wrong.push(format!("{backend} {label}: got {got:#x?}, want {expected:#x?}"));
                     }

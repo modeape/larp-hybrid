@@ -970,7 +970,7 @@ struct Built {
     chunk: usize,
     offset: u64,
     /// Whether any word written to scratch for this list had a non-zero
-    /// raw-view alignment shift packed into bits 29..30. Stages that read
+    /// raw-view alignment shift packed into bits 29..=30. Stages that read
     /// unpacked words (`!plan.packed_shifts`) fall back to `Source::Own` when
     /// this is set.
     has_shift: bool,
@@ -5362,7 +5362,7 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len && (plan.packed_shifts || !built.has_shift) {
+            if twins.is_empty() && viewed.is_empty() && reach as usize <= len && can_reuse_table_list(plan.packed_shifts, built.has_shift) {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -5457,7 +5457,7 @@ impl State {
             let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
-                {
+                let copied_shift = {
                     let (from, pack): (&[u32], bool) = match p.source {
                         Source::Table(table) => (&self.built_ref(compute, table).words, true),
                         Source::Own(start) => (&words[start..start + p.len], plan.packed_shifts),
@@ -5465,12 +5465,12 @@ impl State {
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { write_table_words(to.add(at), from, host.shifts_held(), pack) };
-                }
+                    unsafe { write_table_words(to.add(at), from, host.shifts_held(), pack) }
+                };
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
                     let built = self.built_mut(compute, table);
-                    (built.chunk, built.offset) = (p.chunk, p.offset);
+                    (built.chunk, built.offset, built.has_shift) = (p.chunk, p.offset, copied_shift);
                     crate::tablefill::add(crate::tablefill::N::Copied, 1);
                 }
                 at += p.len;
@@ -5654,7 +5654,8 @@ impl State {
                 built.entries[i] = walked(e, &entry);
             }
             built.owe();
-            if changed {
+            let reput = should_reput_table(changed, built.has_shift, host.shifts_held(), &built.words);
+            if reput {
                 (built.chunk, built.offset, built.has_shift) = self.put(list, heap_key, host, &built.words, true)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
@@ -5668,7 +5669,7 @@ impl State {
             }
             tablefill::add(N::Carries, 1);
             tablefill::add(N::Carried, carried);
-            tablefill::add(N::CarriesInPlace, u64::from(!changed));
+            tablefill::add(N::CarriesInPlace, u64::from(!reput));
             // (The work owed by the carried entries this stage reads: below,
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
@@ -5701,7 +5702,7 @@ impl State {
                 *e = walked(*e, &entry);
             }
             built.owe();
-            if changed || built.has_shift || words_have_shift(host.shifts_held(), &built.words) {
+            if should_reput_table(changed, built.has_shift, host.shifts_held(), &built.words) {
                 let Some(place) = self.put(list, heap_key, host, &built.words, true) else {
                     built.made = false;
                     return None;
@@ -7870,9 +7871,9 @@ mod fixed_state_tests {
 }
 
 /// Writes descriptor-table `words` into upload scratch memory at `to`.
-/// When `pack_shifts` is true and `shifts` is present, packs bits 2..3 of
+/// When `pack_shifts` is true and `shifts` is present, packs bits 2..=3 of
 /// each slot's raw-view alignment shift (0, 4, 8 or 12 bytes) into bits
-/// 29..30 of non-`BYTES_IN_HEAP` words (`SLOT_TABLES` layout). Returns
+/// 29..=30 of non-`BYTES_IN_HEAP` words (`SLOT_TABLES` layout). Returns
 /// whether any written word received a non-zero packed shift.
 ///
 /// # Safety
@@ -7899,6 +7900,11 @@ unsafe fn write_table_words(
         let packed = if w & larp_shader::emit::BYTES_IN_HEAP != 0 {
             w
         } else {
+            debug_assert!(
+                w <= larp_shader::emit::TABLE_SLOT_MASK,
+                "table slot {w:#x} exceeds TABLE_SLOT_MASK ({:#x})",
+                larp_shader::emit::TABLE_SLOT_MASK,
+            );
             let shift = shifts
                 .get(w as usize)
                 .map_or(0u32, |s| u32::from(s.load(Ordering::Relaxed)) & 0xC);
@@ -7923,6 +7929,31 @@ fn words_have_shift(shifts: Option<&[std::sync::atomic::AtomicU8]>, words: &[u32
                 .get(w as usize)
                 .is_some_and(|s| s.load(Ordering::Relaxed) & 0xC != 0)
     })
+}
+
+/// Whether a standing table list whose scratch copy has `has_shift` can be
+/// reused directly (`Source::Table`) by a stage with `packed_shifts`.
+/// Translated stages (`packed_shifts == true`) unpack bits 29..=30; HLSL
+/// replacement stages (`packed_shifts == false`) can reuse only unshifted
+/// tables and fall back to `Source::Own` otherwise.
+#[inline]
+fn can_reuse_table_list(packed_shifts: bool, has_shift: bool) -> bool {
+    packed_shifts || !has_shift
+}
+
+/// Whether a standing table list's scratch copy must be rewritten on rebuild
+/// or retake: true when any slot word changed, when the previous scratch copy
+/// held packed shifts (`had_shift`), or when any current slot now has a
+/// non-zero raw-view alignment shift (catching `0 -> s`, `s1 -> s2`, and
+/// `s -> 0` transitions on an unchanged host slot).
+#[inline]
+fn should_reput_table(
+    changed: bool,
+    had_shift: bool,
+    shifts: Option<&[std::sync::atomic::AtomicU8]>,
+    words: &[u32],
+) -> bool {
+    changed || had_shift || words_have_shift(shifts, words)
 }
 
 #[cfg(test)]
@@ -8041,6 +8072,73 @@ mod tests {
         assert!(!plain_shift);
         assert!(!words_have_shift(Some(&shifts), &plain_words));
         assert_eq!(plain_out, plain_words);
+    }
+
+    #[test]
+    fn stand_reput_detects_shift_transitions_with_unchanged_table_words() {
+        use std::sync::atomic::AtomicU8;
+        let shifts = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
+        let words = [1u32, 2u32];
+        let mut scratch = [0u32; 2];
+
+        // Initial build writes unpacked zeros with had_shift == false.
+        let mut had_shift = unsafe { write_table_words(scratch.as_mut_ptr(), &words, Some(&shifts), true) };
+        assert!(!had_shift);
+        assert_eq!(scratch, [1, 2]);
+        assert!(!should_reput_table(false, had_shift, Some(&shifts), &words));
+
+        // Unchanged slot word, shift transitions 0 -> 4: must trigger reput and pack shift 4.
+        shifts[1].store(4, Ordering::Relaxed);
+        assert!(should_reput_table(false, had_shift, Some(&shifts), &words));
+        had_shift = unsafe { write_table_words(scratch.as_mut_ptr(), &words, Some(&shifts), true) };
+        assert!(had_shift);
+        assert_eq!(scratch, [1 | (4 << 27), 2]);
+
+        // Unchanged slot word, shift transitions 4 -> 8: must trigger reput and update bits 29..=30.
+        shifts[1].store(8, Ordering::Relaxed);
+        assert!(should_reput_table(false, had_shift, Some(&shifts), &words));
+        had_shift = unsafe { write_table_words(scratch.as_mut_ptr(), &words, Some(&shifts), true) };
+        assert!(had_shift);
+        assert_eq!(scratch, [1 | (8 << 27), 2]);
+
+        // Unchanged slot word, shift transitions 8 -> 0: had_shift must force reput to clear bits 29..=30.
+        shifts[1].store(0, Ordering::Relaxed);
+        assert!(!words_have_shift(Some(&shifts), &words));
+        assert!(should_reput_table(false, had_shift, Some(&shifts), &words));
+        had_shift = unsafe { write_table_words(scratch.as_mut_ptr(), &words, Some(&shifts), true) };
+        assert!(!had_shift);
+        assert_eq!(scratch, [1, 2]);
+
+        // Subsequent rebuild with zero shifts and unchanged words carries in place again.
+        assert!(!should_reput_table(false, had_shift, Some(&shifts), &words));
+    }
+
+    #[test]
+    fn replacement_stage_unpacks_shifted_tables_and_reuses_unshifted_tables() {
+        use std::sync::atomic::AtomicU8;
+        let shifts = [AtomicU8::new(0), AtomicU8::new(12)];
+        let shifted_words = [0u32, 1u32];
+        let plain_words = [0u32, 0u32];
+        let mut packed = [0u32; 2];
+
+        // Translated stage (packed_shifts = true) reuses both unshifted and shifted tables.
+        let plain_has_shift = unsafe { write_table_words(packed.as_mut_ptr(), &plain_words, Some(&shifts), true) };
+        assert!(!plain_has_shift);
+        assert!(can_reuse_table_list(true, plain_has_shift));
+        assert!(can_reuse_table_list(false, plain_has_shift));
+
+        let shifted_has_shift = unsafe { write_table_words(packed.as_mut_ptr(), &shifted_words, Some(&shifts), true) };
+        assert!(shifted_has_shift);
+        assert_eq!(packed, [0, 1 | (12 << 27)]);
+        assert!(can_reuse_table_list(true, shifted_has_shift));
+        // HLSL replacement stage (packed_shifts = false) cannot reuse a shifted Source::Table
+        // and must emit an unpacked Source::Own copy with bits 29..=30 clear.
+        assert!(!can_reuse_table_list(false, shifted_has_shift));
+
+        let mut own = [0u32; 2];
+        let own_has_shift = unsafe { write_table_words(own.as_mut_ptr(), &shifted_words, Some(&shifts), false) };
+        assert!(!own_has_shift);
+        assert_eq!(own, shifted_words);
     }
 
     #[test]

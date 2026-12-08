@@ -10725,7 +10725,7 @@ impl<'a> Lower<'a> {
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), or the 2-bit
-    /// alignment shift (0, 4, 8 or 12 bytes) packed into bits 29..30 of the
+    /// alignment shift (0, 4, 8 or 12 bytes) packed into bits 29..=30 of the
     /// table word when every leaf of `src` comes from a table (avoiding a
     /// dependent load from `t<SLOT_SHIFTS>`).
     fn listed_shift(&mut self, src: &Source, index: V) -> V {

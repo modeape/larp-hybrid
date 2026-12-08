@@ -287,6 +287,12 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+// Packed SLOT_TABLES words reserve bits 29..=30 for raw-view alignment shifts
+// and bit 31 for BYTES_IN_HEAP/CONSTANTS_IN_HEAP, so every host view-heap
+// slot must fit within TABLE_SLOT_MASK (bits 0..=28).
+const _: () = assert!(PORTABLE_VIEWS - 1 <= larp_shader::emit::TABLE_SLOT_MASK);
+const _: () = assert!(UNCAPPED_VIEWS - 1 <= larp_shader::emit::TABLE_SLOT_MASK);
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
