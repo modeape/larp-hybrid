@@ -88,8 +88,9 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -828,6 +829,97 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+/// Monotonic generation bumped by [`free_map`] after releasing the title's
+/// pager lock, waking any thread parked in [`backoff_refusal`].
+static FREE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Count of threads currently parked inside [`backoff_refusal`], so
+/// [`notify_freed`] avoids taking [`FREE_WAIT`]'s mutex in the common case.
+static FREE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static FREE_WAIT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Consecutive refusals on one thread without an intervening [`free_map`]
+/// before parking; short bursts (e.g. probing candidate LOD/mip sizes) return
+/// immediately with zero wait.
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+/// Upper bound on a single refusal park if no [`free_map`] arrives sooner.
+const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+fn notify_freed() {
+    let next = FREE_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    if FREE_WAITERS.load(Ordering::SeqCst) != 0 {
+        let mut guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        FREE_WAIT.1.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RefusalSpin {
+    epoch: u64,
+    streak: u32,
+}
+
+thread_local! {
+    static REFUSAL_SPIN: std::cell::Cell<RefusalSpin> = const {
+        std::cell::Cell::new(RefusalSpin { epoch: 0, streak: 0 })
+    };
+}
+
+fn reset_refusal_spin() {
+    let epoch = FREE_GEN.load(Ordering::Acquire);
+    REFUSAL_SPIN.set(RefusalSpin { epoch, streak: 0 });
+}
+
+struct WaiterGuard;
+
+impl WaiterGuard {
+    fn enter() -> Self {
+        FREE_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        FREE_WAITERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
+/// the pool budget is full (`g_xmem_pager_lock` contention + core burn). Must
+/// be called AFTER dropping [`Locked`] and [`state()`]. Wakes immediately if
+/// [`free_map`] releases any memory.
+fn backoff_refusal_with(backoff: Duration) {
+    if backoff.is_zero() {
+        return;
+    }
+    let epoch = FREE_GEN.load(Ordering::Acquire);
+    let mut spin = REFUSAL_SPIN.take();
+    if spin.epoch != epoch {
+        spin.epoch = epoch;
+        spin.streak = 1;
+        REFUSAL_SPIN.set(spin);
+        return;
+    }
+    spin.streak = spin.streak.saturating_add(1);
+    REFUSAL_SPIN.set(spin);
+    if spin.streak <= REFUSAL_SPIN_THRESHOLD {
+        return;
+    }
+    let _waiter = WaiterGuard::enter();
+    let guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    if FREE_GEN.load(Ordering::SeqCst) == epoch {
+        let _ = FREE_WAIT
+            .1
+            .wait_timeout_while(guard, backoff, |_| FREE_GEN.load(Ordering::Acquire) == epoch)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn backoff_refusal() {
+    backoff_refusal_with(REFUSAL_BACKOFF);
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -859,6 +951,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        drop(t);
+        backoff_refusal();
         return false;
     }
     let mut g = state();
@@ -895,6 +989,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        drop(g);
+        drop(t);
+        backoff_refusal();
         return false;
     }
     for i in 0..count {
@@ -911,6 +1008,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+    drop(g);
+    drop(t);
+    reset_refusal_spin();
     true
 }
 
@@ -972,6 +1072,11 @@ pub unsafe fn free_map(map: *mut u8) {
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
+    }
+    drop(g);
+    drop(t);
+    if virtuals + physicals > 0 || kept != 0 {
+        notify_freed();
     }
 }
 
@@ -1451,5 +1556,47 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn refusal_backoff_skips_short_bursts_resets_and_wakes_on_free() {
+        reset_refusal_spin();
+        let t0 = Instant::now();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal_with(Duration::from_millis(200));
+        }
+        assert!(t0.elapsed() < Duration::from_millis(50), "short bursts must not sleep");
+
+        // A successful allocation restores the fast burst budget.
+        reset_refusal_spin();
+        let t1 = Instant::now();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal_with(Duration::from_millis(200));
+        }
+        assert!(t1.elapsed() < Duration::from_millis(50), "reset_refusal_spin must restore burst budget");
+
+        // An intervening free_map epoch bump also restores the fast burst budget.
+        notify_freed();
+        let t2 = Instant::now();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal_with(Duration::from_millis(200));
+        }
+        assert!(t2.elapsed() < Duration::from_millis(50), "notify_freed must restore burst budget");
+
+        // Park a thread past the spin threshold and wake it promptly via notify_freed().
+        let handle = std::thread::spawn(|| {
+            reset_refusal_spin();
+            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+                backoff_refusal_with(Duration::from_millis(500));
+            }
+            let wait_start = Instant::now();
+            backoff_refusal_with(Duration::from_millis(500));
+            wait_start.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        notify_freed();
+        let waited = handle.join().expect("thread should join");
+        assert!(waited < Duration::from_millis(250), "notify_freed should wake waiter early (waited {waited:?})");
+        assert_eq!(FREE_WAITERS.load(Ordering::SeqCst), 0);
     }
 }
