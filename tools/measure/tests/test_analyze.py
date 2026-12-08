@@ -90,7 +90,8 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(metrics["frames_over_250ms"], 1)
         self.assertEqual(metrics["frames_over_500ms"], 1)
         self.assertEqual(metrics["frames_over_1000ms"], 0)
-        self.assertEqual(metrics["fps"], round(1000.0 / 16.7, 2))
+        # 100 intervals span 2.2533 seconds, including the 600 ms hitch.
+        self.assertEqual(metrics["fps"], 44.38)
         self.assertIsNotNone(metrics["p95_ms"])
         self.assertIsNotNone(metrics["p99_ms"])
 

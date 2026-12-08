@@ -10359,18 +10359,36 @@ impl Host {
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
-    /// goes behind every compute flight in the air first
-    /// ([`Host::graphics_send`]): a list that holds nothing of the tiles
-    /// may still run there. New mappings need no wait: nothing sent before
-    /// them reaches their tiles. Either way the send is marked, so that every
-    /// compute submission from here on goes behind it ([`Host::sends_signal`]).
+    /// goes behind every copy-queue write sent so far and every compute
+    /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
+    /// that holds nothing of the tiles may still read or write them there.
+    /// New mappings need no wait: nothing sent before them reaches their
+    /// tiles. Either way the send is marked, so that every compute submission
+    /// from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        Self::send_tile_mappings(
+            unmaps,
+            || self.behind_copies(crate::queues::GRAPHICS),
+            || self.graphics_send(crate::queues::SEND_TILES, |_| false),
+            || self.sends_made.store(true, Ordering::Relaxed),
+            || crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS])),
+        );
+    }
+
+    fn send_tile_mappings(
+        unmaps: bool,
+        wait_for_copies: impl FnOnce(),
+        order_graphics_send: impl FnOnce(),
+        mark_graphics_send: impl FnOnce(),
+        send: impl FnOnce(),
+    ) {
         if unmaps {
-            self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            wait_for_copies();
+            order_graphics_send();
         } else {
-            self.sends_made.store(true, Ordering::Relaxed);
+            mark_graphics_send();
         }
-        crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
+        send();
     }
 
     /// A send mapped chunks of the pieces' buffers on the graphics queue
@@ -11471,9 +11489,17 @@ impl Host {
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let raw = fault.PageFaultVA;
+                // What we name is matched against the address the GPU used:
+                // Intel's runtime hands it back cut to 48 bits.
+                let va = sign_extended_fault(raw).unwrap_or(raw);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
+                text.push_str(&format!("; page fault at {raw:#x}"));
+                if va != raw {
+                    text.push_str(&format!(
+                        " (read as {va:#x}: the runtime gave the address without its sign-extended top 16 bits)"
+                    ));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -17883,6 +17909,16 @@ fn last_notes(runs: &[&HostList]) -> String {
     text
 }
 
+/// The address a device-removed page fault really was at, when the
+/// runtime reports it cut to 48 bits: bit 47 set and nothing above it.
+/// Intel's runtime gives `0xb80210040000` for an allocation it lists at
+/// `0xffffb80210040000` (#2246). No host hands out GPU addresses past
+/// 128 TiB without the sign-extended top bits, so such a value is always the
+/// cut form; anything else is the address as it is (`None`).
+fn sign_extended_fault(va: u64) -> Option<u64> {
+    (va >> 47 == 1).then_some(va | 0xffff_0000_0000_0000)
+}
+
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
@@ -18576,6 +18612,30 @@ mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn sparse_tile_mappings_wait_only_before_unmaps() {
+        let operations = |unmaps| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let record = |name| calls.borrow_mut().push(name);
+            Host::send_tile_mappings(
+                unmaps,
+                || record("wait for copies"),
+                || record("order graphics after compute"),
+                || record("mark graphics send"),
+                || record("update tile mappings"),
+            );
+            calls.into_inner()
+        };
+        assert_eq!(
+            operations(true),
+            ["wait for copies", "order graphics after compute", "update tile mappings"]
+        );
+        assert_eq!(
+            operations(false),
+            ["mark graphics send", "update tile mappings"]
+        );
+    }
+
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
         match out.iter_mut().find(|(k, _)| *k == key) {
             Some((_, ranges)) => {
@@ -19159,5 +19219,48 @@ mod nvidia_driver_version_tests {
             Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
             61_664
         );
+    }
+}
+
+#[cfg(test)]
+mod fault_address_tests {
+    use super::*;
+
+    #[test]
+    fn a_fault_cut_to_48_bits_reads_as_the_sign_extended_address() {
+        // The B580 report in #2246: DRED lists the allocation at the full
+        // address and gives the fault without its top 16 bits.
+        assert_eq!(
+            sign_extended_fault(0xb802_1004_0000),
+            Some(0xffff_b802_1004_0000)
+        );
+        assert_eq!(
+            sign_extended_fault(0x8000_0000_0000),
+            Some(0xffff_8000_0000_0000)
+        );
+        assert_eq!(sign_extended_fault(0xffff_ffff_ffff), Some(u64::MAX));
+    }
+
+    #[test]
+    fn other_faults_are_taken_as_they_are() {
+        // Below bit 47 (NVIDIA, AMD), already sign-extended, or past
+        // 48 bits without the extension: nothing to undo.
+        for va in [
+            0x1_2345_6000,
+            0x7fff_ffff_ffff,
+            0xffff_b802_1004_0000,
+            0x1_8000_0000_0000,
+        ] {
+            assert_eq!(sign_extended_fault(va), None, "{va:#x}");
+        }
+    }
+
+    #[test]
+    fn the_extended_fault_lands_inside_the_source_it_was_cut_from() {
+        let source = (0xffff_b802_1000_0000, 0x10_0000);
+        let raw = 0xb802_1004_0000;
+        assert!(fault_in(raw, source).ends_with("below its source)"));
+        let va = sign_extended_fault(raw).unwrap_or(raw);
+        assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
     }
 }

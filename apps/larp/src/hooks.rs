@@ -103,6 +103,29 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Detours the title's spatial audio endpoint initializer
+/// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs.
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::debug!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes

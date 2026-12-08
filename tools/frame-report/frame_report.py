@@ -51,6 +51,14 @@ def timestamp(text):
         raise ValueError(f"invalid timestamp {text!r}") from exc
 
 
+def log_encoding(path):
+    """UTF-16 for a log that starts with its byte order mark, as Windows PowerShell writes it; else UTF-8."""
+    with path.open("rb") as src:
+        mark = src.read(2)
+    # Both codecs drop the mark, which would otherwise precede the first timestamp.
+    return "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+
+
 def windows(lines, start=None, end=None):
     row = None
     for lineno, raw in enumerate(lines, 1):
@@ -146,7 +154,7 @@ if __name__ == "__main__":
         start, end = timestamp(args.start), timestamp(args.end)
         if start >= end:
             parser.error("start must be earlier than end")
-        with args.log.open(encoding="utf-8", errors="replace") as src:
+        with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
             rows = list(windows(src, start, end))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

@@ -62,6 +62,8 @@ thread_local! {
     /// Detoured functions under way on this thread with the flag 0, and the
     /// index byte the thread had before its first added run.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The number of added slots captured by the outermost `begin`.
+    static ADDED_SNAPSHOT: Cell<usize> = const { Cell::new(0) };
     static INDEX_WAS: Cell<u8> = const { Cell::new(0) };
     /// The thread's two bytes are an added slot's now.
     static FAKED: Cell<bool> = const { Cell::new(false) };
@@ -103,14 +105,25 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
     if depth > 0 {
         return 0;
     }
-    ADDED_COUNT.load(Ordering::Relaxed) as u32
+    snapshot_added_count() as u32
+}
+
+fn snapshot_added_count() -> usize {
+    let count = ADDED_COUNT.load(Ordering::Acquire);
+    ADDED_SNAPSHOT.with(|snapshot| snapshot.set(count));
+    count
+}
+
+fn replay_slot(left: u32) -> Option<usize> {
+    ADDED_SNAPSHOT.with(|snapshot| snapshot.get().checked_sub(left as usize))
 }
 
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
 extern "C" fn pass(_entry: *const Entry, left: u32) {
-    let count = ADDED_COUNT.load(Ordering::Relaxed);
-    let Some(slot) = count.checked_sub(left as usize) else { return };
+    let Some(slot) = replay_slot(left) else {
+        return;
+    };
     let block = block();
     // SAFETY: the title's TLS block of this thread, which a thread running
     // title code has, at the offsets of the title's two bytes.
@@ -145,7 +158,11 @@ extern "C" fn end(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
     if dirty == 0 {
-        DEPTH.set(DEPTH.get() - 1);
+        let depth = DEPTH.get() - 1;
+        DEPTH.set(depth);
+        if depth == 0 {
+            ADDED_SNAPSHOT.with(|snapshot| snapshot.set(0));
+        }
         return;
     }
     for added in &ADDED[..ADDED_COUNT.load(Ordering::Acquire)] {
@@ -192,11 +209,17 @@ std::arch::global_asm!(
         .seh_proc larp_replay_thunk
     larp_replay_thunk:
         mov rax, gs:[0x58]
+        test rax, rax
+        jz 5f
         add rax, [rip + {tls_slot}]
         mov rax, [rax]
+        test rax, rax
+        jz 5f
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
-        je 2f
+        jne 5f
+        jmp 2f
+    5:
         jmp qword ptr [r11]
     2:
         push rbp
@@ -418,4 +441,30 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_passes_use_the_count_captured_by_begin() {
+        let previous_count = ADDED_COUNT.swap(2, Ordering::Relaxed);
+        let previous_snapshot = ADDED_SNAPSHOT.with(|snapshot| snapshot.replace(0));
+
+        let captured = snapshot_added_count();
+        ADDED_COUNT.store(4, Ordering::Relaxed);
+        let slots = [
+            replay_slot(2),
+            replay_slot(1),
+            replay_slot(0),
+            replay_slot(3),
+        ];
+
+        ADDED_SNAPSHOT.with(|snapshot| snapshot.set(previous_snapshot));
+        ADDED_COUNT.store(previous_count, Ordering::Relaxed);
+
+        assert_eq!(captured, 2);
+        assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
+    }
 }

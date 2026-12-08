@@ -384,3 +384,160 @@ fn readback_write_ranges_on_hardware() {
     );
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
+
+fn test_readback(buf: &[u8]) -> Arc<Readback> {
+    let rb = Arc::new(Readback {
+        start: buf.as_ptr() as usize,
+        len: buf.len(),
+        #[cfg(feature = "diagnostics")]
+        coherent: true,
+        alive: Mutex::new(true),
+        #[cfg(feature = "diagnostics")]
+        copy: Mutex::new(Weak::new()),
+        buffers: Mutex::default(),
+        in_air: Mutex::default(),
+        landed_sent: AtomicU64::new(0),
+        sent: AtomicU64::new(0),
+        seq: AtomicU64::new(0),
+        hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
+        #[cfg(feature = "diagnostics")]
+        landings: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        reads: [const { AtomicU64::new(0) }; FOUND],
+        #[cfg(feature = "diagnostics")]
+        cpu_writes: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        verify: Mutex::new(None),
+        #[cfg(feature = "diagnostics")]
+        verified: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        checked: AtomicU64::new(0),
+        #[cfg(feature = "diagnostics")]
+        said: AtomicBool::new(false),
+    });
+    rb
+}
+
+#[test]
+fn seqlock_detects_cpu_write_and_rejects_mid_check_landing() {
+    let mut buf = vec![0x11u8; 4096];
+    let rb = test_readback(&buf);
+
+    // Matching contents -> Equal.
+    let hash_initial = *blake3::hash(&buf).as_bytes();
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())),
+        Compared::Equal(hash_initial, 0)
+    );
+
+    // While a landing is in progress (odd seq) -> NotJudged.
+    rb.begin_land();
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())),
+        Compared::NotJudged
+    );
+    buf.fill(0x22);
+    let hash_22 = *blake3::hash(&buf).as_bytes();
+    rb.finish_land(Some(hash_22));
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(*blake3::hash(&buf).as_bytes())),
+        Compared::Equal(hash_22, 2)
+    );
+
+    // A concurrent landing completing between `sample()` and `rb.hash.lock()`
+    // must be reported as NotJudged rather than a false CPU write.
+    let mut next_buf = vec![0x33u8; 4096];
+    let hash_33 = *blake3::hash(&next_buf).as_bytes();
+    let res = rb.compare_seqlocked(|| {
+        let sampled = *blake3::hash(&buf).as_bytes();
+        rb.begin_land();
+        rb.finish_land(Some(hash_33));
+        Some(sampled)
+    });
+    assert_eq!(res, Compared::NotJudged);
+
+    // Genuine CPU write after landing -> Different.
+    next_buf[0] ^= 0xFF;
+    let hash_cpu = *blake3::hash(&next_buf).as_bytes();
+    assert_eq!(
+        rb.compare_seqlocked(|| Some(hash_cpu)),
+        Compared::Different { now: hash_cpu, seq: 4, had_hash: true }
+    );
+}
+
+#[test]
+fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    const LEN: usize = 256;
+    let storage: Arc<Vec<std::sync::atomic::AtomicU8>> =
+        Arc::new((0..LEN).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
+    let init = vec![0u8; LEN];
+    let rb = test_readback(&init);
+    let done = Arc::new(AtomicBool::new(false));
+    let equal_count = Arc::new(AtomicUsize::new(0));
+    let not_judged_count = Arc::new(AtomicUsize::new(0));
+    let false_diff_count = Arc::new(AtomicUsize::new(0));
+
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let storage = storage.clone();
+            let rb = rb.clone();
+            let done = done.clone();
+            let equal_count = equal_count.clone();
+            let not_judged_count = not_judged_count.clone();
+            let false_diff_count = false_diff_count.clone();
+            std::thread::spawn(move || {
+                let mut local = [0u8; LEN];
+                while !done.load(Ordering::Acquire) {
+                    let outcome = rb.compare_seqlocked(|| {
+                        for (dst, src) in local.iter_mut().zip(storage.iter()) {
+                            *dst = src.load(Relaxed);
+                        }
+                        Some(*blake3::hash(&local).as_bytes())
+                    });
+                    match outcome {
+                        Compared::Equal(_, _) => {
+                            equal_count.fetch_add(1, Relaxed);
+                        }
+                        Compared::NotJudged => {
+                            not_judged_count.fetch_add(1, Relaxed);
+                        }
+                        Compared::Different { .. } => {
+                            false_diff_count.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let mut scratch = [0u8; LEN];
+    for step in 1u32..=20_000 {
+        let byte = (step & 0xFF) as u8;
+        scratch.fill(byte);
+        let hash = *blake3::hash(&scratch).as_bytes();
+        rb.begin_land();
+        for dst in storage.iter() {
+            dst.store(byte, Relaxed);
+        }
+        rb.finish_land(Some(hash));
+        if step % 16 == 0 {
+            rb.finish_upload(hash);
+        }
+    }
+
+    done.store(true, Ordering::Release);
+    for r in readers {
+        r.join().unwrap();
+    }
+
+    assert_eq!(
+        false_diff_count.load(Relaxed),
+        0,
+        "concurrent landings/uploads must never cause false CPU-write detections (equal={}, not_judged={})",
+        equal_count.load(Relaxed),
+        not_judged_count.load(Relaxed)
+    );
+    assert!(equal_count.load(Relaxed) > 0);
+}

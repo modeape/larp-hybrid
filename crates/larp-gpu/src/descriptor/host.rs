@@ -2207,6 +2207,14 @@ macro_rules! once {
     }};
 }
 
+/// [`once!`] at debug level: what is expected and harmless.
+macro_rules! once_debug {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::debug!($($arg)*));
+    }};
+}
+
 /// A view description from its words, with the format as the host has it.
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
@@ -3041,6 +3049,21 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    if count == 0 {
+        // The title's view has no elements: it reads zeros and drops writes,
+        // as the host's null view does. Not a refusal (#2297 read the
+        // warning as a cause).
+        left_null(w::NO_ELEMENTS, false, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        once_debug!(
+            format = desc.Format.0,
+            first,
+            raw,
+            width,
+            "buffer view: the title's view has no elements, left null"
+        );
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
@@ -3157,6 +3180,21 @@ fn buffer_uav(
         // (Left out at first: every structured unordered access view was then
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    }
+    if count == 0 {
+        // The title's view has no elements: it reads zeros and drops writes,
+        // as the host's null view does. Not a refusal (#2297 read the
+        // warning as a cause).
+        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        null_buffer(w::NO_ELEMENTS);
+        once_debug!(
+            format = desc.Format.0,
+            first,
+            raw,
+            width,
+            "unordered buffer view: the title's view has no elements, left null"
+        );
+        return None;
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4225,6 +4263,23 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
+        // The world-entry view of our logs and #2297: raw, 0 elements, well
+        // inside its 182452224-byte host copy.
+        let (first, count) = (10891968, 0);
+        assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
+        assert_eq!(elements_inside(first, count, 4, 182452224), 0);
+        assert_eq!(
+            refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, 182452224),
+            buffer_null::NO_ELEMENTS
+        );
+        // Clipping to the copy never makes a view empty: one past the end
+        // keeps the title's count (and is refused as past the end).
+        assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
+        assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the

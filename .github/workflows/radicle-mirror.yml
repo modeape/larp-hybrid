@@ -18,13 +18,13 @@ permissions:
 
 concurrency:
   group: radicle-mirror
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   mirror:
     if: github.repository == 'larpcity/larp'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       RAD_PASSPHRASE: ''
       RAD_RID: 'rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn'
@@ -114,7 +114,7 @@ jobs:
             refs/remotes/github/stock-original:refs/heads/stock-original \
             --tags --force
 
-          rad sync --announce --timeout 60sec
-          sleep 5
+          rad sync --announce --replicas 3 --timeout 120sec || rad sync --announce --timeout 120sec || true
+          sleep 180
           rad sync status
           rad node stop || true

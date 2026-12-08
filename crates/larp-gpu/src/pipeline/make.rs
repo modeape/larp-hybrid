@@ -2707,9 +2707,14 @@ mod tests {
     fn hold_priority_switch_parses() {
         assert!(parse_raise_in_hold(Some("normal")));
         assert!(parse_raise_in_hold(Some(" 1 ")));
-        assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
         assert!(!parse_raise_in_hold(Some("Below")));
-        assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+        assert!(!parse_raise_in_hold(Some(" 0 ")));
+        // The default is below normal on every host: `normal` is opt-in only.
+        // Literals, not `RAISE_IN_HOLD_DEFAULT`, so flipping the default fails.
+        assert!(!parse_raise_in_hold(None));
+        assert!(!parse_raise_in_hold(Some("")));
+        assert!(!parse_raise_in_hold(Some("other")));
+        assert!(!raised_now(true, parse_raise_in_hold(None)));
     }
 
     #[test]

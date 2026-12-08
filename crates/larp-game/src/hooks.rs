@@ -1187,8 +1187,18 @@ pub struct Speech {
 ///
 /// Seen on one PC on its first runs, with the default playback device's
 /// spatial sound never set; after it was set once (Windows Sonic for
-/// Headphones, then Off again) the setup succeeded every time. Which call
-/// failed is not known.
+/// Headphones, then Off again) the setup succeeded every time. On 1.0.2.1,
+/// `aud_engine_init_devices_q` (`title+0x43A_EA20`) delegates device setup to
+/// `SpatialAudioInit::init` (`title+0x1E7_F580`), which runs the COM chain
+/// `IMMDevice::Activate(IID_ISpatialAudioClient)` ->
+/// `GetSupportedAudioObjectFormatEnumerator` -> `GetCount` ->
+/// `IsAudioObjectFormatSupported` -> `ActivateSpatialAudioStream`. Virtual
+/// audio routers such as SteelSeries GG Sonar (#2451) or misconfigured
+/// default endpoints (#3044) fail in this chain and return 0.
+/// [`SpatialAudioInit`] (`larp_hle::spatial_fallback`) diagnoses the failing
+/// COM call and recovers via stereo retry or active physical endpoint
+/// fallback; `AudioMixUnlock` remains the last-resort deadlock guard if zero
+/// endpoints on the system support spatial audio.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioMixUnlock {
     /// Offset in the image of the early return's `je rel32` (after the
@@ -1217,6 +1227,31 @@ impl AudioMixUnlock {
         code[2..].copy_from_slice(&rel.to_le_bytes());
         Some(code)
     }
+}
+
+/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
+/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// with the selected `IMMDevice*`.
+///
+/// Inside `0x1E7_F580`, the title runs:
+/// 1. `IMMDevice::Activate(IID_ISpatialAudioClient)`
+/// 2. `ISpatialAudioClient::GetSupportedAudioObjectFormatEnumerator`
+/// 3. `IAudioFormatEnumerator::GetCount`
+/// 4. `ISpatialAudioClient::IsAudioObjectFormatSupported`
+/// 5. `ISpatialAudioClient::ActivateSpatialAudioStream`
+///
+/// When `*force_stereo` (`title+0x9AE_A534`, `u8`, read at `0x1E7_F739` and
+/// `0x1E7_F760`) is non-zero, the initializer forces stereo format selection.
+/// Detoured by `larp_hle::spatial_fallback` to diagnose COM failures and fall
+/// back to a working spatial endpoint while [`AudioMixUnlock`] remains the
+/// last-resort deadlock guard if no endpoint supports spatial audio.
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialAudioInit {
+    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
+    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
+    pub init: Function,
+    /// Offset in the image of the title's `u8` force-stereo flag.
+    pub force_stereo_rva: usize,
 }
 
 /// The hooks of one build.
@@ -1305,6 +1340,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     pub population: Option<Population>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
@@ -2026,6 +2062,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2144,5 +2189,31 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn spatial_audio_init_prologue_meets_detour_invariants() {
+        for h in HOOKS {
+            let Some(s) = h.spatial_audio_init else { continue };
+            assert!(
+                (5..=19).contains(&s.init.entry.len()),
+                "detour prologue length must be in 5..=19, got {}",
+                s.init.entry.len()
+            );
+            assert!(
+                s.init.rip_relative.is_empty(),
+                "spatial_audio_init prologue must have no RIP-relative operands"
+            );
+            assert_ne!(s.force_stereo_rva, 0, "force_stereo_rva must be non-zero");
+        }
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.spatial_audio_init)
+            .expect("1.0.2.1 spatial_audio_init entry");
+        assert_eq!(s.init.rva, 0x1E7_F580);
+        assert_eq!(
+            s.init.entry,
+            &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
+        );
+        assert_eq!(s.force_stereo_rva, 0x9AE_A534);
     }
 }

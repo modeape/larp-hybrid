@@ -526,9 +526,23 @@ pub(super) fn restart() -> bool {
 /// (none: the driver's default, 512).
 static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 
-/// The shader heap as `larp run` read it at the start.
+/// The shader heap as `larp run` read it at the start; said in the log, as
+/// device-removed reports need it (the driver's 512 MiB default is a known
+/// cause of 0x887A0005, #2925).
 pub fn shader_heap_is(read: Option<Option<u32>>) {
+    if let Some(line) = heap_line(read) {
+        println!("nvidia         {line}");
+    }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// The log's line for the heap read at the start (`None`: no NVIDIA driver,
+/// nothing to say).
+fn heap_line(read: Option<Option<u32>>) -> Option<String> {
+    Some(match read? {
+        None => "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned(),
+        Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
+    })
 }
 
 pub(super) fn heap() -> Option<Option<u32>> {
@@ -583,6 +597,18 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heap's size reaches the log at the start (#2925), and nothing is
+    /// said without an NVIDIA driver.
+    #[test]
+    fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
+        assert_eq!(heap_line(None), None);
+        assert_eq!(
+            heap_line(Some(None)).as_deref(),
+            Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
+        );
+        assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+    }
 
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
     /// changes its line and keeps the others, instead of writing a file of

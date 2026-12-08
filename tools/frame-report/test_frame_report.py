@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -134,6 +135,36 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(result["peak_shared_budget_percent"], 6.25)
         self.assertEqual(result["coverage"]["vram_used_mb"], 2)
         self.assertEqual(result["coverage"]["shared_used_mb"], 2)
+
+    def test_cli_reads_a_log_whatever_its_byte_order_mark(self):
+        # The launchers log through Windows PowerShell's Tee-Object, which writes UTF-16 LE with a mark.
+        text = (
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150\n"
+            "10 fps, 100 ms/frame, 10 draws/frame; dropped per frame: 0\n"
+            "card memory, the system's count: the card's own in use 4096 MB of a budget of 8192 MB,"
+            " the PC's shared with the card in use 512 MB of 16384 MB\n"
+        )
+        logs = {
+            "utf-8": text.encode("utf-8"),
+            "utf-8 with a mark": b"\xef\xbb\xbf" + text.encode("utf-8"),
+            "utf-16 le": b"\xff\xfe" + text.encode("utf-16-le"),
+            "utf-16 be": b"\xfe\xff" + text.encode("utf-16-be"),
+        }
+        for name, data in logs.items():
+            with self.subTest(log=name), tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "run.log"
+                log.write_bytes(data)
+                result = subprocess.run(
+                    [sys.executable, frame_report.__file__, log, "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z",
+                     Path(folder) / "out"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual(summary["frames"], 10)
+                self.assertEqual(summary["peak_vram_used_mb"], 4096)
+                self.assertEqual(summary["peak_vram_budget_percent"], 50.0)
+                self.assertEqual(summary["peak_shared_used_mb"], 512)
 
 
 if __name__ == "__main__":

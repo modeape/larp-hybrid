@@ -427,8 +427,8 @@ def compute_metrics(summary: dict, intervals: list[float]) -> dict:
         for threshold, key in ((250, "frames_over_250ms"), (500, "frames_over_500ms"), (1000, "frames_over_1000ms")):
             if metrics[key] is None:
                 metrics[key] = sum(1 for value in ordered if value > threshold)
-        if metrics["fps"] is None and metrics["median_ms"] and metrics["median_ms"] > 0:
-            metrics["fps"] = round(1000.0 / metrics["median_ms"], 2)
+        if metrics["fps"] is None:
+            metrics["fps"] = round(1000.0 * len(intervals) / sum(intervals), 2)
     return metrics
 
 

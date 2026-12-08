@@ -440,7 +440,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses B; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -606,7 +606,7 @@ struct Bindings {
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses B). None by default.
+    /// Held while driving: headlights (presses X). None by default.
     headlights_vks: Vec<u8>,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
@@ -1693,7 +1693,7 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("jump", "B"),
     // Shift -> L3 (run). Not `sprint` (that is A).
     ("crouch", "SHIFT"),
-    // Ctrl -> B (crouch / rest; headlights in a vehicle, superseded by headlights=H).
+    // Ctrl -> B (crouch / rest).
     ("reload", "CTRL"),
     // F / E -> Y (interact on foot, enter / exit vehicle).
     ("enter_vehicle", "F, E"),
@@ -3051,7 +3051,7 @@ fn eval_buttons(
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
-            buttons |= B;
+            buttons |= X;
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -3703,9 +3703,9 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
-        // On foot H does nothing; driving, H is headlights (B).
+        // On foot H does nothing; driving, H is headlights (X).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -3748,11 +3748,11 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
-        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights.
+        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
         assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -4332,91 +4332,6 @@ mod tests {
     }
 
     #[test]
-    fn controls_candidates_add_the_data_folder_last_and_each_place_once() {
-        let bin = PathBuf::from("/larp/bin/controls.ini");
-        let got = controls_candidates(
-            vec![
-                PathBuf::from("/larp/controls.ini"),
-                bin.clone(),
-                bin.clone(),
-            ],
-            std::path::Path::new("/data/7952987A/settings.ini"),
-        );
-        assert_eq!(
-            got,
-            vec![
-                PathBuf::from("/larp/controls.ini"),
-                bin,
-                PathBuf::from("/data/7952987A/controls.ini"),
-            ]
-        );
-    }
-
-    #[test]
-    fn controls_candidates_take_a_folder_once_whatever_its_case_or_slashes() {
-        let got = controls_candidates(
-            vec![
-                PathBuf::from(r"C:\Games\Larp\controls.ini"),
-                PathBuf::from(r"c:\games\larp\CONTROLS.INI"),
-                PathBuf::from("c:/Games/Larp/controls.ini"),
-            ],
-            std::path::Path::new(r"C:\GAMES\LARP\settings.ini"),
-        );
-        // The first spelling met is the one kept.
-        assert_eq!(got, vec![PathBuf::from(r"C:\Games\Larp\controls.ini")]);
-    }
-
-    #[test]
-    fn first_controls_takes_the_first_readable_file_even_when_empty() {
-        let root = std::env::temp_dir().join(format!("larp-controls-first-{}", std::process::id()));
-        let (high, data) = (root.join("larp"), root.join("data").join("7952987A"));
-        std::fs::create_dir_all(&high).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        let missing = root.join("bin").join("controls.ini");
-        std::fs::write(data.join("controls.ini"), "sensitivity=2.5\n").unwrap();
-
-        // Only the title's data folder has one: it is loaded, its keys read.
-        let order = [
-            missing.clone(),
-            high.join("controls.ini"),
-            data.join("controls.ini"),
-        ];
-        let (found, tried) = first_controls(&order);
-        let (path, text) = found.unwrap();
-        assert_eq!(path, data.join("controls.ini"));
-        assert_eq!(
-            parse_ini_text(&text).get("sensitivity").map(String::as_str),
-            Some("2.5")
-        );
-        assert_eq!(tried.len(), 3);
-
-        // An empty file earlier in the order wins: loaded (no warning), no keys.
-        std::fs::write(high.join("controls.ini"), "").unwrap();
-        let (found, tried) = first_controls(&order);
-        let (path, text) = found.unwrap();
-        assert_eq!(path, high.join("controls.ini"));
-        assert!(parse_ini_text(&text).is_empty());
-        assert_eq!(tried.len(), 2);
-
-        // None anywhere: nothing loaded, every place tried.
-        let none = [missing.clone(), root.join("nowhere").join("controls.ini")];
-        assert_eq!(
-            first_controls(&none),
-            (None, none.iter().map(|p| p.display().to_string()).collect())
-        );
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn controls_candidates_skip_a_settings_file_with_no_folder() {
-        let got = controls_candidates(
-            vec![PathBuf::from("controls.ini")],
-            std::path::Path::new("settings.ini"),
-        );
-        assert_eq!(got, vec![PathBuf::from("controls.ini")]);
-    }
-
-    #[test]
     fn raw_input_retarget_and_capture_ownership_policies() {
         // Null HWND never triggers registration; initial non-null HWND does.
         assert!(!needs_raw_input_registration(0, 0, false));
@@ -4601,6 +4516,91 @@ mod tests {
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn controls_candidates_add_the_data_folder_last_and_each_place_once() {
+        let bin = PathBuf::from("/larp/bin/controls.ini");
+        let got = controls_candidates(
+            vec![
+                PathBuf::from("/larp/controls.ini"),
+                bin.clone(),
+                bin.clone(),
+            ],
+            std::path::Path::new("/data/7952987A/settings.ini"),
+        );
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from("/larp/controls.ini"),
+                bin,
+                PathBuf::from("/data/7952987A/controls.ini"),
+            ]
+        );
+    }
+
+    #[test]
+    fn controls_candidates_take_a_folder_once_whatever_its_case_or_slashes() {
+        let got = controls_candidates(
+            vec![
+                PathBuf::from(r"C:\Games\Larp\controls.ini"),
+                PathBuf::from(r"c:\games\larp\CONTROLS.INI"),
+                PathBuf::from("c:/Games/Larp/controls.ini"),
+            ],
+            std::path::Path::new(r"C:\GAMES\LARP\settings.ini"),
+        );
+        // The first spelling met is the one kept.
+        assert_eq!(got, vec![PathBuf::from(r"C:\Games\Larp\controls.ini")]);
+    }
+
+    #[test]
+    fn first_controls_takes_the_first_readable_file_even_when_empty() {
+        let root = std::env::temp_dir().join(format!("larp-controls-first-{}", std::process::id()));
+        let (high, data) = (root.join("larp"), root.join("data").join("7952987A"));
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let missing = root.join("bin").join("controls.ini");
+        std::fs::write(data.join("controls.ini"), "sensitivity=2.5\n").unwrap();
+
+        // Only the title's data folder has one: it is loaded, its keys read.
+        let order = [
+            missing.clone(),
+            high.join("controls.ini"),
+            data.join("controls.ini"),
+        ];
+        let (found, tried) = first_controls(&order);
+        let (path, text) = found.unwrap();
+        assert_eq!(path, data.join("controls.ini"));
+        assert_eq!(
+            parse_ini_text(&text).get("sensitivity").map(String::as_str),
+            Some("2.5")
+        );
+        assert_eq!(tried.len(), 3);
+
+        // An empty file earlier in the order wins: loaded (no warning), no keys.
+        std::fs::write(high.join("controls.ini"), "").unwrap();
+        let (found, tried) = first_controls(&order);
+        let (path, text) = found.unwrap();
+        assert_eq!(path, high.join("controls.ini"));
+        assert!(parse_ini_text(&text).is_empty());
+        assert_eq!(tried.len(), 2);
+
+        // None anywhere: nothing loaded, every place tried.
+        let none = [missing.clone(), root.join("nowhere").join("controls.ini")];
+        assert_eq!(
+            first_controls(&none),
+            (None, none.iter().map(|p| p.display().to_string()).collect())
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn controls_candidates_skip_a_settings_file_with_no_folder() {
+        let got = controls_candidates(
+            vec![PathBuf::from("controls.ini")],
+            std::path::Path::new("settings.ini"),
+        );
+        assert_eq!(got, vec![PathBuf::from("controls.ini")]);
     }
 
     #[cfg(windows)]
