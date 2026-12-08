@@ -2694,6 +2694,72 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
+/// Why a submitted frame is not given to Streamline ([`for_streamline`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamlineRejected {
+    /// The render or motion-vector size is 0 or beyond our copy of the texture.
+    Size = 0,
+    /// A jitter or motion-vector scale that is not finite.
+    NotFinite = 1,
+    /// Planes or a field of view no projection is made of.
+    Projection = 2,
+}
+
+impl StreamlineRejected {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Size => "the render or motion-vector size is 0 or beyond the depth or motion-vector copy",
+            Self::NotFinite => "a jitter or motion-vector scale is not finite",
+            Self::Projection => "no projection from the dispatch's planes and field of view",
+        }
+    }
+}
+
+/// The checks of [`for_streamline`], in its order.
+fn streamline_rejection(
+    render: [u32; 2],
+    vectors_size: [u32; 2],
+    made_for: [(u64, u32, i32); 2],
+    mut scales: impl Iterator<Item = f32>,
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<StreamlineRejected> {
+    for (size, (width, height, _)) in [render, vectors_size].into_iter().zip(made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            return Some(StreamlineRejected::Size);
+        }
+    }
+    if !scales.all(f32::is_finite) {
+        return Some(StreamlineRejected::NotFinite);
+    }
+    StreamlineProjection::new(planes, fov, render, depth_inverted)
+        .is_none()
+        .then_some(StreamlineRejected::Projection)
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_rejections_are_named_in_check_order() {
+    let copies = [(1920, 1080, 0), (1920, 1080, 0)];
+    let ok = |s: [f32; 4]| s.into_iter();
+    let rejection = |render, vectors, scales: [f32; 4], planes| {
+        streamline_rejection(render, vectors, copies, ok(scales), planes, 1.0, true)
+    };
+    let fine = [0.25, -0.25, 1.0, 1.0];
+    assert_eq!(rejection([1920, 1080], [1920, 1080], fine, [0.1, 1000.0]), None);
+    assert_eq!(rejection([0, 1080], [1920, 1080], fine, [0.1, 1000.0]), Some(StreamlineRejected::Size));
+    assert_eq!(rejection([1920, 1080], [1920, 1200], fine, [0.1, 1000.0]), Some(StreamlineRejected::Size));
+    assert_eq!(rejection([2560, 1440], [1920, 1080], fine, [0.1, 1000.0]), Some(StreamlineRejected::Size));
+    assert_eq!(
+        rejection([1920, 1080], [1920, 1080], [f32::NAN, 0.0, 1.0, 1.0], [0.1, 1000.0]),
+        Some(StreamlineRejected::NotFinite)
+    );
+    assert_eq!(rejection([1920, 1080], [1920, 1080], fine, [0.0, 1000.0]), Some(StreamlineRejected::Projection));
+    // a size problem is named before a non-finite scale, as for_streamline checks them
+    assert_eq!(rejection([0, 0], [1920, 1080], [f32::NAN; 4], [0.1, 1000.0]), Some(StreamlineRejected::Size));
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
@@ -2701,18 +2767,41 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return None;
+    if let Some(why) = streamline_rejection(
+        inputs.render,
+        inputs.vectors_size,
+        inputs.copies.made_for,
+        inputs.jitter.iter().chain(&inputs.vectors_scale).copied(),
+        inputs.planes,
+        inputs.fov,
+        inputs.depth_inverted,
+    ) {
+        // A frame not given to Streamline leaves frame generation off, and nothing
+        // else in play.log says why (#3280).
+        // Each reason counted; said the first time and every 1000th, with its values.
+        static REJECTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let count = REJECTED[why as usize].fetch_add(1, Relaxed) + 1;
+        if count % 1000 == 1 {
+            tracing::warn!(
+                count,
+                render = ?inputs.render,
+                motion_vectors = ?inputs.vectors_size,
+                copies = ?inputs.copies.made_for.map(|(w, h, _)| [w, u64::from(h)]),
+                jitter = ?inputs.jitter,
+                vectors_scale = ?inputs.vectors_scale,
+                planes = ?inputs.planes,
+                fov = inputs.fov,
+                "Streamline: a frame not given to frame generation: {}",
+                why.name()
+            );
         }
-    }
-    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
+        if why == StreamlineRejected::Projection {
+            NO_CAMERA.fetch_add(1, Relaxed);
+        }
         return None;
     }
-    let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
-        NO_CAMERA.fetch_add(1, Relaxed);
-        return None;
-    };
+    // (`streamline_rejection` made the same projection; it is `Some` here)
+    let projection = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted)?;
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
