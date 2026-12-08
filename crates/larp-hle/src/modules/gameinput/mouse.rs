@@ -2030,6 +2030,7 @@ pub(super) fn discard_motion() {
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     WHEEL_GAP.store(false, Ordering::Relaxed);
+    SCOPE_ZOOM_AIM.store(false, Ordering::Relaxed);
     MOUSE_PRESSED.store(0, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
@@ -3296,6 +3297,20 @@ fn wheel_press() -> i32 {
 /// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
 const WHEEL_BACKLOG: i32 = 8;
 
+/// Whether the last poll aimed as `scroll_scope_zoom` reads it ([`note_scope_zoom_aim`]).
+static SCOPE_ZOOM_AIM: AtomicBool = AtomicBool::new(false);
+
+/// With `scroll_scope_zoom` on, each poll's aim (`LT` past half-pull, no radial wheel or
+/// map open, on foot where the seat is read): when aiming starts or ends, the wheel's
+/// waiting notches ([`WHEEL_BACKLOG`]) are dropped. A notch's button is picked when it
+/// is handed out, so without this notches spun before aiming would zoom, and notches
+/// spun to zoom would step D-Pad Left / Right once aiming ended.
+fn note_scope_zoom_aim(aim: bool) {
+    if SCOPE_ZOOM_AIM.swap(aim, Ordering::Relaxed) != aim {
+        WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
 /// mouse button frees the hard mouse button; in the pilot's seat, any key or
@@ -3402,9 +3417,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
 
+    let scroll_zoom_on = SCROLL_SCOPE_ZOOM.load(Ordering::Relaxed);
+    if scroll_zoom_on {
+        // The seat only where it is read anyway: elsewhere aiming counts as on foot here.
+        note_scope_zoom_aim(
+            !wheel_open && !map_open && left_trigger > 0.5 && (!seat_queried || seat == crate::vehicle::Seat::None),
+        );
+    }
     let wheel = wheel_press();
     if wheel != 0 {
-        let scroll_zoom_on = SCROLL_SCOPE_ZOOM.load(Ordering::Relaxed);
         let zoom_seat = if scroll_zoom_on
             && !seat_queried
             && !force_on_foot
@@ -3935,6 +3956,33 @@ mod tests {
         WHEEL_ACCUM.store(20 * 120, Ordering::Relaxed);
         let presses = (0..60).filter(|_| wheel_press() != 0).count();
         assert_eq!(presses, 1 + WHEEL_BACKLOG as usize);
+        discard_motion();
+    }
+
+    #[test]
+    fn scope_zoom_aim_edges_drop_the_waiting_wheel_notches() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        discard_motion();
+        // Aiming: a quick spin of four notches, one handed out as zoom.
+        note_scope_zoom_aim(true);
+        WHEEL_ACCUM.store(4 * 120, Ordering::Relaxed);
+        assert_eq!(wheel_press(), 120);
+        assert_eq!(wheel_press(), 0);
+        // Still aiming: the backlog stays.
+        note_scope_zoom_aim(true);
+        assert_eq!(WHEEL_ACCUM.load(Ordering::Relaxed), 3 * 120);
+        // Aim released: the three left are not stepped as D-Pad Left / Right.
+        note_scope_zoom_aim(false);
+        let after: Vec<i32> = (0..6).map(|_| wheel_press()).collect();
+        assert!(after.iter().all(|&n| n == 0), "{after:?}");
+        // Notches spun before aiming do not zoom either.
+        WHEEL_ACCUM.store(2 * 120, Ordering::Relaxed);
+        note_scope_zoom_aim(false);
+        assert_eq!(WHEEL_ACCUM.load(Ordering::Relaxed), 2 * 120);
+        note_scope_zoom_aim(true);
+        assert_eq!(WHEEL_ACCUM.load(Ordering::Relaxed), 0);
         discard_motion();
     }
 
