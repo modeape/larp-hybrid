@@ -17224,6 +17224,14 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            // Under Streamline's frame generation, the frame without the
+            // interface, drawn by the same pass as the window's picture
+            // (`crate::slfg::draw_hudless`), for DLSS-G to keep the
+            // interface out of what it generates. Taken every present.
+            if streamline {
+                let copy = crate::hudless::presented(texture);
+                crate::slfg::draw_hudless(self, list, [width, height], format, texture, format, !whole && !over.is_empty(), copy);
+            }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
