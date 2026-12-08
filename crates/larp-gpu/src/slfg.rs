@@ -63,21 +63,50 @@ const VIEWPORT_FG: u32 = 0;
 /// the input copies of `crate::dlssfg`.
 const INPUT_STATE: u32 = 0x40;
 
-/// The frame without the interface, drawn as the window's picture is (the
-/// same planes pass: exposure, letterboxing), in a texture of ours at rest in
-/// `NON_PIXEL_SHADER_RESOURCE`, and whether it was drawn for the present
-/// about to be made (`kBufferTypeHUDLessColor`).
-static HUDLESS: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
-static HUDLESS_DRAWN: AtomicBool = AtomicBool::new(false);
+/// The frames without the interface, drawn as the window's picture is (the
+/// same planes pass: exposure, letterboxing), in textures of ours at rest in
+/// `NON_PIXEL_SHADER_RESOURCE` (`kBufferTypeHUDLessColor`).
+struct Hudless {
+    /// One texture per back buffer Streamline holds ([`buffers`]), used in
+    /// turn, so none is drawn again while a present that was given it can
+    /// still be in flight.
+    ring: Vec<ID3D12Resource>,
+    /// Their size and format (`DXGI_FORMAT`).
+    size: [u32; 2],
+    format: i32,
+    /// The next of `ring` to draw.
+    next: usize,
+    /// Textures of an earlier size or format, with the draws left before
+    /// they are let go: presents recorded with them may still be in flight.
+    retired: Vec<(ID3D12Resource, u32)>,
+    /// The texture drawn for the present about to be made, with its size.
+    drawn: Option<(ID3D12Resource, [u32; 2])>,
+}
 
-/// Records on `list`, while `scene` (the title's picture, `scene_format`) is
-/// readable by pixel shaders when `scene_is_hudless`: the frame without the
-/// interface into our texture of the window's `size` and format `out`,
-/// drawn by the same pass as the window's picture (`crate::planes::record`) from `copy` (the title's picture before its
-/// interface composite, `crate::hudless`, a copy's destination at rest) or,
-/// where the interface is a plane of its own, from `scene`. Nothing without
-/// either. Streamline compares it with the back buffer to tell the
-/// interface, so both must be drawn alike.
+static HUDLESS: Mutex<Hudless> =
+    Mutex::new(Hudless { ring: Vec::new(), size: [0, 0], format: 0, next: 0, retired: Vec::new(), drawn: None });
+
+/// Where the title's picture stands for [`draw_hudless`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scene {
+    /// The interface is drawn into it (one plane): no use without a capture.
+    WithInterface,
+    /// The interface is a plane of its own and the picture is readable by
+    /// pixel shaders: drawn through the planes pass.
+    Readable,
+    /// The interface is a plane of its own and the picture is copied whole
+    /// to the window (its size and format, no exposure or letterboxing),
+    /// at rest as a copy's source: copied as it is.
+    Whole,
+}
+
+/// Records on `list` the frame without the interface into our texture of
+/// the window's `size` and format `out`, drawn as the window's picture is:
+/// from `copy` (the title's picture before its interface composite,
+/// `crate::hudless`, a copy's destination at rest) through the planes pass,
+/// else from `scene` (the title's picture, `scene_format`) as [`Scene`] says.
+/// Nothing without either. Streamline compares it with the back buffer to
+/// tell the interface, so both must be drawn alike.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_hudless(
     host: &crate::host::Host,
@@ -86,80 +115,102 @@ pub(crate) fn draw_hudless(
     out: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     scene: &ID3D12Resource,
     scene_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-    scene_is_hudless: bool,
+    scene_kind: Scene,
     copy: Option<ID3D12Resource>,
 ) {
-    HUDLESS_DRAWN.store(false, Release);
+    let mut held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+    held.drawn = None;
+    held.retired.retain_mut(|(_, left)| {
+        *left = left.saturating_sub(1);
+        *left > 0
+    });
     // `LARP_FG_HUDLESS=0` leaves it out, as for larp's own frame generation.
     if !crate::hudless::wanted() {
         return;
     }
-    let source = match bare_from(copy.is_some(), scene_is_hudless) {
-        Some(Bare::Copy) => copy.clone().expect("a copy"),
-        Some(Bare::Scene) => scene.clone(),
-        None => return,
-    };
-    let target = {
-        let mut held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
-        match held.as_ref().filter(|(_, s, f)| *s == size && *f == out.0) {
-            Some((t, _, _)) => t.clone(),
-            None => {
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                    Width: u64::from(size[0]),
-                    Height: size[1],
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    Format: out,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                    ..Default::default()
+    let Some(bare) = bare_from(copy.is_some(), scene_kind) else { return };
+    let count = buffers() as usize;
+    if held.size != size || held.format != out.0 || held.ring.len() != count {
+        // A change of the window's size or format: the old textures wait
+        // out the presents that may still use them.
+        let keep = 2 * buffers();
+        let old: Vec<_> = held.ring.drain(..).map(|t| (t, keep)).collect();
+        held.retired.extend(old);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: out,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        for _ in 0..count {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            let ok = unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut made,
+                )
+            };
+            let Some(t) = ok.ok().and(made) else {
+                tracing::warn!("Streamline: no texture for the frame without the interface");
+                held.ring.clear();
+                held.size = [0, 0];
+                return;
+            };
+            held.ring.push(t);
+        }
+        held.size = size;
+        held.format = out.0;
+        held.next = 0;
+    }
+    let target = held.ring[held.next % held.ring.len()].clone();
+    held.next = (held.next + 1) % held.ring.len();
+    let t = crate::host::transition;
+    // SAFETY: an open list of ours; our texture at rest; the copy at rest as
+    // a copy's destination, or the scene in the state `scene_kind` says.
+    let drawn = unsafe {
+        match bare {
+            Bare::Copy | Bare::Scene => {
+                let source = match bare {
+                    Bare::Copy => copy.clone().expect("a copy"),
+                    _ => scene.clone(),
                 };
-                let mut made: Option<ID3D12Resource> = None;
-                // SAFETY: plain object creation.
-                let ok = unsafe {
-                    host.device.CreateCommittedResource(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        None,
-                        &mut made,
-                    )
-                };
-                let Some(t) = ok.ok().and(made) else {
-                    tracing::warn!("Streamline: no texture for the frame without the interface");
-                    return;
-                };
-                // (Made again only on a change of the window's size or
-                // format, after its buffers were made again.)
-                *held = Some((t.clone(), size, out.0));
-                t
+                let mut before = vec![t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)];
+                if bare == Bare::Copy {
+                    before.push(t(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                }
+                list.ResourceBarrier(&before);
+                let drawn = crate::planes::record(host, list, &target, size, out, &source, scene_format, false);
+                let mut after = vec![t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
+                if bare == Bare::Copy {
+                    after.push(t(&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+                }
+                list.ResourceBarrier(&after);
+                drawn
+            }
+            Bare::Whole => {
+                // As the window's picture is made: the same copy.
+                list.ResourceBarrier(&[t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyResource(&target, scene);
+                list.ResourceBarrier(&[t(&target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                true
             }
         }
     };
-    let t = crate::host::transition;
-    // SAFETY: an open list of ours; our texture at rest; the copy at rest as
-    // a copy's destination, or the scene readable as the caller says.
-    unsafe {
-        let mut before = vec![t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)];
-        if copy.is_some() {
-            before.push(t(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
-        }
-        list.ResourceBarrier(&before);
-        let drawn = crate::planes::record(host, list, &target, size, out, &source, scene_format, false);
-        let mut after = vec![t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
-        if copy.is_some() {
-            after.push(t(&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
-        }
-        list.ResourceBarrier(&after);
-        if !drawn {
-            return;
-        }
+    if drawn {
+        held.drawn = Some((target, size));
     }
-    HUDLESS_DRAWN.store(true, Release);
 }
 
 /// Where the frame without the interface comes from ([`draw_hudless`]).
@@ -167,38 +218,47 @@ pub(crate) fn draw_hudless(
 enum Bare {
     /// The capture of the title's picture before its interface composite.
     Copy,
-    /// The title's picture itself, where the interface is a plane of its own.
+    /// The title's picture itself, through the planes pass.
     Scene,
+    /// The title's picture itself, copied whole.
+    Whole,
 }
 
 /// The capture when there is one (`copy`), else the scene when it has no
-/// interface drawn in (`scene_is_hudless`), else nothing.
-fn bare_from(copy: bool, scene_is_hudless: bool) -> Option<Bare> {
-    match (copy, scene_is_hudless) {
+/// interface drawn in, else nothing.
+fn bare_from(copy: bool, scene: Scene) -> Option<Bare> {
+    match (copy, scene) {
         (true, _) => Some(Bare::Copy),
-        (false, true) => Some(Bare::Scene),
-        (false, false) => None,
+        (false, Scene::Readable) => Some(Bare::Scene),
+        (false, Scene::Whole) => Some(Bare::Whole),
+        (false, Scene::WithInterface) => None,
     }
 }
 
 #[cfg(test)]
 #[test]
 fn the_frame_without_the_interface_is_the_capture_then_the_scene() {
-    assert_eq!(bare_from(true, false), Some(Bare::Copy));
-    assert_eq!(bare_from(true, true), Some(Bare::Copy));
-    assert_eq!(bare_from(false, true), Some(Bare::Scene));
+    assert_eq!(bare_from(true, Scene::WithInterface), Some(Bare::Copy));
+    assert_eq!(bare_from(true, Scene::Readable), Some(Bare::Copy));
+    assert_eq!(bare_from(true, Scene::Whole), Some(Bare::Copy));
+    assert_eq!(bare_from(false, Scene::Readable), Some(Bare::Scene));
+    // Several planes copied whole (a native ultrawide): the scene, copied.
+    assert_eq!(bare_from(false, Scene::Whole), Some(Bare::Whole));
     // The interface drawn into the scene and no capture: no tag, not the scene.
-    assert_eq!(bare_from(false, false), None);
+    assert_eq!(bare_from(false, Scene::WithInterface), None);
 }
 
 /// The frame without the interface drawn for the present about to be made,
 /// once, with its size.
 fn take_hudless() -> Option<(ID3D12Resource, [u32; 2])> {
-    if !HUDLESS_DRAWN.swap(false, AcqRel) {
-        return None;
-    }
+    HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).drawn.take()
+}
+
+/// The format of the frames without the interface (`DXGI_FORMAT`), 0 before
+/// the first is drawn: `hud_less_buffer_format` for `slDLSSGSetOptions`.
+fn hudless_format() -> u32 {
     let held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
-    held.as_ref().map(|(t, s, _)| (t.clone(), *s))
+    if held.ring.is_empty() { 0 } else { held.format as u32 }
 }
 
 macro_rules! once {
@@ -1006,6 +1066,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    // The frame without the interface (`draw_hudless`).
+    let hudless = take_hudless();
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -1017,7 +1079,6 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         // The frame without the interface (`draw_hudless`).
-        let hudless = take_hudless();
         let mut bare = hudless.as_ref().map(|(texture, _)| abi::Resource::texture(texture.as_raw(), INPUT_STATE));
         let mut tags = vec![
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
@@ -1026,6 +1087,10 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if let (Some(bare), Some((_, bare_size))) = (bare.as_mut(), hudless.as_ref()) {
             tags.push(abi::ResourceTag::new(bare, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*bare_size)));
             once!(info, size = ?bare_size, "Streamline: the frame without the interface tagged (drawn as the window's picture)");
+        } else {
+            // None drawn for this present: a null tag, so Streamline does
+            // not keep an earlier frame's (or a texture since let go).
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -1058,7 +1123,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        // With the frame without the interface tagged alongside.
+        state.kept.push(Box::new((f.keep, hudless.map(|(texture, _)| texture))));
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
@@ -1107,6 +1173,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
+        options.hud_less_buffer_format = hudless_format();
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }

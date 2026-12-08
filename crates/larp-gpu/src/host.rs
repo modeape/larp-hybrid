@@ -17230,7 +17230,14 @@ impl Host {
             // interface out of what it generates. Taken every present.
             if streamline {
                 let copy = crate::hudless::presented(texture);
-                crate::slfg::draw_hudless(self, list, [width, height], format, texture, format, !whole && !over.is_empty(), copy);
+                // The picture is readable as `reads` above made it: a copy's
+                // source when copied whole, else by pixel shaders.
+                let scene = match (over.is_empty(), whole) {
+                    (true, _) => crate::slfg::Scene::WithInterface,
+                    (false, true) => crate::slfg::Scene::Whole,
+                    (false, false) => crate::slfg::Scene::Readable,
+                };
+                crate::slfg::draw_hudless(self, list, [width, height], format, texture, format, scene, copy);
             }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
