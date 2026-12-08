@@ -163,7 +163,11 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The key of the option the LOD scale's hold follows: `lod_scale` until
+/// #2309 renamed it (`larp_game::settings` `RENAMED_KEYS`); the old name
+/// matched no option after that, so the hold never ran.
+const LOD_KEY: &str = "object_detail_distance";
+/// The world LOD scale the `object_detail_distance` option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
 /// [`lod_scale_once`] puts the asked value back.
@@ -500,6 +504,19 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod lod_key_tests {
+    use super::{LOD_KEY, SETTINGS};
+
+    #[test]
+    fn the_lod_hold_follows_an_option_that_exists() {
+        // The hold reads the option of this key at every apply; a key no
+        // option has (as `lod_scale` after its rename) leaves it idle.
+        let def = SETTINGS.iter().find(|d| d.key == LOD_KEY);
+        assert!(def.is_some(), "no option has the LOD hold's key {LOD_KEY:?}");
+    }
+}
+
+#[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
 
@@ -795,7 +812,7 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value the `object_detail_distance` option asks this run for, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
@@ -831,7 +848,7 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// One hold of the title's world LOD scale: what the `object_detail_distance` option
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
@@ -1129,7 +1146,7 @@ pub unsafe fn applying(block: *mut u8) {
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if o.def.key == LOD_KEY {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.

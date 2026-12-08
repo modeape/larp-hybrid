@@ -2395,7 +2395,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
-/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// Holds the title's world LOD scale at the value the layer's `object_detail_distance`
 /// option asked for, in the image at `base`, if it is a build we have them
 /// for (`larp_game::hooks::LodScale`). The title's LOD start-up stores 1.0
 /// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
