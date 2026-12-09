@@ -4804,7 +4804,7 @@ mod tests {
         assert!(ref_map.is_empty());
     }
 
-    fn build_random_module(seed: u64) -> Module {
+    pub(super) fn build_random_module(seed: u64) -> Module {
         let mut rng = seed ^ 0x517c_c1b7_2722_0a95;
         let mut next = || {
             rng ^= rng << 13;
@@ -5743,6 +5743,7 @@ mod tests {
 
             let entry = k.b;
             let next_blk = k.m.new_block();
+            let alt_blk = k.m.new_block();
             let dyn_i = k.m.call(entry, k.reads, vec![k0, k0]);
             let dyn_j = k.m.call(entry, k.reads, vec![k1, k1]);
 
@@ -5753,13 +5754,17 @@ mod tests {
             let elem_p1 = k.m.element(entry, row_p1, dyn_j);
             let ld_2hop_first = k.m.load(entry, elem_p1);
             k.m.call(entry, k.writes, vec![ld_1hop, ld_2hop_first]);
-            k.m.terminate(entry, Term::Br(next_blk));
+            let cond = k.m.cmp(entry, pred::NE, dyn_i, k0);
+            k.m.terminate(entry, Term::CondBr(cond, next_blk, alt_blk));
 
             let row_p2 = k.m.element(next_blk, mat, dyn_i);
             let elem_p2 = k.m.element(next_blk, row_p2, dyn_j);
             let ld_2hop_second = k.m.load(next_blk, elem_p2);
             k.m.call(next_blk, k.writes, vec![k1, ld_2hop_second]);
             k.m.terminate(next_blk, Term::Ret);
+
+            k.m.call(alt_blk, k.writes, vec![k0, dyn_j]);
+            k.m.terminate(alt_blk, Term::Ret);
 
             (k.m, entry, next_blk, ld_1hop, ld_2hop_first, ld_2hop_second)
         };
@@ -7637,6 +7642,7 @@ mod legacy_mul_fold_tests {
 
 #[cfg(test)]
 mod cfg_bitcast_tests {
+    use super::tests::build_random_module;
     use super::*;
 
     struct Kit {
