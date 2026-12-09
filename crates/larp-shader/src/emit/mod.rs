@@ -226,6 +226,9 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 a heap handle of a uniform index, and what its index is made
+///   from, made once in a block above the loops and branches that use it
+///   (`127` runs every other pass).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
