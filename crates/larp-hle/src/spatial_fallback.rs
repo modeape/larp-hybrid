@@ -7,7 +7,7 @@
 //! completely silent.
 //!
 //! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return (zero overhead and zero behavior change on working
+//! on non-zero return, with one log line (no behavior change on working
 //! setups).
 //!
 //! Failure path (`ret == 0`):
@@ -189,6 +189,18 @@ unsafe extern "system" fn hook_spatial_init(
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
+        // Said each time (the start, and each change of playback device): a
+        // report of missing sounds otherwise cannot tell this path from the
+        // fallback below (#3794).
+        let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
+        // SAFETY: the title's own flag byte in its mapped image, or null.
+        let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
+        tracing::info!(
+            headphones,
+            device_changed,
+            force_stereo = ?force_stereo,
+            "audio: the title set up its spatial output on the default endpoint (no fallback)"
+        );
         return ret;
     }
 

@@ -176,6 +176,36 @@ fn parse_cap_bytes(raw: Option<&str>) -> u64 {
         .saturating_mul(1 << 30)
 }
 
+/// Disables further writes and drops any queued entries under `store.queue`'s
+/// lock so no racing producer can push an entry after the queue is cleared.
+fn stop_writing_with(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    writing.store(false, Release);
+    queue.clear();
+}
+
+/// Marks store startup as failed, disables writes, and drains any entries
+/// queued while `STATE == LOADING` so their decoded buffers are not leaked
+/// for the rest of the process lifetime.
+fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Release);
+    stop_writing_with(store, writing);
+}
+
+/// Enqueues `entry` if writing is still enabled under `store.queue`'s lock.
+/// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
+/// has disabled writes.
+fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !writing.load(Acquire) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -195,13 +225,18 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Release);
+                    fail_open_with(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Release);
+        if let Some(store) = STORE.get() {
+            fail_open_with(store, &STATE, &WRITING);
+        } else {
+            STATE.store(FAILED, Release);
+            WRITING.store(false, Release);
+        }
     }
 }
 
@@ -472,9 +507,7 @@ fn write(store: &Store, mut files: Files) {
             }
             Err(error) => {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-                let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-                WRITING.store(false, Release);
-                queue.clear();
+                stop_writing_with(store, &WRITING);
                 return;
             }
         }
@@ -751,13 +784,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
-            return;
-        }
-        queue.push_back(entry);
-        drop(queue);
-        store.wake.notify_one();
+        let _ = enqueue_entry(store, &WRITING, entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -1246,5 +1273,62 @@ mod tests {
         );
         run_write_bench("4K", 1000, 4 << 10);
         run_write_bench("64K", 500, 64 << 10);
+    }
+
+    #[test]
+    fn failed_open_drains_queued_entries_and_rejects_late_puts() {
+        let dir = TempDir::new("failed-open");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\stream.rpf");
+
+        for i in 0..3u64 {
+            let entry = make_entry(&file, i * 0x1000, vec![0xAB; 4096]);
+            assert!(enqueue_entry(&store, &writing, entry));
+        }
+        assert_eq!(store.queue.lock().unwrap().len(), 3);
+
+        fail_open_with(&store, &state, &writing);
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
+
+        // A worker that already passed `keep()` before open failed must not
+        // leave an orphaned entry behind in `store.queue`.
+        let late = make_entry(&file, 0x9000, vec![0xCD; 8192]);
+        assert!(!enqueue_entry(&store, &writing, late));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_enqueue_and_fail_open_never_leaves_orphaned_entries() {
+        let dir = TempDir::new("failed-open-race");
+        let store = Store::new(&dir.0, 64 << 20);
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\race.rpf");
+
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let store = &store;
+                let writing = &writing;
+                let file = &file;
+                s.spawn(move || {
+                    for i in 0..64u64 {
+                        let entry = make_entry(file, (t << 16) + i, vec![t as u8; 512]);
+                        let _ = enqueue_entry(store, writing, entry);
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::yield_now();
+                fail_open_with(&store, &state, &writing);
+            });
+        });
+
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
     }
 }

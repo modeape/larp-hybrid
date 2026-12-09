@@ -6,7 +6,7 @@
         "tr-CY"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Yönetici PowerShell'de bir kez düzeltin: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Yönetici PowerShell'de bir kez düzeltin: {0}",
         "advisor.nv_heap_warn": "[advisor] NVIDIA shader yığını varsayılan 512 MiB (0x887A0005 Device Lost çökmelerine yol açabilir).",
         "advisor.ram_below_rated": "[advisor] Masaüstü RAM {0} MT/s hızında çalışıyor (nominal {1} MT/s — BIOS'ta XMP/EXPO kapalı görünüyor).",
         "controls.about.keyboard_driving": "Açıkken W/S otomobil, tekne ve motosikletlerde gazı ve freni kontrol eder. Oyunu yeniden başlatmak gerekir.",

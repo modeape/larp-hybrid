@@ -554,7 +554,7 @@ pub fn shader_heap_is(read: Option<Option<u32>>) {
 /// nothing to say).
 fn heap_line(read: Option<Option<u32>>) -> Option<String> {
     Some(match read? {
-        None => "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned(),
+        None => "shader heap: 512 MiB, the driver's default".to_owned(),
         Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
     })
 }
@@ -627,7 +627,7 @@ mod tests {
         assert_eq!(heap_line(None), None);
         assert_eq!(
             heap_line(Some(None)).as_deref(),
-            Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
+            Some("shader heap: 512 MiB, the driver's default")
         );
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
     }

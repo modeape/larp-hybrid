@@ -1116,8 +1116,11 @@ mod tests {
 mod tiled_shadow_tests {
     use super::stripped_gone_of;
 
-    /// The nine tiled shadow programs. They keep the whole stall guard: leaving its cautious
-    /// half out for them hung an RTX 4080 twice in the same scene (Xid 109).
+    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
+    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
+    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
+    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
+    /// program.
     const SHADOWS: [u64; 9] = [
         0xd7db57731ada919b,
         0xb4b0427232707598,

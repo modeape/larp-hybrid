@@ -7,7 +7,7 @@
         "es-419"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[asesor] Arréglalo una vez desde un PowerShell de administrador: {0}",
         "advisor.nv_heap_warn": "[asesor] La memoria de shaders de NVIDIA está en 512 MiB por defecto (puede causar cierres 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[asesor] La RAM funciona a {0} MT/s (su valor es {1} MT/s; XMP/EXPO parece desactivado en la BIOS).",
         "controls.about.keyboard_driving": "Al activarla, W/S controlan el acelerador y el freno en coches, barcos y motos. Requiere reiniciar el juego.",

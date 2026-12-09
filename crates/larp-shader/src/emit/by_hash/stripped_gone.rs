@@ -45,13 +45,17 @@
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
-    // The tiled shadow programs that took lane pairs (`Rule::LanePairs`) before: there each
-    // host thread ran two console lanes, and the wave-wide values these programs steer their
-    // filtering by ("every lane's three weights are 1.0", "every lane holds the first lane's
-    // value", the wave's least and greatest depth ratio, "some lane's sample is below 0") came
-    // out tile by tile in dark blocks on foliage, fences and clothes, on an RTX 4080 under
-    // Proton. The stripped form keeps the 64 console lanes of a wave together and leaves them
-    // out of the skips; with it the blocks are gone (seen in game, 2026-12-05).
+    // The next six tiled shadow programs, which have no `WHOLE` entry. Unlike the tiled shadow
+    // programs `WHOLE` gives lane pairs, they have code that moves values between lanes (DPP
+    // rows, `v_permlanex16_b32`, `v_readlane_b32`). Lane pairs (`Rule::LanePairs`) draw dark
+    // tile-sized blocks for them on foliage, fences and clothes on 32-lane hosts, so they have no
+    // rule; why is still open. Without one, and with the whole stall guard of
+    // `ir::without_skips`, no exact form takes them on such a host: they run as approximate local
+    // waves from the program as it is, each 32-lane half deciding for itself the wave-wide values
+    // their filtering steers by ("every lane's three weights are 1.0", "every lane holds the
+    // first lane's value", the wave's least and greatest depth ratio, "some lane's sample is
+    // below 0"). Their entries here matter only if a stripped form is taken: it then keeps its
+    // marks.
     0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC (without skips, scalars followed)
     0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC (without skips, scalars followed)
     0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC (without skips, scalars followed)

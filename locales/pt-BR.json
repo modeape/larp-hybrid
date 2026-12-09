@@ -5,7 +5,7 @@
         "pt"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Corrija uma vez em um PowerShell de Administrador: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Corrija uma vez em um PowerShell de Administrador: {0}",
         "advisor.nv_heap_warn": "[advisor] O heap de shaders da NVIDIA está no padrão de 512 MiB (pode causar falhas 0x887A0005 de perda de dispositivo).",
         "advisor.ram_below_rated": "[advisor] A RAM de desktop está operando a {0} MT/s (especificada para {1} MT/s — XMP/EXPO parece estar desativado na BIOS).",
         "controls.about.keyboard_driving": "Quando ativado, W/S controlam o acelerador e o freio em carros, barcos e motos. Requer reiniciar o jogo.",

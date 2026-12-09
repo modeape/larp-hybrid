@@ -6,7 +6,7 @@
         "it-CH"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Correggilo una volta da un PowerShell come amministratore: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Correggilo una volta da un PowerShell come amministratore: {0}",
         "advisor.nv_heap_warn": "[advisor] La memoria shader di NVIDIA è al valore predefinito di 512 MiB (può causare crash 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[advisor] La RAM del desktop funziona a {0} MT/s (nominali {1} MT/s: XMP/EXPO sembra disattivato nel BIOS).",
         "controls.about.keyboard_driving": "Quando è attivo, W/S controllano acceleratore e freno in auto, barche e moto. Richiede il riavvio del gioco.",

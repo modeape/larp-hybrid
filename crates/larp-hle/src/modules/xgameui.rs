@@ -122,7 +122,7 @@ mod dialog {
     const EM_LIMITTEXT: u32 = 0xc5;
 
     /// The dialog's state, behind its user data while it runs.
-    struct Entry {
+    pub(super) struct Entry {
         max: u32,
         typed: Option<String>,
     }
@@ -185,6 +185,25 @@ mod dialog {
         entry.typed
     }
 
+    /// Computes the UTF-16 buffer length (including NUL) from `GetWindowTextLengthW`,
+    /// safely handling negative error returns without `usize` wrap-around.
+    pub(super) fn text_buffer_len(raw_len: i32) -> usize {
+        usize::try_from(raw_len).unwrap_or(0).saturating_add(1)
+    }
+
+    /// Decodes UTF-16 dialog text returned by `GetWindowTextW`, clamping negative
+    /// or out-of-bounds counts to `buffer.len()`.
+    pub(super) fn decode_dialog_text(buffer: &[u16], copied: i32) -> String {
+        let len = usize::try_from(copied).unwrap_or(0).min(buffer.len());
+        String::from_utf16_lossy(&buffer[..len])
+    }
+
+    /// Converts a `GWLP_USERDATA` integer back to a non-null `Entry` pointer.
+    pub(super) fn entry_ptr(user_data: isize) -> Option<*mut Entry> {
+        let ptr = user_data as *mut Entry;
+        (!ptr.is_null()).then_some(ptr)
+    }
+
     extern "system" fn procedure(dialog: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
         // SAFETY: our dialog; its user data is the `Entry` from `ask`,
         // stored at WM_INITDIALOG.
@@ -193,19 +212,27 @@ mod dialog {
             match message {
                 wm::WM_INITDIALOG => {
                     wm::SetWindowLongPtrW(dialog, wm::GWLP_USERDATA, lparam);
-                    let entry = &*(lparam as *const Entry);
-                    wm::SendMessageW(edit, EM_LIMITTEXT, entry.max as WPARAM, 0);
-                    wm::SendMessageW(edit, EM_SETSEL, 0, -1);
-                    SetFocus(edit);
+                    if let Some(ptr) = entry_ptr(lparam) {
+                        let entry = &*ptr;
+                        if !edit.is_null() {
+                            wm::SendMessageW(edit, EM_LIMITTEXT, entry.max as WPARAM, 0);
+                            wm::SendMessageW(edit, EM_SETSEL, 0, -1);
+                            SetFocus(edit);
+                        }
+                    }
                     0 // focus set here
                 }
                 wm::WM_COMMAND => {
-                    let entry = &mut *(wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA) as *mut Entry);
                     match (wparam & 0xffff) as i32 {
                         wm::IDOK => {
-                            let mut buffer = vec![0u16; wm::GetWindowTextLengthW(edit) as usize + 1];
-                            let n = wm::GetWindowTextW(edit, buffer.as_mut_ptr(), buffer.len() as i32);
-                            entry.typed = Some(String::from_utf16_lossy(&buffer[..n.max(0) as usize]));
+                            if let Some(ptr) = entry_ptr(wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA))
+                                && !edit.is_null()
+                            {
+                                let mut buffer = vec![0u16; text_buffer_len(wm::GetWindowTextLengthW(edit))];
+                                let cap = i32::try_from(buffer.len()).unwrap_or(i32::MAX);
+                                let n = wm::GetWindowTextW(edit, buffer.as_mut_ptr(), cap);
+                                (*ptr).typed = Some(decode_dialog_text(&buffer, n));
+                            }
                             wm::EndDialog(dialog, 1);
                         }
                         wm::IDCANCEL => {
@@ -243,3 +270,43 @@ static VTABLE: Methods<20> = Methods([
     text_entry_size as *const (),     // 0x90
     text_entry_result as *const (),   // 0x98
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::dialog::{decode_dialog_text, entry_ptr, text_buffer_len};
+    use super::limit;
+
+    #[test]
+    fn text_buffer_len_handles_negative_zero_and_positive_lengths() {
+        assert_eq!(text_buffer_len(-1), 1);
+        assert_eq!(text_buffer_len(i32::MIN), 1);
+        assert_eq!(text_buffer_len(0), 1);
+        assert_eq!(text_buffer_len(42), 43);
+        assert_eq!(text_buffer_len(i32::MAX), (i32::MAX as usize) + 1);
+    }
+
+    #[test]
+    fn decode_dialog_text_clamps_negative_and_oversized_counts() {
+        let buf: Vec<u16> = "Hello".encode_utf16().chain(std::iter::once(0)).collect();
+        assert_eq!(decode_dialog_text(&buf, -5), "");
+        assert_eq!(decode_dialog_text(&buf, 0), "");
+        assert_eq!(decode_dialog_text(&buf, 5), "Hello");
+        // Oversized count must clamp to buffer length instead of panicking.
+        assert_eq!(decode_dialog_text(&buf, 999), "Hello\0");
+    }
+
+    #[test]
+    fn entry_ptr_rejects_null_user_data_before_initdialog() {
+        assert!(entry_ptr(0).is_none());
+        let mut dummy = 0u64;
+        let non_null = (&raw mut dummy) as isize;
+        assert!(entry_ptr(non_null).is_some());
+    }
+
+    #[test]
+    fn limit_truncates_by_unicode_scalar_count_and_preserves_unlimited() {
+        assert_eq!(limit("hello", 0), "hello");
+        assert_eq!(limit("hello", 3), "hel");
+        assert_eq!(limit("hi", 10), "hi");
+    }
+}

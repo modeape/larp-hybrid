@@ -60,5 +60,11 @@ pushd "%LARP_ROOT%"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-kbm-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
 set "RC=%ERRORLEVEL%"
 popd
-if not "%RC%"=="0" pause
+if not "%RC%"=="0" (
+    echo.
+    echo Larp ended with code %RC%. Bundling the logs for a bug report:
+    "%LARP_ROOT%\bin\larp.exe" zip-logs
+    echo Attach the zip named above to your report. Review it for personal information first.
+    pause
+)
 exit /b %RC%

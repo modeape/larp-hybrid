@@ -3,7 +3,7 @@
   "name": "Русский",
   "aliases": ["ru-RU", "ru-BY", "ru-KZ", "ru-UA"],
   "messages": {
-    "advisor.nv_heap_fix": "[советник] Исправьте 1 раз в PowerShell от администратора: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_fix": "[советник] Исправьте 1 раз в PowerShell от администратора: {0}",
     "advisor.nv_heap_warn": "[советник] Shader heap NVIDIA стоит на 512 МиБ по умолчанию (может вызвать вылет 0x887A0005 Device Lost).",
     "advisor.ram_below_rated": "[советник] ОЗУ работает на {0} МТ/с (номинал {1} МТ/с — похоже, в BIOS выключен XMP/EXPO).",
     "controls.about.keyboard_driving": "Если включено, W/S управляют газом и тормозом в машинах, лодках и мотоциклах. Требуется перезапуск игры.",

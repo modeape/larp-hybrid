@@ -6,16 +6,19 @@ use super::*;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
-/// The IR of `words` (a wave64 program that ends with `s_endpgm`).
+/// The IR of `words` (a wave64 program that ends with `s_endpgm`) on a host of 32-lane waves,
+/// the one these cases are for.
 fn built(words: &[u32]) -> Program {
-    built_on(words, true)
+    built_on(words, true, true)
 }
 
-fn built_on(words: &[u32], wave64: bool) -> Program {
+/// The IR of `words` for a console program of 64 lanes or 32 (`wave64`) on a host of 32-lane
+/// waves or any other (`host_wave32`); `build` asks the process which host it is.
+fn built_on(words: &[u32], wave64: bool, host_wave32: bool) -> Program {
     let mut words = words.to_vec();
     words.push(S_ENDPGM);
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    build(&code, wave64, 16).expect("ir::build")
+    build_on(&code, wave64, 16, host_wave32).expect("ir::build")
 }
 
 fn branches_named(p: &Program, name: &str) -> usize {
@@ -281,9 +284,150 @@ fn a_pair_parked_for_a_wave32_program_stays_two_scalars() {
         writelane(10, 30, 4),
         readlane(31, 10, 4),
     ];
-    let p = built_on(&words.concat(), false);
+    let p = built_on(&words.concat(), false, true);
     assert!(instructions(&p, "s_mov_b64").is_empty());
     assert_eq!(instructions(&p, "s_mov_b32").len(), 6);
+}
+
+/// What `p` is to everything after `build`: each block's exit and its instructions, by name,
+/// machine offset, and the registers read and written.
+fn shape(p: &Program) -> Vec<String> {
+    p.blocks
+        .iter()
+        .map(|b| {
+            let insts: Vec<String> = b
+                .insts
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{:#x} {} {:?} <- {:?}",
+                        i.machine.offset,
+                        i.name(),
+                        regs(&i.writes),
+                        regs(&i.reads)
+                    )
+                })
+                .collect();
+            format!("{:?}: {}", b.exit, insts.join("; "))
+        })
+        .collect()
+}
+
+/// #432's pair in lanes that hold other scalars elsewhere is a 32-lane host's alone: on any
+/// other host (64-lane waves, or not known) the lanes move one scalar at a time, as they did
+/// before it, so such a host's translation of the tiled shadow program that has such pairs
+/// (`f133e35efed2a48a`, CS_ShadowRenderTiledCascadesAlphaCBPPPC) stays what it was.
+#[test]
+fn a_pair_in_lanes_that_hold_other_scalars_stays_two_scalars_on_a_64_lane_host() {
+    let words = [
+        writelane(10, 20, 4),
+        writelane(10, 21, 5),
+        vec![0x7E04_0281], // v_mov_b32 v2, 1
+        readlane(22, 10, 4),
+        readlane(23, 10, 5),
+        writelane(10, 30, 4),
+        readlane(31, 10, 4),
+    ]
+    .concat();
+    let p = built_on(&words, true, false);
+    assert!(instructions(&p, "s_mov_b64").is_empty());
+    let narrow = instructions(&p, "s_mov_b32");
+    assert_eq!(narrow.len(), 6, "every parked scalar moves alone");
+    // each restore reads the lane register its save wrote, lane 4's one register for both
+    // scalars it holds
+    let place = |from: u8| {
+        let save = narrow.iter().find(|i| regs(&i.reads) == [Reg::S(from)]);
+        regs(&save.expect("the save").writes)
+    };
+    let source = |to: u8| {
+        let restore = narrow.iter().find(|i| regs(&i.writes) == [Reg::S(to)]);
+        regs(&restore.expect("the restore").reads)
+    };
+    assert_eq!(source(22), place(20));
+    assert_eq!(source(23), place(21));
+    assert_eq!(source(31), place(30));
+    assert_eq!(place(20), place(30), "lane 4 is one register");
+    assert!(instructions(&p, "v_writelane_b32").is_empty());
+    assert!(instructions(&p, "v_readlane_b32").is_empty());
+}
+
+/// Lane pairs that are a pair wherever the lanes are used moved as pairs before #432 and do on
+/// every host; the webs beside them are what a 64-lane host leaves alone. Its IR is the one a
+/// 32-lane host falls back to when the webs get no register pair.
+#[test]
+fn a_64_lane_host_keeps_the_pairs_it_had_and_no_web() {
+    for pairs in [0, 3, 69] {
+        let mut words: Vec<Vec<u32>> = Vec::new();
+        for k in 0..pairs {
+            let (v, lane) = (11 + k / 32, 2 * (k % 32));
+            words.extend([
+                writelane(v, 40, lane),
+                writelane(v, 41, lane + 1),
+                readlane(42, v, lane),
+                readlane(43, v, lane + 1),
+            ]);
+        }
+        words.extend([
+            writelane(10, 20, 4),
+            writelane(10, 21, 5),
+            vec![0x7E04_0281], // v_mov_b32 v2, 1
+            readlane(22, 10, 4),
+            readlane(23, 10, 5),
+            writelane(10, 30, 4),
+            readlane(31, 10, 4),
+        ]);
+        let words = words.concat();
+        let host64 = built_on(&words, true, false);
+        assert_eq!(
+            instructions(&host64, "s_mov_b64").len(),
+            2 * pairs as usize,
+            "{pairs} pairs"
+        );
+        assert_eq!(instructions(&host64, "s_mov_b32").len(), 6, "{pairs} pairs");
+        let host32 = built_on(&words, true, true);
+        assert_eq!(
+            instructions(&host32, "s_mov_b64").len(),
+            2 * pairs as usize + 2,
+            "{pairs} pairs"
+        );
+        // a wave32 console program has no web on either host
+        assert_eq!(
+            shape(&built_on(&words, false, false)),
+            shape(&built_on(&words, false, true)),
+            "{pairs} pairs"
+        );
+    }
+    // 70 pairs leave the two webs of `pairs_and_two_webs` no register pair each: the 32-lane
+    // host's fallback is the 64-lane host's IR
+    let mut words: Vec<Vec<u32>> = (0..105)
+        .step_by(2)
+        .map(|n| vec![0xBE80_0380 | n << 16]) // s_mov_b32 sN, 0
+        .collect();
+    for k in 0..70 {
+        let (v, lane) = (11 + k / 32, 2 * (k % 32));
+        words.extend([
+            writelane(v, 40, lane),
+            writelane(v, 41, lane + 1),
+            readlane(42, v, lane),
+            readlane(43, v, lane + 1),
+        ]);
+    }
+    for v in [10, 14] {
+        words.extend([
+            writelane(v, 20, 4),
+            writelane(v, 21, 5),
+            vec![0x7E04_0281], // v_mov_b32 v2, 1
+            readlane(22, v, 4),
+            readlane(23, v, 5),
+            writelane(v, 30, 4),
+            readlane(31, v, 4),
+        ]);
+    }
+    let words = words.concat();
+    assert_eq!(
+        shape(&built_on(&words, true, false)),
+        shape(&built_on(&words, true, true))
+    );
 }
 
 #[test]
@@ -316,4 +460,118 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(instructions(&p, "s_mov_b64").is_empty(), "{name}");
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
+}
+
+/// The pair of `a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair`
+/// (s[20:21] in lanes 4 and 5 of v10, lane 4 reused for s30), then
+/// `fillers` other scalars parked one lane each (s40 into lanes of v11.. and back into s41).
+/// Every parked lane takes a scalar code of its own and the pair two more, from the 240 the
+/// program leaves free: 97 user codes it never names, 16 trap temporaries and 127 past the
+/// machine's.
+fn a_pair_among_fillers(fillers: u32) -> Program {
+    let mut words = vec![
+        writelane(10, 20, 4),
+        writelane(10, 21, 5),
+        vec![0x7E04_0281], // v_mov_b32 v2, 1
+        readlane(22, 10, 4),
+        readlane(23, 10, 5),
+        writelane(10, 30, 4),
+        readlane(31, 10, 4),
+    ];
+    for k in 0..fillers {
+        let (v, lane) = (11 + k / 64, k % 64);
+        words.push(writelane(v, 40, lane));
+        words.push(readlane(41, v, lane));
+    }
+    parked(&words)
+}
+
+#[test]
+fn a_pair_too_many_for_the_codes_left_leaves_the_others_moved_one_by_one() {
+    // 236 fillers: the pair, its two lanes and the fillers take all 240 codes
+    let fits = a_pair_among_fillers(236);
+    assert_eq!(
+        instructions(&fits, "s_mov_b64").len(),
+        2,
+        "the pair still fits"
+    );
+    // one more: the pair and every lane no longer fit together, every lane alone does
+    let tight = a_pair_among_fillers(237);
+    assert!(instructions(&tight, "s_mov_b64").is_empty());
+    // (the pair's four sites, s30's two and two per filler)
+    assert_eq!(
+        instructions(&tight, "s_mov_b32").len(),
+        6 + 2 * 237,
+        "every parked scalar moves alone"
+    );
+    // two more: not every lane alone either, so the program stays as it is
+    let full = a_pair_among_fillers(239);
+    assert!(instructions(&full, "s_mov_b64").is_empty());
+    assert!(instructions(&full, "s_mov_b32").is_empty());
+    assert_eq!(instructions(&full, "v_writelane_b32").len(), 3 + 239);
+}
+
+/// `pairs` lane pairs that move together on their own (s[40:41] into two lanes of v11.. and
+/// back into s[42:43]), then the web of
+/// `a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair` in v10 and again
+/// in v14. The program names every even user code, so the user codes it leaves free are odd
+/// ones with no neighbour free: the pairs come only from the 8 of the trap temporaries and the
+/// 63 past the machine's.
+fn pairs_and_two_webs(pairs: u32) -> Program {
+    let mut words: Vec<Vec<u32>> = (0..105)
+        .step_by(2)
+        .map(|n| vec![0xBE80_0380 | n << 16]) // s_mov_b32 sN, 0
+        .collect();
+    for k in 0..pairs {
+        let (v, lane) = (11 + k / 32, 2 * (k % 32));
+        words.extend([
+            writelane(v, 40, lane),
+            writelane(v, 41, lane + 1),
+            readlane(42, v, lane),
+            readlane(43, v, lane + 1),
+        ]);
+    }
+    for v in [10, 14] {
+        words.extend([
+            writelane(v, 20, 4),
+            writelane(v, 21, 5),
+            vec![0x7E04_0281], // v_mov_b32 v2, 1
+            readlane(22, v, 4),
+            readlane(23, v, 5),
+            writelane(v, 30, 4),
+            readlane(31, v, 4),
+        ]);
+    }
+    parked(&words)
+}
+
+#[test]
+fn webs_that_do_not_all_get_a_pair_keep_none() {
+    // the saves of the pairs and the webs, each into a register pair of its own
+    let saves = |p: &Program| -> Vec<Vec<Reg>> {
+        let wide = instructions(p, "s_mov_b64");
+        let save = |i: &&&Inst| {
+            let from = regs(&i.reads);
+            from == [Reg::S(40), Reg::S(41)] || from == [Reg::S(20), Reg::S(21)]
+        };
+        wide.iter().filter(save).map(|i| regs(&i.writes)).collect()
+    };
+    // 69 pairs leave two of the 71 register pairs: one for each web
+    let fits = pairs_and_two_webs(69);
+    assert_eq!(instructions(&fits, "s_mov_b64").len(), 2 * 69 + 2 * 2);
+    let mut places = saves(&fits);
+    let n = places.len();
+    assert_eq!(n, 69 + 2);
+    places.sort_unstable();
+    places.dedup();
+    assert_eq!(places.len(), n, "each save has a register pair of its own");
+    // one more pair: the first web would still get one, the second not
+    let short = pairs_and_two_webs(70);
+    assert_eq!(
+        instructions(&short, "s_mov_b64").len(),
+        2 * 70,
+        "only the pairs"
+    );
+    // (53 even codes named, and each web's six sites alone)
+    assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }

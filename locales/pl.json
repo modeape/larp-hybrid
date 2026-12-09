@@ -5,7 +5,7 @@
         "pl-PL"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Napraw jednorazowo w PowerShell uruchomionym jako administrator: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Napraw jednorazowo w PowerShell uruchomionym jako administrator: {0}",
         "advisor.nv_heap_warn": "[advisor] Sterta shaderów NVIDIA ma domyślne 512 MiB (może powodować awarie 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[advisor] Pamięć RAM działa z prędkością {0} MT/s (znamionowa {1} MT/s — XMP/EXPO w BIOS-ie wygląda na wyłączone).",
         "controls.about.keyboard_driving": "Po włączeniu W/S sterują gazem i hamulcem w samochodach, łodziach i motocyklach. Wymaga ponownego uruchomienia gry.",

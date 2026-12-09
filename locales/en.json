@@ -6,7 +6,7 @@
         "en-GB"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: {0}",
         "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
         "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
         "controls.about.keyboard_driving": "When enabled, W/S control throttle and brake in cars, boats and bikes. Requires a game restart.",

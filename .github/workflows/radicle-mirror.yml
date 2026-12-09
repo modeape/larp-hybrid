@@ -24,6 +24,10 @@ jobs:
   mirror:
     if: github.repository == 'larpcity/larp'
     runs-on: ubuntu-latest
+    # The Radicle key lives in the 'mirror' environment, which only main, amd-test,
+    # linux-test, stock-original and v* tags may use: a workflow run from any other
+    # branch cannot read it.
+    environment: mirror
     timeout-minutes: 20
     env:
       RAD_PASSPHRASE: ''
@@ -36,7 +40,25 @@ jobs:
     steps:
       - name: Install Radicle CLI
         run: |
-          curl -sSfL https://radicle.dev/install | sh
+          set -euo pipefail
+          # Pinned Radicle release instead of `curl https://radicle.dev/install | sh`:
+          # this job writes the signing key to disk and runs the installed binary,
+          # so the download must be version-pinned and hash-verified before install.
+          # To bump: update RADICLE_VERSION and RADICLE_SHA256 together, using the
+          # .sha256 asset published next to the new tarball under
+          # https://files.radicle.dev/releases/<version>/ and confirming it locally.
+          # sha256sum -c failing aborts the step before anything is extracted.
+          RADICLE_VERSION="1.10.3"
+          RADICLE_SHA256="3d78e3ffc17f9e6eca7fcd3acc439f2252060532eb457cf17f2747fed4cc6751"
+          RADICLE_ARCHIVE="radicle-${RADICLE_VERSION}-x86_64-unknown-linux-musl.tar.xz"
+          RADICLE_URL="https://files.radicle.dev/releases/${RADICLE_VERSION}/${RADICLE_ARCHIVE}"
+          test "$(uname -m)" = "x86_64"
+          tmp="$(mktemp -d)"
+          curl --proto '=https' --fail --tlsv1.2 -sSfL "$RADICLE_URL" -o "$tmp/$RADICLE_ARCHIVE"
+          printf '%s  %s\n' "$RADICLE_SHA256" "$tmp/$RADICLE_ARCHIVE" | sha256sum -c -
+          mkdir -p "$HOME/.radicle"
+          tar -xJf "$tmp/$RADICLE_ARCHIVE" --strip-components=1 -C "$HOME/.radicle"
+          chmod +x "$HOME/.radicle/bin/rad" "$HOME/.radicle/bin/radicle-node" "$HOME/.radicle/bin/git-remote-rad"
           echo "$HOME/.radicle/bin" >> "$GITHUB_PATH"
 
       - name: Cache Radicle storage
@@ -77,6 +99,10 @@ jobs:
           set -euo pipefail
           rad node start
           sleep 3
+          # Without a seed policy the node logs "you are not seeding this repository;
+          # skipping sync" and announces to 0 seeds. The cache restores storage but not
+          # this policy, so set it on every run.
+          rad seed "$RAD_RID" --scope all --no-fetch
 
           for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
             rad node connect "$peer" --timeout 15sec || true
@@ -114,7 +140,14 @@ jobs:
             refs/remotes/github/stock-original:refs/heads/stock-original \
             --tags --force
 
-          rad sync --announce --replicas 3 --timeout 120sec || rad sync --announce --timeout 120sec || true
+          # rad sync exits 0 even when it reaches no seed ("Synced with 0 seed(s)"), so judge its output.
+          ok='Synced with [1-9][0-9]* seed|already in sync with [1-9][0-9]* seed'
+          log="$(mktemp)"
+          rad sync --announce --replicas 3 --timeout 120sec 2>&1 | tee "$log" || true
+          if ! grep -Eq "$ok" "$log"; then
+            rad sync --announce --timeout 120sec 2>&1 | tee "$log" || true
+            grep -Eq "$ok" "$log" || { echo "::error::rad sync reached no seeds"; exit 1; }
+          fi
           sleep 180
           rad sync status
           rad node stop || true

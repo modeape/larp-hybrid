@@ -550,6 +550,52 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
+/// Whether a file in a logs folder goes into the zip: the logs, and the
+/// text files diagnostics leave there (`*.txt`).
+fn is_log_text(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
+}
+
+/// The text files the layer keeps beside its compiled pipelines, which a
+/// report on pipelines compiled again or drawn wrong needs and which are in
+/// no logs folder: the static samplers' order (Wine) and the pipelines
+/// lists.
+const PIPELINE_NOTES: [&str; 3] = ["static-samplers.txt", "quad-pipelines.txt", "drawn-pipelines.txt"];
+/// The largest of them taken: they are lists of names, a few hundred KB.
+const PIPELINE_NOTE_MAX: u64 = 8 << 20;
+
+/// The pipelines folders to look in, the one in use first:
+/// `LARP_PIPELINE_CACHE_DIR` (`explicit`), `pipelines` under the cache
+/// larp uses (`cache`), and under the `cache` folder beside larp, which the
+/// launchers name.
+fn pipeline_dirs(explicit: Option<&str>, cache: Option<&Path>, root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+    for dir in explicit
+        .into_iter()
+        .chain(cache.map(|c| c.join("pipelines")))
+        .chain([root.join("cache").join("pipelines")])
+    {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Adds each of [`PIPELINE_NOTES`] from the first of `dirs` that has it,
+/// as `cache/pipelines/<name>`.
+fn add_pipeline_notes(entries: &mut Vec<(String, Vec<u8>)>, dirs: &[PathBuf]) {
+    for name in PIPELINE_NOTES {
+        let found = dirs.iter().map(|dir| dir.join(name)).find(|p| p.is_file());
+        if let Some(path) = found
+            && fs::metadata(&path).is_ok_and(|m| m.len() <= PIPELINE_NOTE_MAX)
+        {
+            add_text_file(entries, format!("cache/pipelines/{name}"), &path);
+        }
+    }
+}
+
 fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
     for (dir, prefix) in [
         (root.join("logs"), "logs"),
@@ -558,7 +604,7 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
+                if p.is_file() && is_log_text(&p) {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
                         add_text_file(entries, format!("{prefix}/{name}"), &p);
                     }
@@ -577,10 +623,12 @@ pub fn run() -> Result<()> {
     add_logs(&mut entries, root, bin_dir);
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
-    // 2. options.ini & controls.ini
-    let options = root.join("options.ini");
-    if options.is_file() {
-        add_file("options.ini".to_owned(), &options);
+    // 2. options.ini & controls.ini, and the package's build note
+    for name in ["options.ini", "BUILD.txt"] {
+        let path = root.join(name);
+        if path.is_file() {
+            add_file(name.to_owned(), &path);
+        }
     }
     let explicit = std::env::var("LARP_CONTROLS_INI").ok();
     if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
@@ -606,6 +654,11 @@ pub fn run() -> Result<()> {
             }
         }
     }
+
+    // 4. the text files beside the compiled pipelines
+    let cache = larp_core::Config::load().ok().map(|c| c.cache_dir);
+    let explicit = std::env::var("LARP_PIPELINE_CACHE_DIR").ok();
+    add_pipeline_notes(&mut entries, &pipeline_dirs(explicit.as_deref(), cache.as_deref(), root));
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -999,5 +1052,78 @@ mod place_tests {
         // The launchers point the variable beside larp: one folder, once.
         assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
         assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
+    }
+}
+
+#[cfg(test)]
+mod contents_tests {
+    use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs};
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-zip-contents-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Diagnostics' text files in a logs folder go in beside the logs;
+    /// an earlier zip and other files there do not.
+    #[test]
+    fn text_files_in_the_logs_folder_are_taken_with_the_logs() {
+        let root = scratch("logs");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        for name in ["play.log", "stacks.TXT", "larp-logs-1.zip", "frame.png"] {
+            std::fs::write(logs.join(name), name).unwrap();
+        }
+        let mut entries = Vec::new();
+        add_logs(&mut entries, &root, &root.join("bin"));
+        std::fs::remove_dir_all(&root).unwrap();
+        let mut names: Vec<_> = entries.into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        assert_eq!(names, ["logs/play.log", "logs/stacks.TXT"]);
+    }
+
+    /// The folder in use comes first, and one named twice is looked in once.
+    #[test]
+    fn the_pipelines_folder_in_use_is_looked_in_first() {
+        let root = Path::new("root");
+        assert_eq!(
+            pipeline_dirs(Some(" elsewhere "), Some(Path::new("cache")), root),
+            [PathBuf::from("elsewhere"), Path::new("cache").join("pipelines"), root.join("cache").join("pipelines")]
+        );
+        assert_eq!(
+            pipeline_dirs(Some(""), Some(&root.join("cache")), root),
+            [root.join("cache").join("pipelines")]
+        );
+        assert_eq!(pipeline_dirs(None, None, root), [root.join("cache").join("pipelines")]);
+    }
+
+    /// `static-samplers.txt` and the pipelines lists are taken from the
+    /// first folder that has each, redacted like every text; the compiled
+    /// pipelines beside them are not.
+    #[test]
+    fn the_notes_beside_the_pipelines_are_taken_and_nothing_else_there() {
+        let root = scratch("notes");
+        let (first, second) = (root.join("first"), root.join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(second.join("static-samplers.txt"), "second").unwrap();
+        std::fs::write(first.join("quad-pipelines.txt"), r"C:\Users\Example Name\x").unwrap();
+        std::fs::write(second.join("quad-pipelines.txt"), "not this one").unwrap();
+        std::fs::write(first.join("created-pipelines.bin"), [0u8; 8]).unwrap();
+        let mut entries = Vec::new();
+        add_pipeline_notes(&mut entries, &[first, second, root.join("missing")]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("cache/pipelines/static-samplers.txt".to_owned(), b"second".to_vec()),
+                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
+            ]
+        );
+        assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));
     }
 }
