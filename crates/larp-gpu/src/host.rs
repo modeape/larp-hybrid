@@ -17515,7 +17515,10 @@ impl Host {
                     (false, true) => crate::slfg::Scene::Whole,
                     (false, false) => crate::slfg::Scene::Readable,
                 };
-                crate::slfg::draw_hudless(self, list, [width, height], format, texture, format, scene, copy);
+                // In the swap chain's own format, as the back buffer it is
+                // compared with: the picture's here, but not where the back
+                // buffer is made in another format (an HDR10 one of ours).
+                crate::slfg::draw_hudless(self, list, [width, height], p.format, texture, format, scene, copy);
             }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
