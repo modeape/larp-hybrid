@@ -31,7 +31,7 @@ Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-
 
 Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 
-**Release policy:** Patch releases (`v1.1.x`) stay **Cache: NONE** whenever possible; shader-translator upgrades are batched together into major milestones (such as `v1.2.0`) so users only recompile once.
+**Release policy (from v1.3.0):** shader changes are no longer held back for "Cache: NONE" / "Cache: FULL" windows. Since v1.3.0 the shader cache key is scoped: each translated program is keyed only by the translator code it actually runs, so an update re-translates only what it changed. Shader PRs merge to `main` as they are ready, and every release's notes say roughly how many programs re-translate and how many pipelines rebuild on the first start. A minor version (`v1.X.0`) is used for changes that touch every pipeline (the root signature, static samplers) or the cache format. Every release still goes out as a pre-release first, is checked with the `larp translate --jobs 8` benchmark (no slowdown), and gets about a day of testing before it is marked Latest.
 
 ## Shader/pipeline cache label (in every release's notes)
 
@@ -48,6 +48,8 @@ The label is per file when a release ships different builds (e.g. the NVIDIA zip
   - **NONE**: no runtime shader/pipeline code or cache-key inputs changed — including non-translator edits, runtime-only GPU/HLE/input changes, tests, a package version bump (not in the translator key since #3099), or edits strictly inside `larp_shader::aux_sources()` (`buffer_tests.rs`, `host.rs`, `validator.rs`, and `emit/rect.rs` when `rect_list_gs`'s emitted DXIL is unchanged).
   - **PARTIAL**: changes are confined to scoped subsystems (`larp_shader::scoped_sources()`), per-hash data tables (`emit/by_hash/*.rs`, `emit/sites/table.rs`), `emit/rect.rs` when `rect_list_gs`'s emitted DXIL changes (invalidating only rectangle-list PSO blobs while `cache\shaders\` stays valid), `shaders/replace/`, `shader_replace.rs`, or localized `pipeline/` / `descriptor/` changes that do not alter `shader_cache::build()` or every pipeline's blob key.
   - **FULL**: core translator/optimizer sources in `larp_shader::sources()`, `crates/larp-gpu/src/shader_cache.rs`, descriptor view-heap limits (`view_heap_limit()` / `view_title_limit()` in `crates/larp-gpu/src/descriptor/host.rs`), or global pipeline root-signature/state hashing affecting all `blobs-*` keys changed.
+
+Re-translating is not the same as rebuilding pipelines: a pipeline is only rebuilt when its translated DXIL or its blob name changes (root signature, static sampler places, a blob-name generation). Compare the release's DXIL with the previous tag's (`larp translate --jobs 1` with `LARP_EMIT_DUMP=<dir>`) and say how many pipelines rebuild; "0" when the DXIL is byte-identical and blob names are unchanged.
 
 ## Verifying a download
 

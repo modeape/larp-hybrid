@@ -4199,6 +4199,17 @@ mod tests {
     }
 
     #[test]
+    fn example_controls_ini_leaves_the_variables_their_options() {
+        // A line in controls.ini wins over its variable (`store`), and the
+        // Keyboard + Mouse launchers set LARP_KEYBOARD_DRIVING=1 and
+        // LARP_VEHICLE_AUTO_CENTER=0: a copy of the example must not undo them.
+        let example = parse_ini_text(include_str!("../../../../../docs/controls.example.ini"));
+        for key in ["sensitivity", "mouse_sensitivity", "invert_y", "wheel_invert", "vehicle_auto_center", "keyboard_driving"] {
+            assert_eq!(example.get(key), None, "{key}");
+        }
+    }
+
+    #[test]
     fn melee_alias_and_mouse_button_trigger_binds() {
         assert_eq!(parse_vk("Mouse1"), Some(0x01));
         assert_eq!(parse_vk("LMB"), Some(0x01));

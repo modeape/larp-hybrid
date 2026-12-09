@@ -24,7 +24,6 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
@@ -76,6 +75,12 @@ pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<
 
 fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
+}
+
+/// The path variable `name` as [`Config::load`] reads it ([`env_path_value`]):
+/// `None` when unset, or empty once its spaces and quotes are gone.
+pub fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).and_then(|v| env_path_value(&v))
 }
 
 /// An environment value as a path: surrounding spaces and quotes go, as cmd

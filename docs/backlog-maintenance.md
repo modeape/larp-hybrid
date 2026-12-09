@@ -1,11 +1,24 @@
-# Maintaining the backlog issues (`#2714` and `#2704`)
+# Maintaining the backlog issues (`#2714`, `#2704` and the PR catalog)
 
-There are two backlog issues on larpcity/larp:
+There are three backlog issues on larpcity/larp:
 
 - **Issue 2714, "Backlog: open issues grouped into fixes (start here)".** It lists every open issue exactly once. Each issue is in a cluster under Fix next (with what to fix and where), under In flight (it has an open PR), under Waiting on reporter, or under Not bugs.
 - **Issue 2704, "Backlog: review the rebased PRs, then rebase the stale ones".** Section 1 lists the rebased `Supersedes` PRs, which need review first. Section 2 lists stale PRs that need a rebase, a redesign, or nothing because they're already on `main`.
+- **Issue 4765, "Backlog: open PRs grouped by area (check here before opening a PR)"**, with overflow in issue 4766, "PR catalog (part 2)". See [The PR catalog](#the-pr-catalog-issues-4765-and-4766) below.
 
-This page is the single set of rules for both issues. Their descriptions point here instead of restating the rules. The rules apply to people and to agents (Claude Code, Codex, Copilot, Cursor or any bot posting for someone), on top of [AGENTS.md](../AGENTS.md).
+This page is the single set of rules for these issues. Their descriptions point here instead of restating the rules. The rules apply to people and to agents (Claude Code, Codex, Copilot, Cursor or any bot posting for someone), on top of [AGENTS.md](../AGENTS.md).
+
+## The PR catalog (issues 4765 and 4766)
+
+The catalog lists every open PR once, grouped by area, with overlap groups for PRs that address the same problem. Issue 4766 holds what doesn't fit in issue 4765. Check your area there before opening a PR (AGENTS.md section 3).
+
+Comments on the catalog are list fixes only, one line each:
+
+- `List fix: #<n> is in <area>`
+- `List fix: #<n> merged`
+- `List fix: #<n> overlaps #<m>`
+
+The backlog maintainers keep the catalog current and run a full check against the open PR list nightly.
 
 ## Who may post what
 

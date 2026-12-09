@@ -196,13 +196,29 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
+/// The actuator gain's range in dB, for the variable and the F10 row alike.
+const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
+
+/// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
+/// for NaN or an infinity.
+fn linear_gain(db: f32) -> Option<f32> {
+    db.is_finite().then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
+}
+
+/// The start gain from `LARP_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`]
+/// when it is unset or not a number, and clamped like the F10 row, so a
+/// value such as `40` cannot turn every effect into a clipped full-strength
+/// buzz.
+fn gain_from_text(text: Option<&str>) -> f32 {
+    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
+    if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
+        tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
+    }
+    db.and_then(linear_gain).unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
+}
+
 fn gain_from_env() -> f32 {
-    let db = std::env::var("LARP_HAPTICS_GAIN_DB")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|db| db.is_finite())
-        .unwrap_or(DEFAULT_GAIN_DB);
-    10f32.powf(db / 20.0)
+    gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -355,11 +371,9 @@ pub(super) fn on_playstation_connected() {
 
 /// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
 pub(super) fn set_gain_db(db: f32) {
-    if !db.is_finite() {
-        return;
+    if let Some(linear) = linear_gain(db) {
+        GAIN.store(linear.to_bits(), Ordering::Relaxed);
     }
-    let linear = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
-    GAIN.store(linear.to_bits(), Ordering::Relaxed);
 }
 
 /// Whether the PadHaptics mixer hook is installed (so live toggling is available).
@@ -942,5 +956,18 @@ mod tests {
         set_gain_db(f32::NAN);
         set_gain_db(f32::INFINITY);
         assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_start_gain_is_clamped_like_the_live_one() {
+        let db = |db: f32| 10f32.powf(db / 20.0);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(gain_from_text(Some("40")), db(24.0)));
+        assert!(close(gain_from_text(Some("-100")), db(-24.0)));
+        assert!(close(gain_from_text(Some(" 8 ")), db(8.0)));
+        assert!(close(gain_from_text(Some("0")), 1.0));
+        for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
+            assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
+        }
     }
 }

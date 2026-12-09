@@ -648,5 +648,62 @@ class AnalyzeTests(unittest.TestCase):
                 support.validate(report, schema)
 
 
+    def test_complete_summary_does_not_iterate_frame_intervals(self):
+        class NoIterList(list):
+            def __iter__(self):
+                raise AssertionError("complete summary must not scan frame intervals")
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": 35.0,
+            "frames_over_250ms": 0,
+            "frames_over_500ms": 0,
+            "frames_over_1000ms": 0,
+        }
+        metrics = analyze.compute_metrics(summary, NoIterList([16.7]))
+        self.assertEqual(metrics["fps"], 60.0)
+        self.assertEqual(metrics["p95_ms"], 18.0)
+        self.assertEqual(metrics["max_ms"], 35.0)
+
+    def test_missing_hitch_counts_do_not_require_sorting(self):
+        from unittest import mock
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": 600.0,
+            "frames_over_250ms": None,
+            "frames_over_500ms": None,
+            "frames_over_1000ms": None,
+        }
+        with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
+            metrics = analyze.compute_metrics(summary, [16.7, 250.1, 600.0])
+        self.assertEqual(metrics["frames_over_250ms"], 2)
+        self.assertEqual(metrics["frames_over_500ms"], 1)
+        self.assertEqual(metrics["frames_over_1000ms"], 0)
+
+    def test_missing_max_does_not_require_sorting_when_percentiles_exist(self):
+        from unittest import mock
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": None,
+            "frames_over_250ms": 0,
+            "frames_over_500ms": 0,
+            "frames_over_1000ms": 0,
+        }
+        with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
+            metrics = analyze.compute_metrics(summary, [33.0, 16.0, 50.0])
+        self.assertEqual(metrics["max_ms"], 50.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,10 +13,11 @@
 <!-- For bug fixes: what exact code path, D3D12/Vulkan spec rule, or driver behavior caused the bug? -->
 
 ## Shader / Pipeline Cache Impact
-<!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, or blob keys (eligible for the active `Cache: NONE` milestone)
-- [ ] **PARTIAL** — changes specific shaders or replacement shaders only
-- [ ] **FULL** — changes shader translation or cache layout globally (batched into the active `Cache: FULL` milestone)
+<!-- Check ONE. Shader PRs no longer wait for a cache window: this goes into the release notes (see docs/releases.md). -->
+- [ ] **NONE**: changes nothing in the shader cache key (tests, comments, docs and version bumps are not part of it)
+- [ ] **PARTIAL**: changes a scoped translator module, a rule by hash or a replacement shader. Programs that re-translate: *(e.g. 12 of 1,110)*
+- [ ] **FULL re-translate**: changes a core translator file (`larp_shader::sources()`), `crates/larp-gpu/src/shader_cache.rs` or a translator switch default
+- **Pipelines that rebuild:** *(0 if the DXIL is byte-identical and blob names are unchanged; otherwise roughly how many, and why: DXIL change, root signature, static samplers, blob-name generation)*
 
 ## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
 <!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->

@@ -418,15 +418,35 @@ def compute_metrics(summary: dict, intervals: list[float]) -> dict:
         "busy_threads": _vram_value(summary.get("busy_threads")),
     }
     if intervals:
-        ordered = sorted(intervals)
-        for key, p in (("median_ms", 50.0), ("p95_ms", 95.0), ("p99_ms", 99.0)):
-            if metrics[key] is None:
-                metrics[key] = round(_percentile(ordered, p), 3)
+        # The measurement summary normally already contains these values.
+        # Sorting a large interval list just to discard the result adds O(n log n)
+        # work and a full temporary list to the report step.
+        percentile_keys = ("median_ms", "p95_ms", "p99_ms")
+        ordered = sorted(intervals) if any(metrics[key] is None for key in percentile_keys) else None
+        if ordered is not None:
+            for key, p in (("median_ms", 50.0), ("p95_ms", 95.0), ("p99_ms", 99.0)):
+                if metrics[key] is None:
+                    metrics[key] = round(_percentile(ordered, p), 3)
         if metrics["max_ms"] is None:
-            metrics["max_ms"] = round(ordered[-1], 3)
-        for threshold, key in ((250, "frames_over_250ms"), (500, "frames_over_500ms"), (1000, "frames_over_1000ms")):
-            if metrics[key] is None:
-                metrics[key] = sum(1 for value in ordered if value > threshold)
+            maximum = ordered[-1] if ordered is not None else max(intervals)
+            metrics["max_ms"] = round(maximum, 3)
+
+        missing_thresholds = [
+            (threshold, key)
+            for threshold, key in (
+                (250, "frames_over_250ms"),
+                (500, "frames_over_500ms"),
+                (1000, "frames_over_1000ms"),
+            )
+            if metrics[key] is None
+        ]
+        if missing_thresholds:
+            counts = {key: 0 for _, key in missing_thresholds}
+            for value in intervals:
+                for threshold, key in missing_thresholds:
+                    if value > threshold:
+                        counts[key] += 1
+            metrics.update(counts)
         if metrics["fps"] is None:
             metrics["fps"] = round(1000.0 * len(intervals) / sum(intervals), 2)
     return metrics
