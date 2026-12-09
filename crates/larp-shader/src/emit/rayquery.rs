@@ -5,7 +5,7 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; max(t min, 0) <= t max):
+//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
@@ -67,11 +67,17 @@ pub(super) struct OpenQuery {
     ray: [V; 8],
 }
 
+thread_local! {
+    #[cfg(test)]
+    pub(in crate::emit) static SYNTHETIC_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
-        let (handle, view_slot) = sites::lookup(s.site).ok_or("a ray-query site not in the table")?;
-        let site = handle.view();
+        #[cfg(test)]
+        SYNTHETIC_HITS.set(SYNTHETIC_HITS.get() + 1);
+        let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
         match s.kind {
             Kind::Init => {
                 let zero = self.s.m.i32(0);
@@ -82,14 +88,14 @@ impl<'a> Lower<'a> {
             }
             Kind::Query => {
                 let guard = self.guard(b, i)?;
-                let q = self.ray_query(inst, view_slot, site, guard)?;
+                let q = self.ray_query(inst, s, site, guard)?;
                 for &(reg, meaning) in site.outputs {
                     let v = self.output(inst, reg, meaning, q.hit, q.t)?;
                     self.write_placed(inst, Reg::V(reg), v, guard);
                 }
                 Ok(())
             }
-            Kind::Trace => self.ray_trace(inst, b, i, s, view_slot, site),
+            Kind::Trace => self.ray_trace(inst, b, i, s, site),
             Kind::Proceed => self.ray_proceed(inst, s),
             Kind::Candidate => self.ray_candidate(inst, b, i, s, site),
             Kind::Commit => self.ray_commit(inst, b, i, s, site),
@@ -117,14 +123,14 @@ impl<'a> Lower<'a> {
 
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
-    fn ray_query(&mut self, inst: &Inst, view_slot: u32, site: sites::SiteView<'_>, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, view_slot, site)?;
+    fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
+        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
+        let valid = self.ray_valid(tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -162,8 +168,8 @@ impl<'a> Lower<'a> {
     }
 
     /// The structure site `s` traces against and its ray, as `inst` (at E) reads them.
-    fn site_ray(&mut self, inst: &Inst, view_slot: u32, site: sites::SiteView<'_>) -> Result<Ray, Why> {
-        let k = view_slot;
+    fn site_ray(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site) -> Result<Ray, Why> {
+        let k = sites::view_slot(s.site).ok_or("a ray-query site not in the table")?;
         if k >= u32::from(RTAS_VIEWS) {
             return Err("more structure views in a program than structure slots");
         }
@@ -183,10 +189,6 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread t min register")?;
                 self.i32_of(v)?
             }
-            Tmin::SReg { reg, .. } => {
-                let v = inst.read(Reg::S(reg)).ok_or("an unread t min scalar register")?;
-                self.i32_of(v)?
-            }
         };
         bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
@@ -201,21 +203,15 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
-    /// `tmin` clamped to `>= 0.0` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
+    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
         let c = self.cur;
-        let tmin_ord = self.s.m.cmp(c, pred::ORD, tmin, tmin);
-        let zero_f = self.s.m.f32(0);
-        let clamped_tmin =
-            self.s.op(c, "binary.f32", Attr::ReadNone, self.s.t.f32, 35, &[tmin, zero_f]);
-        let in_order = self.s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
-        let mut valid = self.s.m.bin(c, Bin::And, tmin_ord, in_order);
+        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
-        (valid, clamped_tmin)
+        valid
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -239,16 +235,14 @@ impl<'a> Lower<'a> {
 
     /// A site with a candidate body, at E: allocates its query and traces the ray in the
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
-    fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, view_slot: u32, site: sites::SiteView<'_>) -> Result<(), Why> {
+    fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, mut ray } =
-            self.site_ray(inst, view_slot, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
-        ray[6] = self.as_int(tmin);
+        let valid = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -344,7 +338,7 @@ impl<'a> Lower<'a> {
     }
 
     /// At P', under the guard: the candidate registers and the candidate's field registers.
-    fn ray_candidate(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: sites::SiteView<'_>) -> Result<(), Why> {
+    fn ray_candidate(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
         let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
@@ -389,7 +383,7 @@ impl<'a> Lower<'a> {
 
     /// At J: `CommitNonOpaqueTriangleHit` where the decision register holds the commit
     /// value, under J's guard; diagnostics builds count the commits.
-    fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: sites::SiteView<'_>) -> Result<(), Why> {
+    fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
         let void = self.s.t.void;
@@ -421,7 +415,7 @@ impl<'a> Lower<'a> {
     /// At X', under the guard: the outputs and the committed field registers from the
     /// committed hit, in lanes that traced; a miss elsewhere. Diagnostics builds count the
     /// hits and keep samples of them.
-    fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: sites::SiteView<'_>) -> Result<(), Why> {
+    fn ray_committed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let (rq, traced, ray) = self.open_query(s)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let guard = self.guard(b, i)?;

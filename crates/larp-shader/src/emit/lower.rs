@@ -26,7 +26,7 @@ use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 pub(super) mod intersect;
 /// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
 #[path = "rayquery.rs"]
-mod rayquery;
+pub(super) mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;

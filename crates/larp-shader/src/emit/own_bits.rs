@@ -740,9 +740,16 @@ impl Ctx<'_> {
     }
 }
 
+thread_local! {
+    #[cfg(test)]
+    pub(super) static FIND_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The wave ORs of `p` that only steer a loop over each lane's own bits (see the module
 /// notes).
 pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
+    #[cfg(test)]
+    FIND_HITS.set(FIND_HITS.get() + 1);
     let mut out = OwnBits::default();
     let mut ctx: Option<Ctx> = None;
     for b in 0..p.blocks.len() {
@@ -771,4 +778,16 @@ pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OwnBits;
+
+    #[test]
+    fn own_bits_default_inert() {
+        let def = OwnBits::default();
+        assert!(def.totals.is_empty());
+        assert!(def.alike.is_empty());
+    }
 }

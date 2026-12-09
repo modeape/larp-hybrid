@@ -2895,4 +2895,59 @@ mod gpu {
         }
         assert!(ran > 0, "expected at least one D3D12 backend (hardware or WARP)");
     }
+
+    #[test]
+    fn scoped_reachability_witness() {
+        let plain: Vec<u32> = Vec::new();
+        let skip32 = per_lane_skip();
+        let skip64 = per_lane_skip64();
+        // `v_mbcnt_lo_u32_b32 v1, -1, 0`: crosses 32-lane halves so wave64>32 on a
+        // wave32 host enters split-wave lowering and calls `own_bits::find`.
+        let cross_half = [0xD765_0001u32, 193 | (128 << 9)];
+        let mut saw_own_positive = false;
+        for wave64 in [false, true] {
+            let skip = if wave64 { &skip64 } else { &skip32 };
+            let bodies: [(&str, &[u32]); 3] = [
+                ("plain", &plain),
+                ("per_lane_skip", skip),
+                ("cross_half", &cross_half),
+            ];
+            for threads in [32u32, 64, 128] {
+                for host_wave32 in [false, true] {
+                    for (label, body) in bodies {
+                        super::super::own_bits::FIND_HITS.set(0);
+                        super::super::alike::FIND_HITS.set(0);
+                        lower::rayquery::SYNTHETIC_HITS.set(0);
+                        let was = lower::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
+                        let _ = build_cs_with(body, false, [threads, 1, 1], wave64, true);
+                        lower::TEST_HOST_WAVE.set(was);
+
+                        let program = NativeProgram {
+                            stage: HwStage::Cs,
+                            wave64,
+                            vgprs: 8,
+                            layout: Vec::new(),
+                            used: Vec::new(),
+                            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [threads, 1, 1] }),
+                            code: Vec::new(),
+                        };
+                        let gate13 = super::super::by_hash::tag13_gate(&program, host_wave32);
+                        let own_hits = super::super::own_bits::FIND_HITS.get();
+                        let alike_hits = super::super::alike::FIND_HITS.get();
+                        let syn_hits = lower::rayquery::SYNTHETIC_HITS.get();
+                        assert!(
+                            own_hits == 0 || gate13,
+                            "own_bits ran without tag 13 gate ({label}, wave64={wave64}, threads={threads}, host32={host_wave32})"
+                        );
+                        if own_hits > 0 {
+                            saw_own_positive = true;
+                        }
+                        assert_eq!(alike_hits, 0, "alike ran for unlisted shader");
+                        assert_eq!(syn_hits, 0, "synthetic ran for unlisted shader");
+                    }
+                }
+            }
+        }
+        assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
+    }
 }

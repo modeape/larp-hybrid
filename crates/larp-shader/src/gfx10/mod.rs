@@ -65,6 +65,63 @@ impl Instruction {
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
+    walk_code(code, |_, _| false)
+}
+
+/// Optional translation subsystems triggered by a program's GFX10 machine code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodeFeatures {
+    pub bvh: bool,
+    pub perm_or_indexed_vgpr: bool,
+    pub backward_branch: bool,
+}
+
+impl CodeFeatures {
+    pub const ALL: Self = Self {
+        bvh: true,
+        perm_or_indexed_vgpr: true,
+        backward_branch: true,
+    };
+
+    fn is_all(self) -> bool {
+        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch
+    }
+}
+
+/// Conservative, fail-closed feature scan of GFX10 machine code for
+/// `emit::rules_for` cache-key scoping: on any decode or bounds error, returns
+/// [`CodeFeatures::ALL`].
+pub fn scan_features(code: &[u8]) -> CodeFeatures {
+    let mut features = CodeFeatures::default();
+    let res = walk_code(code, |inst, flow| {
+        let name = inst.name();
+        if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
+            features.bvh = true;
+        }
+        if name.is_some_and(|n| n == "v_perm_b32" || n.starts_with("v_movrel")) {
+            features.perm_or_indexed_vgpr = true;
+        }
+        // Treat `s_setpc_b64` conservatively: worklist walk order can visit `s_setpc_b64`
+        // before its preceding `s_getpc_b64`+add run, whereas `ir::build` resolves `far_jump`
+        // over the full sorted decode list and can turn it into a backward loop edge.
+        if name == Some("s_setpc_b64")
+            || matches!(flow, Flow::Jump(target) | Flow::Branch(target) if target <= inst.offset)
+        {
+            features.backward_branch = true;
+        }
+        features.is_all()
+    });
+    if res.is_err() {
+        CodeFeatures::ALL
+    } else {
+        features
+    }
+}
+
+fn walk_code(
+    code: &[u8],
+    mut stop: impl FnMut(&Instruction, Flow) -> bool,
+) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
@@ -82,6 +139,9 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
                     .rev()
                     .find_map(|idx| (slot[idx] != u32::MAX).then(|| &list[slot[idx] as usize]))
             })?;
+            if stop(&inst, flow) {
+                return Ok(list);
+            }
             slot[offset / 4] = list.len() as u32;
             list.push(inst);
             match flow {
@@ -463,6 +523,76 @@ mod tests {
         assert_eq!(list[0].name(), Some("s_cbranch_scc1"));
         assert_eq!(list[2].name(), Some("s_endpgm"));
         assert_eq!(list[4].name(), Some("s_endpgm"));
+    }
+
+    #[test]
+    fn scan_features_detects_bvh_perm_movrel_and_backward_branch_fail_closed() {
+        let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+
+        // Plain forward branch + VALU + s_endpgm: no optional feature flags.
+        let plain = to_bytes(&[0xBF85_0002, 0x0600_0200, 0xBF81_0000, 0x0E00_0200, 0xBF81_0000]);
+        assert_eq!(scan_features(&plain), CodeFeatures::default());
+
+        // Backward s_branch (offset 4 -> offset 0: delta = -8 bytes = -2 dwords = 0xFFFE).
+        let back_br = to_bytes(&[0x0600_0200, 0xBF82_FFFE, 0xBF81_0000]);
+        assert_eq!(
+            scan_features(&back_br),
+            CodeFeatures { backward_branch: true, ..CodeFeatures::default() }
+        );
+
+        // v_perm_b32 (VOP3 op 0x344 => 0xD400_0000 | (0x344 << 16)) + s_endpgm.
+        let perm = to_bytes(&[0xD400_0000 | (0x344 << 16), 0x0402_0000, 0xBF81_0000]);
+        assert_eq!(
+            scan_features(&perm),
+            CodeFeatures { perm_or_indexed_vgpr: true, ..CodeFeatures::default() }
+        );
+
+        // v_movrels_b32 (VOP1 op 0x43, src0=v0 => 0x7E00_8700) + s_endpgm.
+        let movrel = to_bytes(&[0x7E00_0000 | (0x43 << 9) | 256, 0xBF81_0000]);
+        assert_eq!(
+            scan_features(&movrel),
+            CodeFeatures { perm_or_indexed_vgpr: true, ..CodeFeatures::default() }
+        );
+
+        // image_bvh64_intersect_ray (MIMG op 0xE7 => bit 7 in bit 0, VADDR=1 dword0.. + dword1) + s_endpgm.
+        let bvh = to_bytes(&[0xF000_0000 | (0x67u32 << 18) | 1, 0x0000_0000, 0xBF81_0000]);
+        assert_eq!(
+            scan_features(&bvh),
+            CodeFeatures { bvh: true, ..CodeFeatures::default() }
+        );
+
+        // Forward-visited s_setpc_b64 whose far_jump resolves backward only after sorting:
+        // 0x00: s_cbranch_scc0 +1 (-> 0x08, fallthrough 0x04 walked first)
+        // 0x04: s_branch +3 (-> 0x14)
+        // 0x08: s_getpc_b64 s[2:3]
+        // 0x0c: s_add_u32 s2, s2, -8 (2 dwords; target = 0x08 + 4 - 8 = 0x04)
+        // 0x14: s_setpc_b64 s[2:3]
+        let far_jump_back = to_bytes(&[
+            0xBF84_0001,
+            0xBF82_0003,
+            0xBE80_0000 | (2 << 16) | (0x1F << 8),
+            0x8000_0000 | (2 << 16) | (0xFF << 8) | 2,
+            (-8i32) as u32,
+            0xBE80_0000 | (0x20 << 8) | 2,
+        ]);
+        assert!(decode(&far_jump_back).is_ok());
+        assert_eq!(
+            scan_features(&far_jump_back),
+            CodeFeatures { backward_branch: true, ..CodeFeatures::default() }
+        );
+
+        // Fail-closed on empty, unaligned, truncated, or overlapping-instruction code.
+        assert_eq!(scan_features(&[]), CodeFeatures::ALL);
+        assert_eq!(scan_features(&[0, 1, 2]), CodeFeatures::ALL);
+        assert_eq!(scan_features(&to_bytes(&[0xF000_0000 | (0x67u32 << 18) | 1])), CodeFeatures::ALL);
+        let overlap = to_bytes(&[
+            0xBF84_0001,
+            0x8000_0000 | (2 << 16) | (0xFF << 8) | 2,
+            0xBF81_0000,
+            0xBF81_0000,
+        ]);
+        assert!(decode(&overlap).is_err());
+        assert_eq!(scan_features(&overlap), CodeFeatures::ALL);
     }
 
     #[test]

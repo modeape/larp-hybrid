@@ -254,10 +254,17 @@ impl Alike {
     }
 }
 
+thread_local! {
+    #[cfg(test)]
+    pub(super) static FIND_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The analysis of `p` as `st` structures it. `own_reads`: `v_readfirstlane` results that are
 /// the lane's own value by another rule (a waterfall loop's descriptor dwords), which differ
 /// from lane to lane. `None` with an indirect exit.
 pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<Alike> {
+    #[cfg(test)]
+    FIND_HITS.set(FIND_HITS.get() + 1);
     let n = p.blocks.len();
     let regions = super::lower::branch_regions(st, true)?;
     let order = crate::ir::reverse_postorder(&p.blocks);

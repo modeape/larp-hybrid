@@ -141,181 +141,118 @@ impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        timed(&self.translated, || {
-            let save_dir = std::env::var_os("LARP_SHADER_SAVE").map(std::path::PathBuf::from);
-            self.translate_saving(save_dir.as_deref())
-        })
-    }
-
-    fn translate_saving(&self, save_dir: Option<&std::path::Path>) -> Option<Translated> {
-        let has_replacement = crate::shader_replace::has_replacement(&self.hash, self.stage);
-        let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-        let initial = translate(&self.container, false, has_replacement);
-        drop(zone);
-
-        let mut pre_replace_dxil = None;
-        let done = match initial {
-            Ok(mut t) => {
-                if has_replacement && save_dir.is_some() {
-                    pre_replace_dxil = Some(t.host.dxil.clone());
-                }
-                let applied =
-                    crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
-                t.replaced = applied.is_some();
-                if has_replacement && applied.is_none() {
-                    let _zone =
-                        larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                    if let Ok(retranslated) = translate(&self.container, false, false) {
-                        tracing::debug!(
-                            stage = self.stage,
-                            hash = %self.hash,
-                            "shader: retranslated with RT site auto-discovery after replacement was not applied"
-                        );
-                        t = retranslated;
-                    }
-                }
-                Ok(t)
-            }
-            Err(e) => {
+        timed(
+            &self.translated,
+            || {
+                let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+                let mut done = translate(&self.container, false);
+                drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
-                let replaced_without =
-                    if let Some(mut t) = untranslated(&self.container, &self.hash, self.stage) {
-                        without = true;
-                        let applied =
-                            crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
-                        t.replaced = applied.is_some();
-                        t.replaced.then_some(t)
-                    } else {
-                        None
-                    };
-                if let Some(t) = replaced_without {
+                if let Err(e) = &done
+                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                {
                     tracing::debug!(
                         stage = self.stage,
                         hash = %self.hash,
                         error = %e,
                         "shader: does not translate, its replacement is used without a translation"
                     );
-                    Ok(t)
-                } else {
-                    let fallback = if has_replacement {
-                        let _zone = larp_tracy::zone!(
-                            "shader translation",
-                            "{} {}",
-                            self.stage,
-                            self.hash
-                        );
-                        match translate(&self.container, false, false) {
-                            Ok(retranslated) => {
-                                tracing::debug!(
-                                    stage = self.stage,
-                                    hash = %self.hash,
-                                    suppressed_error = %e,
-                                    "shader: translated with RT site auto-discovery after replacement was not applied"
-                                );
-                                Ok(retranslated)
-                            }
-                            Err(retry_err) => Err(retry_err),
+                    done = Ok(t);
+                    without = true;
+                }
+                // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+                // translated (`.dxil`), by the hash crash reports name it with
+                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                    let dir = std::path::PathBuf::from(dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let stem = format!("{}.{}", self.hash, self.stage);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    if let Ok(t) = &done {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    }
+                }
+                // Our own code for the program in place of the translation's, its bindings the
+                // translation's (`shader_replace`); after the save, which keeps the translator's
+                // output.
+                match &mut done {
+                    Ok(t) => {
+                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        t.replaced = applied.is_some();
+                        if without && applied.is_none() {
+                            done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
-                    } else {
-                        Err(e)
-                    };
-                    match fallback {
-                        Ok(t) => Ok(t),
-                        Err(_) if without => Err(
-                            "it does not translate, and its replacement was refused".to_owned(),
-                        ),
-                        Err(err) => {
-                            crate::shader_replace::untranslated(&self.hash, self.stage);
-                            Err(err)
+                    }
+                    Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
+                }
+                if let Ok(t) = &done {
+                    crate::halves::translated(&self.hash, self.stage, &t.host);
+                    #[cfg(feature = "diagnostics")]
+                    if let [made, left] = t.host.lds_meetings
+                        && made + left > 0
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        LDS_MEETINGS[0].fetch_add(1, Relaxed);
+                        LDS_MEETINGS[1].fetch_add(u64::from(made), Relaxed);
+                        LDS_MEETINGS[2].fetch_add(u64::from(left), Relaxed);
+                        tracing::debug!(
+                            hash = %self.hash,
+                            made,
+                            left,
+                            "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
+                             since they met"
+                        );
+                    }
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                match &done {
+                    Ok(t) => tracing::trace!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        user_data = t.host.user_data.len(),
+                        samplers = t.host.samplers.len(),
+                        "shader: translated"
+                    ),
+                    Err(e) => tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: does not translate, its pipelines' draws are dropped"
+                    ),
+                }
+                if let Some(e) = larp_shader::emit::live_quads_fell_back() {
+                    tracing::debug!(
+                        hash = %self.hash,
+                        error = %e,
+                        "killed lanes: leave at the kill in this program, which does not translate with them going on \
+                         with their quad"
+                    );
+                }
+                #[cfg(feature = "diagnostics")]
+                if done.is_ok() && self.stage == "pixel" {
+                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    if kills > 0 {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        LIVE_QUADS[0].fetch_add(1, Relaxed);
+                        LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
+                        tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if done.is_ok() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                        if n > 0 {
+                            LANE_READS[2 * k].fetch_add(1, Relaxed);
+                            LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
                         }
                     }
                 }
-            }
-        };
-
-        // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-        // translated (`.dxil`), by the hash crash reports name it with; keeps the translator's
-        // output rather than a replacement's code.
-        if let Some(dir) = save_dir {
-            let _ = std::fs::create_dir_all(dir);
-            let stem = format!("{}.{}", self.hash, self.stage);
-            let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-            let dxil = match &done {
-                Ok(t) if !t.replaced => Some(t.host.dxil.as_slice()),
-                Ok(_) => pre_replace_dxil.as_deref(),
-                Err(_) => None,
-            };
-            if let Some(dxil) = dxil {
-                let _ = std::fs::write(dir.join(format!("{stem}.dxil")), dxil);
-            }
-        }
-        if let Ok(t) = &done {
-            crate::halves::translated(&self.hash, self.stage, &t.host);
-            #[cfg(feature = "diagnostics")]
-            if let [made, left] = t.host.lds_meetings
-                && made + left > 0
-            {
-                use std::sync::atomic::Ordering::Relaxed;
-                LDS_MEETINGS[0].fetch_add(1, Relaxed);
-                LDS_MEETINGS[1].fetch_add(u64::from(made), Relaxed);
-                LDS_MEETINGS[2].fetch_add(u64::from(left), Relaxed);
-                tracing::debug!(
-                    hash = %self.hash,
-                    made,
-                    left,
-                    "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
-                     since they met"
-                );
-            }
-            KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        match &done {
-            Ok(t) => tracing::trace!(
-                stage = self.stage,
-                hash = %self.hash,
-                user_data = t.host.user_data.len(),
-                samplers = t.host.samplers.len(),
-                "shader: translated"
-            ),
-            Err(e) => tracing::warn!(
-                stage = self.stage,
-                hash = %self.hash,
-                error = %e,
-                "shader: does not translate, its pipelines' draws are dropped"
-            ),
-        }
-        if let Some(e) = larp_shader::emit::live_quads_fell_back() {
-            tracing::debug!(
-                hash = %self.hash,
-                error = %e,
-                "killed lanes: leave at the kill in this program, which does not translate with them going on \
-                 with their quad"
-            );
-        }
-        #[cfg(feature = "diagnostics")]
-        if done.is_ok() && self.stage == "pixel" {
-            let kills = larp_shader::emit::live_quad_kills(&self.container);
-            if kills > 0 {
-                use std::sync::atomic::Ordering::Relaxed;
-                LIVE_QUADS[0].fetch_add(1, Relaxed);
-                LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
-                tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        if done.is_ok() {
-            use std::sync::atomic::Ordering::Relaxed;
-            for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
-                if n > 0 {
-                    LANE_READS[2 * k].fetch_add(1, Relaxed);
-                    LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
-                }
-            }
-        }
-        done.ok()
+                done.ok()
+            },
+        )
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -340,7 +277,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false);
+                let done = translate(&self.container, true);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -461,11 +398,7 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(
-    container: &[u8],
-    quad_masked: bool,
-    without_autodiscover: bool,
-) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -476,8 +409,6 @@ fn translate(
     };
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
-    } else if without_autodiscover {
-        crate::shader_cache::host_shader_without_autodiscover(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
@@ -1333,624 +1264,5 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
-    }
-}
-
-#[cfg(test)]
-mod fallback_tests {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use larp_shader::emit::sites::is_rtas_slot;
-
-    struct ScratchDir(PathBuf);
-
-    impl ScratchDir {
-        fn new(tag: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "larp_pipeline_fallback_{tag}_{}_{n}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("create temp test dir");
-            Self(dir)
-        }
-    }
-
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_u32(bytes: &mut [u8], at: usize, value: u32) {
-        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn write_u64(bytes: &mut [u8], at: usize, value: u64) {
-        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
-    }
-
-    /// Writes a test compute replacement to both `<dir>/<hash>.compute.dxil` and
-    /// `<dir>/heap-2097152/<hash>.compute.dxil` so `shader_replace::pick_heap_variant` resolves it
-    /// regardless of whether an earlier test initialized a Tier-3 2M-view host (`(1 << 21) - 1`).
-    fn write_replacement(dir: &std::path::Path, hash: &str, bytes: &[u8]) {
-        let name = format!("{hash}.compute.dxil");
-        std::fs::write(dir.join(&name), bytes).unwrap();
-        let wide_dir = dir.join("heap-2097152");
-        std::fs::create_dir_all(&wide_dir).unwrap();
-        std::fs::write(wide_dir.join(&name), bytes).unwrap();
-    }
-
-    /// Minimal valid PC DXBC compute container (`DXIL` + `PSV0`). When `undeclared_uav` is
-    /// `Some(reg)`, `PSV0` declares raw UAV `u<reg> space1` so `shader_replace::load` accepts the
-    /// container (`has_replacement == true`) and `shader_replace::apply` refuses it against the
-    /// shader's declared bindings.
-    fn synthetic_replacement_dxil(undeclared_uav: Option<u32>) -> Vec<u8> {
-        let mut dxil = Vec::with_capacity(28);
-        dxil.extend_from_slice(&0x0005_0066_u32.to_le_bytes()); // Compute SM 6.6.
-        dxil.extend_from_slice(&7_u32.to_le_bytes()); // 28 bytes = 7 dwords.
-        dxil.extend_from_slice(b"DXIL");
-        dxil.extend_from_slice(&0x0000_0106_u32.to_le_bytes());
-        dxil.extend_from_slice(&16_u32.to_le_bytes());
-        dxil.extend_from_slice(&4_u32.to_le_bytes());
-        dxil.extend_from_slice(&[0x42, 0x43, 0xC0, 0xDE]);
-
-        let mut psv0 = Vec::new();
-        psv0.extend_from_slice(&0_u32.to_le_bytes()); // Runtime info size.
-        if let Some(reg) = undeclared_uav {
-            psv0.extend_from_slice(&1_u32.to_le_bytes()); // Resource count.
-            psv0.extend_from_slice(&24_u32.to_le_bytes()); // Record stride.
-            for word in [7_u32, 1, reg, reg, 0, 0] {
-                psv0.extend_from_slice(&word.to_le_bytes());
-            }
-        } else {
-            psv0.extend_from_slice(&0_u32.to_le_bytes());
-        }
-
-        let part0_off = 32 + 8;
-        let part1_off = part0_off + 8 + dxil.len();
-        let total = part1_off + 8 + psv0.len();
-        let mut out = vec![0u8; 32];
-        out[..4].copy_from_slice(b"DXBC");
-        write_u32(&mut out, 0x14, 1);
-        write_u32(&mut out, 0x18, total as u32);
-        write_u32(&mut out, 0x1C, 2);
-        out.extend_from_slice(&(part0_off as u32).to_le_bytes());
-        out.extend_from_slice(&(part1_off as u32).to_le_bytes());
-        out.extend_from_slice(b"DXIL");
-        out.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
-        out.extend_from_slice(&dxil);
-        out.extend_from_slice(b"PSV0");
-        out.extend_from_slice(&(psv0.len() as u32).to_le_bytes());
-        out.extend_from_slice(&psv0);
-        debug_assert_eq!(out.len(), total);
-        let digest = larp_shader::emit::container_digest(&out);
-        out[4..20].copy_from_slice(&digest);
-        out
-    }
-
-    /// Packages synthetic RDNA2 compute words into a console `DXBC`/`XDAT`/`XBCH`/`FSSM` container
-    /// with one descriptor-table root parameter (`SRV(t0)` at dword 0, `UAV(u0)` at dword 8).
-    fn pack_compute_container(code: &[u32], wave64: bool) -> Vec<u8> {
-        const COMPUTE_RECORD: usize = 0x68;
-        const STAGE_DATA: usize = COMPUTE_RECORD + 0x54;
-        const ROOT_LAYOUT: usize = STAGE_DATA + 0x34;
-        const USED_TABLE: usize = ROOT_LAYOUT + 20;
-        const CODE: usize = USED_TABLE + 40;
-
-        let mut payload = vec![0u8; CODE];
-        write_u64(&mut payload, 0, 6);
-        for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48] {
-            write_u64(&mut payload, slot, 0xDEAD_BEEF_DEAD_BEEF);
-        }
-        write_u64(&mut payload, 0x60, COMPUTE_RECORD as u64);
-        write_u64(&mut payload, COMPUTE_RECORD, CODE as u64);
-        write_u64(&mut payload, COMPUTE_RECORD + 8, (code.len() * 4) as u64);
-        write_u32(
-            &mut payload,
-            COMPUTE_RECORD + 0x14,
-            if wave64 { 0 } else { 1 << 5 },
-        );
-        write_u64(&mut payload, COMPUTE_RECORD + 0x28, ROOT_LAYOUT as u64);
-        write_u64(&mut payload, COMPUTE_RECORD + 0x30, USED_TABLE as u64);
-        write_u32(&mut payload, COMPUTE_RECORD + 0x38, 1); // 1 layout entry.
-        write_u32(&mut payload, COMPUTE_RECORD + 0x3C, 2); // 2 used entries.
-        write_u32(&mut payload, COMPUTE_RECORD + 0x50, 32); // 32 VGPRs.
-        write_u32(&mut payload, STAGE_DATA + 0x24, 6 << 1); // rsrc2.
-        write_u32(&mut payload, STAGE_DATA + 0x28, 32);
-        write_u32(&mut payload, STAGE_DATA + 0x2C, 1);
-        write_u32(&mut payload, STAGE_DATA + 0x30, 1);
-
-        // Layout[0]: RootType::Table (3), sgprs = 1, user_data = 4, slot = 1.
-        write_u32(&mut payload, ROOT_LAYOUT, 3);
-        write_u32(&mut payload, ROOT_LAYOUT + 8, 1);
-        payload[ROOT_LAYOUT + 16] = 4;
-        payload[ROOT_LAYOUT + 17] = 1;
-
-        // Used[0]: SRV (0) in Table (3) at table dword 0, stride 4, 4 dwords, user_data 4, slot 1.
-        payload[USED_TABLE] = 0;
-        payload[USED_TABLE + 1] = 3;
-        write_u32(&mut payload, USED_TABLE + 12, 4);
-        payload[USED_TABLE + 16] = 4;
-        payload[USED_TABLE + 17] = 4;
-        payload[USED_TABLE + 18] = 1;
-
-        // Used[1]: UAV (3) in Table (3) at table dword 8, stride 4, 4 dwords, user_data 4, slot 1.
-        let uav_at = USED_TABLE + 20;
-        payload[uav_at] = 3;
-        payload[uav_at + 1] = 3;
-        write_u32(&mut payload, uav_at + 4, 8);
-        write_u32(&mut payload, uav_at + 12, 4);
-        payload[uav_at + 16] = 4;
-        payload[uav_at + 17] = 4;
-        payload[uav_at + 18] = 1;
-
-        payload.extend(code.iter().flat_map(|w| w.to_le_bytes()));
-
-        let mut fssm = b"FSSM".to_vec();
-        fssm.extend(0x101_u32.to_le_bytes());
-        fssm.extend((payload.len() as u64).to_le_bytes());
-        fssm.extend(payload);
-        let mut compressed = vec![0; zlib_rs::compress_bound(fssm.len())];
-        let (packed, status) =
-            zlib_rs::compress_slice(&mut compressed, &fssm, Default::default());
-        assert_eq!(status, zlib_rs::ReturnCode::Ok);
-
-        const DXIL_PART: usize = 36;
-        const PART_DATA: usize = DXIL_PART + 8;
-        const XDAT: usize = PART_DATA + 24;
-        const NATIVE_BLOB: usize = XDAT + 24;
-
-        let mut container = vec![0u8; NATIVE_BLOB];
-        container[..4].copy_from_slice(b"DXBC");
-        write_u32(&mut container, 20, 1);
-        write_u32(&mut container, 28, 1);
-        write_u32(&mut container, 32, DXIL_PART as u32);
-        container[DXIL_PART..DXIL_PART + 4].copy_from_slice(b"DXIL");
-        write_u32(&mut container, PART_DATA, 0x50066);
-        container[PART_DATA + 8..PART_DATA + 12].copy_from_slice(b"DXIL");
-        write_u32(&mut container, PART_DATA + 12, 0x106);
-        container[XDAT..XDAT + 4].copy_from_slice(b"XDAT");
-        write_u32(&mut container, XDAT + 4, 1);
-        write_u32(&mut container, XDAT + 8, 0x24);
-        write_u32(&mut container, XDAT + 12, 0x0d);
-        write_u32(&mut container, XDAT + 16, (NATIVE_BLOB - PART_DATA) as u32);
-        write_u32(&mut container, XDAT + 20, (24 + packed.len()) as u32);
-        container.extend(b"XBCH");
-        container.extend(3_u32.to_le_bytes());
-        container.extend((packed.len() as u64).to_le_bytes());
-        container.extend((fssm.len() as u64).to_le_bytes());
-        container.extend_from_slice(packed);
-
-        let size = container.len().next_multiple_of(4);
-        container.resize(size, 0);
-        write_u32(&mut container, 24, size as u32);
-        write_u32(&mut container, DXIL_PART + 4, (size - PART_DATA) as u32);
-        write_u32(&mut container, PART_DATA + 4, ((size - PART_DATA) / 4) as u32);
-        container
-    }
-
-    /// Builds a synthetic RDNA2 RT traversal compute container:
-    /// - When `suppressed_succeeds` is `true`, software-BVH lowering (`without_autodiscover = true`)
-    ///   also succeeds (without `SLOT_RTAS`), while discovery-enabled translation substitutes a
-    ///   host `RayQuery` (`SLOT_RTAS` in `root_srvs`).
-    /// - When `suppressed_succeeds` is `false`, `s19` omits `RETURN_BARYCENTRICS` (`1 << 24`), so
-    ///   suppressed software-BVH lowering fails (`Err`), while discovery-enabled translation
-    ///   replaces the walk with a host `RayQuery` and succeeds (`Ok`).
-    fn synthetic_rt_container(suppressed_succeeds: bool, wave64: bool, mask: u8) -> Vec<u8> {
-        const S_ENDPGM: u32 = 0xBF81_0000;
-        const S_NOP: u32 = 0xBF80_0000;
-        const INLINE_0: u16 = 128;
-        const INLINE_3: u16 = 131;
-        const INLINE_6: u16 = 134;
-        const INLINE_48: u16 = 176;
-        const INLINE_NEG1: u16 = 193;
-        const VCC_LO: u16 = 106;
-        const EXEC_LO: u16 = 126;
-
-        const fn sgpr(n: u8) -> u16 {
-            n as u16
-        }
-        const fn vgpr(n: u8) -> u16 {
-            256 + n as u16
-        }
-        const fn s_mov_b32(dst: u8, src0: u16) -> u32 {
-            0xBE80_0000 | (dst as u32) << 16 | (3 << 8) | src0 as u32
-        }
-        const fn s_mov_b32_lit(dst: u8, lit: u32) -> [u32; 2] {
-            [s_mov_b32(dst, 255), lit]
-        }
-        const fn s_and_b32(dst: u8, src0: u16, src1: u16) -> u32 {
-            0x8000_0000 | (0x0Eu32 << 23) | ((dst as u32) << 16) | ((src1 as u32) << 8) | src0 as u32
-        }
-        const fn s_or_b32(dst: u8, src0: u16, src1: u16) -> u32 {
-            0x8000_0000 | (0x10u32 << 23) | ((dst as u32) << 16) | ((src1 as u32) << 8) | src0 as u32
-        }
-        const fn s_and_saveexec_b32(dst: u8, src0: u16) -> u32 {
-            0xBE80_0000 | (dst as u32) << 16 | (0x3C << 8) | src0 as u32
-        }
-        const fn s_andn2_b32(dst: u8, src0: u16, src1: u16) -> u32 {
-            0x8000_0000 | (0x14u32 << 23) | ((dst as u32) << 16) | ((src1 as u32) << 8) | src0 as u32
-        }
-        const fn s_branch(simm16: i16) -> u32 {
-            0xBF82_0000 | (simm16 as u16 as u32)
-        }
-        const fn s_cbranch_scc1(simm16: i16) -> u32 {
-            0xBF85_0000 | (simm16 as u16 as u32)
-        }
-        const fn s_cbranch_execz(simm16: i16) -> u32 {
-            0xBF88_0000 | (simm16 as u16 as u32)
-        }
-        const fn s_load_dwordx4(dst: u8, base: u8, offset: i32) -> [u32; 2] {
-            [
-                0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | ((base >> 1) as u32),
-                (0x7D << 25) | ((offset as u32) & 0x1F_FFFF),
-            ]
-        }
-        const fn v_mov_b32_e32(vdst: u8, src0: u16) -> u32 {
-            0x7E00_0000 | ((vdst as u32) << 17) | (1 << 9) | src0 as u32
-        }
-        const fn v_rcp_f32(vdst: u8, src0: u16) -> u32 {
-            0x7E00_0000 | ((vdst as u32) << 17) | (0x2A << 9) | src0 as u32
-        }
-        const fn v_mul_legacy_f32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
-            (0x07u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
-        }
-        const fn v_cndmask_b32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
-            (0x01u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
-        }
-        const fn v_and_b32_lit(vdst: u8, vsrc1: u8, lit: u32) -> [u32; 2] {
-            [
-                (0x1Bu32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | 255,
-                lit,
-            ]
-        }
-        const fn v_add_u32(vdst: u8, src0: u16, vsrc1: u8) -> u32 {
-            (0x25u32 << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
-        }
-        const fn v_cmp_u32(op: u8, src0: u16, vsrc1: u8) -> u32 {
-            0x7C00_0000 | ((op as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
-        }
-        const fn v_cmp_f32(op: u8, src0: u16, vsrc1: u8) -> u32 {
-            0x7C00_0000 | ((op as u32) << 17) | ((vsrc1 as u32) << 9) | src0 as u32
-        }
-        const fn global_load_dword(vdst: u8, vaddr: u8, offset: i16) -> [u32; 2] {
-            [
-                0xDC30_8000 | ((offset as u16 & 0xFFF) as u32),
-                ((vdst as u32) << 24) | (0x7D << 16) | vaddr as u32,
-            ]
-        }
-        const fn buffer_store_dword(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
-            [
-                0xE070_2000,
-                0x8000_0000
-                    | (((srsrc >> 2) as u32 & 0x1F) << 16)
-                    | ((vdata as u32) << 8)
-                    | vaddr as u32,
-            ]
-        }
-        const fn image_bvh64_intersect_ray_v10(vdst: u8, srsrc: u8) -> [u32; 5] {
-            [
-                0xF19C_9F07,
-                (((srsrc >> 2) as u32) << 16) | ((vdst as u32) << 8) | 10u32,
-                (14u32 << 24) | (13u32 << 16) | (12u32 << 8) | 11u32,
-                (18u32 << 24) | (17u32 << 16) | (16u32 << 8) | 15u32,
-                (21u32 << 16) | (20u32 << 8) | 19u32,
-            ]
-        }
-
-        let mut words: Vec<u32> = Vec::new();
-        let mut fixups: Vec<(usize, &'static str)> = Vec::new();
-        let mut labels = std::collections::HashMap::<&'static str, usize>::new();
-        let branch = |words: &mut Vec<u32>,
-                      fixups: &mut Vec<(usize, &'static str)>,
-                      op: fn(i16) -> u32,
-                      target: &'static str| {
-            fixups.push((words.len(), target));
-            words.push(op(0));
-        };
-
-        words.push(s_mov_b32(5, INLINE_0));
-        words.extend_from_slice(&s_load_dwordx4(8, 4, 0));
-        words.extend_from_slice(&s_load_dwordx4(12, 4, 0x20));
-        words.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
-        words.push(s_mov_b32(16, INLINE_0));
-        words.extend_from_slice(&s_mov_b32_lit(17, 0x8000_0000));
-        words.push(s_mov_b32(18, INLINE_0));
-        let word3 = if suppressed_succeeds {
-            0x8100_0000
-        } else {
-            0x8000_0000
-        };
-        words.extend_from_slice(&s_mov_b32_lit(19, word3));
-
-        words.push(s_or_b32(0, sgpr(8), INLINE_48));
-        words.push(v_mov_b32_e32(1, sgpr(0)));
-        words.push(v_mov_b32_e32(2, sgpr(9)));
-        words.extend_from_slice(&global_load_dword(5, 1, 0));
-        words.push(v_mov_b32_e32(3, INLINE_0));
-        words.push(v_mov_b32_e32(4, INLINE_3));
-        words.push(v_mov_b32_e32(12, 242)); // tmax = 1.0
-        for r in 13..=21u8 {
-            words.push(v_mov_b32_e32(r, INLINE_0));
-        }
-        words.push(v_mov_b32_e32(18, 242)); // dz = 1.0
-        words.push(v_mov_b32_e32(10, sgpr(8)));
-        words.push(v_mov_b32_e32(11, sgpr(9)));
-        words.push(s_mov_b32(20, EXEC_LO));
-        words.push(s_mov_b32(21, EXEC_LO));
-        branch(&mut words, &mut fixups, s_branch, "E");
-
-        labels.insert("B_back", words.len());
-        words.push(s_and_b32(EXEC_LO as u8, sgpr(0), sgpr(21)));
-        words.push(S_NOP);
-
-        labels.insert("E", words.len());
-        words.push(v_cmp_u32(0xC5, INLINE_0, 4));
-        words.push(v_mov_b32_e32(4, INLINE_0));
-        words.push(s_and_saveexec_b32(22, VCC_LO));
-        branch(&mut words, &mut fixups, s_cbranch_execz, "X");
-        words.push(s_mov_b32(23, EXEC_LO));
-        words.push(s_mov_b32(24, EXEC_LO));
-        branch(&mut words, &mut fixups, s_branch, "H_inner");
-
-        labels.insert("B_inner_back", words.len());
-        words.push(s_and_b32(EXEC_LO as u8, sgpr(0), sgpr(24)));
-        words.push(S_NOP);
-
-        labels.insert("H_inner", words.len());
-        words.push(v_mov_b32_e32(4, INLINE_3));
-        words.push(s_mov_b32(0, EXEC_LO));
-        words.push(v_add_u32(10, vgpr(5), 10));
-        words.extend_from_slice(&image_bvh64_intersect_ray_v10(22, 16));
-        words.push(v_cmp_u32(0xD2, INLINE_6, 5));
-        words.extend_from_slice(&global_load_dword(26, 10, 0));
-        words.extend_from_slice(&v_and_b32_lit(27, 26, u32::from(mask) << 24));
-        words.push(v_cmp_u32(0xD5, INLINE_0, 27));
-        words.push(s_mov_b32(EXEC_LO as u8, sgpr(0)));
-
-        words.push(v_rcp_f32(28, vgpr(23)));
-        words.push(v_mul_legacy_f32(29, vgpr(28), 22));
-        words.push(v_cmp_f32(0x04, 240, 29)); // 0.5 > v29
-        words.push(s_mov_b32(2, VCC_LO));
-        words.push(v_cmp_f32(0x06, vgpr(29), 12)); // v29 >= v12
-        words.push(s_or_b32(VCC_LO as u8, VCC_LO, sgpr(2)));
-        words.push(v_mov_b32_e32(4, INLINE_3));
-        words.push(v_cndmask_b32(3, vgpr(5), 3));
-        words.push(v_cndmask_b32(12, vgpr(29), 12));
-        words.push(v_cmp_u32(0xD5, INLINE_3, 4));
-        words.push(s_andn2_b32(24, sgpr(24), EXEC_LO));
-        branch(&mut words, &mut fixups, s_cbranch_scc1, "B_inner_back");
-
-        words.push(s_mov_b32(EXEC_LO as u8, sgpr(23)));
-        words.push(v_cmp_u32(0xC5, INLINE_0, 4));
-        words.push(0xD501_001B);
-        words.push(0x01A9_8280);
-        words.push(s_mov_b32(EXEC_LO as u8, sgpr(22)));
-        words.push(v_cmp_u32(0xC2, INLINE_NEG1, 27));
-        words.push(s_and_saveexec_b32(0, VCC_LO));
-        words.push(s_andn2_b32(21, sgpr(21), EXEC_LO));
-        branch(&mut words, &mut fixups, s_cbranch_scc1, "B_back");
-
-        labels.insert("X", words.len());
-        words.push(s_mov_b32(EXEC_LO as u8, sgpr(20)));
-        words.push(v_cmp_u32(0xC5, INLINE_0, 3));
-        words.push(v_cndmask_b32(1, INLINE_0, 12));
-        words.extend_from_slice(&buffer_store_dword(1, 0, 12));
-        words.push(S_ENDPGM);
-
-        for (pos, label) in fixups {
-            let target = labels[label] as isize;
-            let disp = (target - (pos as isize + 1)) as i16;
-            words[pos] = (words[pos] & 0xFFFF_0000) | (disp as u16 as u32);
-        }
-        pack_compute_container(&words, wave64)
-    }
-
-    #[test]
-    fn suppressed_ok_with_unapplied_replacement_retries_with_rt_autodiscovery() {
-        let replace_dir = ScratchDir::new("case_a");
-        let save_dir = ScratchDir::new("case_a_save");
-
-        let container_a = synthetic_rt_container(true, false, 0xAA);
-        let suppressed = super::translate(&container_a, false, true)
-            .expect("suppressed software-BVH translation should succeed");
-        assert!(
-            !suppressed.host.root_srvs.iter().copied().any(is_rtas_slot),
-            "suppressed translation must not substitute RTAS"
-        );
-        let discovered = super::translate(&container_a, false, false)
-            .expect("discovery-enabled translation should succeed");
-        assert!(
-            discovered.host.root_srvs.iter().copied().any(is_rtas_slot),
-            "discovery-enabled translation must bind host RTAS"
-        );
-
-        let shader_a = super::shader("compute", &container_a);
-        write_replacement(
-            &replace_dir.0,
-            &shader_a.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-
-        // Control: valid replacement IS applied and keeps auto-discovery suppressed.
-        let container_ctrl = synthetic_rt_container(true, false, 0x11);
-        let suppressed_ctrl = super::translate(&container_ctrl, false, true)
-            .expect("control suppressed software-BVH translation should succeed");
-        let shader_ctrl = super::shader("compute", &container_ctrl);
-        let valid_repl = synthetic_replacement_dxil(None);
-        write_replacement(&replace_dir.0, &shader_ctrl.hash, &valid_repl);
-
-        crate::shader_replace::with_test_folder(&replace_dir.0, || {
-            assert!(crate::shader_replace::has_replacement(&shader_a.hash, "compute"));
-            let t = shader_a
-                .translated()
-                .expect("should fall back to discovery-enabled translation");
-            assert!(!t.replaced);
-            assert!(
-                t.host.root_srvs.iter().copied().any(is_rtas_slot),
-                "fallback after unapplied replacement must retry with RT auto-discovery"
-            );
-
-            let saved = shader_a
-                .translate_saving(Some(&save_dir.0))
-                .expect("translate_saving should succeed via discovery retry");
-            assert_eq!(
-                std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_a.hash))).unwrap(),
-                saved.host.dxil
-            );
-
-            let ctrl = shader_ctrl
-                .translated()
-                .expect("valid replacement should succeed");
-            assert!(ctrl.replaced);
-            assert_eq!(ctrl.host.dxil, valid_repl);
-            assert!(!ctrl.host.root_srvs.iter().copied().any(is_rtas_slot));
-
-            let saved_ctrl = shader_ctrl
-                .translate_saving(Some(&save_dir.0))
-                .expect("control translate_saving should succeed");
-            assert!(saved_ctrl.replaced);
-            assert_eq!(
-                std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_ctrl.hash)))
-                    .unwrap(),
-                suppressed_ctrl.host.dxil
-            );
-        });
-    }
-
-    #[test]
-    fn suppressed_err_with_unapplied_or_refused_replacement_retries_with_rt_autodiscovery() {
-        let replace_dir = ScratchDir::new("case_b");
-        let save_dir = ScratchDir::new("case_b_save");
-
-        // Subcase B1: suppressed translation fails (`Err`), `.interface` exists (`untranslated`
-        // returns `Some`), and `apply` refuses the `.dxil` -> must retry discovery and succeed.
-        let container_b1 = synthetic_rt_container(false, false, 0x55);
-        assert!(
-            super::translate(&container_b1, false, true).is_err(),
-            "suppressed translation must fail when RETURN_BARYCENTRICS is unset"
-        );
-        let shader_b1 = super::shader("compute", &container_b1);
-        write_replacement(
-            &replace_dir.0,
-            &shader_b1.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-        std::fs::write(
-            replace_dir
-                .0
-                .join(format!("{}.compute.interface", shader_b1.hash)),
-            "# layout-derived interface\n",
-        )
-        .unwrap();
-
-        // Subcase B2: suppressed translation fails (`Err`), replacement has no `.interface`
-        // (`untranslated` returns `None`) -> must also retry discovery, succeed, and save `.dxil`.
-        let container_b2 = synthetic_rt_container(false, false, 0x7F);
-        assert!(super::translate(&container_b2, false, true).is_err());
-        let shader_b2 = super::shader("compute", &container_b2);
-        write_replacement(
-            &replace_dir.0,
-            &shader_b2.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-
-        // Subcase B3: both suppressed and discovery-enabled translations fail (wave64 rejected by
-        // discovery, software BVH rejected by `!RETURN_BARYCENTRICS`), and `.interface` replacement
-        // is refused -> `translated()` must still fail (`None`).
-        let container_b3 = synthetic_rt_container(false, true, 0x33);
-        assert!(super::translate(&container_b3, false, true).is_err());
-        assert!(super::translate(&container_b3, false, false).is_err());
-        let shader_b3 = super::shader("compute", &container_b3);
-        write_replacement(
-            &replace_dir.0,
-            &shader_b3.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-        std::fs::write(
-            replace_dir
-                .0
-                .join(format!("{}.compute.interface", shader_b3.hash)),
-            "# layout-derived interface\n",
-        )
-        .unwrap();
-
-        // Subcase B4: both suppressed and discovery-enabled translations fail, without `.interface`
-        // -> `translated()` fails (`None`) and records `shader_replace::untranslated`.
-        let container_b4 = synthetic_rt_container(false, true, 0x3C);
-        assert!(super::translate(&container_b4, false, true).is_err());
-        assert!(super::translate(&container_b4, false, false).is_err());
-        let shader_b4 = super::shader("compute", &container_b4);
-        write_replacement(
-            &replace_dir.0,
-            &shader_b4.hash,
-            &synthetic_replacement_dxil(Some(99)),
-        );
-
-        // Control: suppressed translation fails (`Err`), valid `.interface` + `.dxil` IS accepted
-        // without translation (`replaced == true`, discovery not needed).
-        let container_ctrl = synthetic_rt_container(false, false, 0x0F);
-        assert!(super::translate(&container_ctrl, false, true).is_err());
-        let shader_ctrl = super::shader("compute", &container_ctrl);
-        let valid_repl = synthetic_replacement_dxil(None);
-        write_replacement(&replace_dir.0, &shader_ctrl.hash, &valid_repl);
-        std::fs::write(
-            replace_dir
-                .0
-                .join(format!("{}.compute.interface", shader_ctrl.hash)),
-            "# layout-derived interface\n",
-        )
-        .unwrap();
-
-        crate::shader_replace::with_test_folder(&replace_dir.0, || {
-            assert!(crate::shader_replace::has_replacement(&shader_b1.hash, "compute"));
-            assert!(super::untranslated(&container_b1, &shader_b1.hash, "compute").is_some());
-            let t1 = shader_b1
-                .translated()
-                .expect("refused without-translation replacement must fall back to RT discovery");
-            assert!(!t1.replaced);
-            assert!(t1.host.root_srvs.iter().copied().any(is_rtas_slot));
-
-            assert!(crate::shader_replace::has_replacement(&shader_b2.hash, "compute"));
-            assert!(super::untranslated(&container_b2, &shader_b2.hash, "compute").is_none());
-            let kept_before = super::kept();
-            let t2 = shader_b2
-                .translated()
-                .expect("unapplied replacement after suppressed Err must fall back to RT discovery");
-            assert!(!t2.replaced);
-            assert!(t2.host.root_srvs.iter().copied().any(is_rtas_slot));
-            let kept_after = super::kept();
-            assert!(kept_after[2] > kept_before[2]);
-            assert!(kept_after[3] >= kept_before[3] + t2.host.dxil.len() as u64);
-
-            let saved2 = shader_b2
-                .translate_saving(Some(&save_dir.0))
-                .expect("translate_saving must succeed via discovery retry");
-            assert_eq!(
-                std::fs::read(save_dir.0.join(format!("{}.compute.cdxil", shader_b2.hash))).unwrap(),
-                container_b2
-            );
-            assert_eq!(
-                std::fs::read(save_dir.0.join(format!("{}.compute.dxil", shader_b2.hash))).unwrap(),
-                saved2.host.dxil
-            );
-
-            assert!(shader_b3.translated().is_none());
-
-            let untranslated_before = crate::shader_replace::counts()[2];
-            assert!(shader_b4.translated().is_none());
-            assert!(crate::shader_replace::counts()[2] > untranslated_before);
-
-            let ctrl = shader_ctrl
-                .translated()
-                .expect("valid without-translation replacement should succeed");
-            assert!(ctrl.replaced);
-            assert_eq!(ctrl.host.dxil, valid_repl);
-            assert!(!ctrl.host.root_srvs.iter().copied().any(is_rtas_slot));
-        });
     }
 }

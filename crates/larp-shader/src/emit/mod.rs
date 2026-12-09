@@ -407,19 +407,13 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
-    // Host ray queries in place of listed or auto-discovered structure walks ([`sites`]);
-    // as before if that form does not translate.
-    if let Some(shader) = sites::substitute_scoped(&c, &native, &p, |opt_q| {
-        let q = opt_q?;
-        match translate_built(&c, &native, q) {
-            Ok(shader) => Some(shader),
-            Err(e) => {
-                sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}"));
-                None
-            }
+    // Host ray queries in place of listed structure walks ([`sites`]); as before if that
+    // form does not translate.
+    if let Some(q) = sites::substituted(&c, &native, &p) {
+        match translate_built(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
         }
-    }) {
-        return Ok(shader);
     }
     translate_built(&c, &native, &p)
 }

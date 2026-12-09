@@ -419,19 +419,8 @@ fn translate_program(
     let mut emitted = false;
     match larp_shader::spill::build(p) {
         Ok(program) => {
-            // Listed structure walks as host ray queries, as the layer translates them;
-            // uncatalogued auto-discovery stays off for programs with a replacement shader so
-            // their `.views` / `.dxil` binding interface is preserved.
-            let no_autodiscover = shader_replace::stage_name(p.stage)
-                .is_some_and(|stage| shader_replace::has_replacement(hash, stage));
-            let program = if no_autodiscover {
-                emit::sites::without_autodiscover(|| {
-                    emit::sites::substituted(container, p, &program)
-                })
-            } else {
-                emit::sites::substituted(container, p, &program)
-            }
-            .unwrap_or(program);
+            // Listed structure walks as host ray queries, as the layer translates them.
+            let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
             t.translated += 1;
             t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
             // Per-lane descriptors are traced on the per-lane form; its

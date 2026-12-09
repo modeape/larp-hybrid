@@ -5,10 +5,11 @@
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
-//! that is missing or older than the source or than any include (`*.hlsli`,
-//! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! that is missing or older than the source, any include (`*.hlsli`, `*.h`
+//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
+//! beside a source of the same name is copied beside the output. A file that fails,
+//! is misnamed, or names no source, and a subdirectory under
+//! `shaders/replace`, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -19,11 +20,11 @@
 //! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
 //! outputs byte-for-byte identical).
 //!
-//! The script runs again when anything under `shaders/` changes, and when
-//! the output folder does: a compiled file taken out of it (to see a fault
-//! go with a replacement) is put back by the next build. A build that
-//! wrote into that folder is therefore followed by one more run of the
-//! script, which writes nothing.
+//! The script runs again when anything under `shaders/` changes, when the
+//! resolved dxc.exe does, and when the output folder does: a compiled file
+//! taken out of it (to see a fault go with a replacement) is put back by the
+//! next build. A build that wrote into that folder is therefore followed by
+//! one more run of the script, which writes nothing.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,13 +70,25 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest include under `dir`, by modification time.
-fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+/// Walks `dir` for the shaders' inputs: a rerun line for every file the
+/// compile reads (sources, includes, and the `.views`/`.interface` copies),
+/// and the newest include's modification time, since every `.hlsl` output
+/// depends on any include.
+fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            newest_include(&path, newest);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            shader_inputs(&path, newest);
+            continue;
+        }
+        let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        if matches!(kind, "hlsli" | "h") {
             *newest = (*newest).max(modified(&path));
         }
     }
@@ -155,15 +168,38 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+    // The compiler is an input too: a newer dxc can emit different DXIL, and
+    // an output kept from the old one would never be rebuilt. A resolved
+    // compiler file is watched; `DXC` itself is watched above, and a bare
+    // `dxc` from PATH cannot be watched by cargo.
+    let compiler = dxc();
+    if compiler.is_file() {
+        println!("cargo:rerun-if-changed={}", compiler.display());
+    }
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
         )
     });
+    // `source_files` lists one directory: a subdirectory under it would be
+    // skipped without a word, so refuse it instead of building a smaller set.
+    for path in &files {
+        if path.is_dir() {
+            panic!(
+                "{}: subdirectories under shaders/replace are not compiled; move its files up",
+                path.display()
+            );
+        }
+    }
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(&shaders, &mut include);
+    shader_inputs(&shaders, &mut include);
+    // The compiler is an input like an include: an output older than the
+    // compiler is rebuilt, so a dxc update does not keep stale DXIL.
+    if compiler.is_file() {
+        include = include.max(modified(&compiler));
+    }
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
@@ -181,6 +217,17 @@ fn replacements() {
         };
         let from = modified(path);
         if kind != "hlsl" {
+            // A `.views`/`.interface` is data for the `.hlsl` of the same
+            // name (the stem): one without it would be copied for nothing.
+            let source = sources.join(format!("{name}.hlsl"));
+            if !source.is_file() {
+                failed.push(format!(
+                    "{}: no source named {}",
+                    path.display(),
+                    source.display()
+                ));
+                continue;
+            }
             let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
@@ -190,7 +237,9 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        let uses_layout = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
@@ -212,7 +261,6 @@ fn replacements() {
         }
     }
     if !jobs.is_empty() {
-        let compiler = dxc();
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
