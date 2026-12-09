@@ -131,7 +131,7 @@ pub(crate) fn draw_hudless(
         return;
     }
     let Some(bare) = bare_from(copy.is_some(), scene_kind) else { return };
-    let count = buffers() as usize;
+    let count = ring_len(buffers());
     if held.size != size || held.format != out.0 || held.ring.len() != count {
         // A change of the window's size or format: the old textures wait
         // out the presents that may still use them.
@@ -188,17 +188,20 @@ pub(crate) fn draw_hudless(
                     Bare::Copy => copy.clone().expect("a copy"),
                     _ => scene.clone(),
                 };
-                let mut before = vec![t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)];
-                if bare == Bare::Copy {
-                    before.push(t(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
-                }
-                list.ResourceBarrier(&before);
+                // On the stack: the source's barrier is used only for the
+                // copy (`transition` borrows, so an unused one costs nothing).
+                let n = if bare == Bare::Copy { 2 } else { 1 };
+                let before = [
+                    t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    t(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                ];
+                list.ResourceBarrier(&before[..n]);
                 let drawn = crate::planes::record(host, list, &target, size, out, &source, scene_format, false);
-                let mut after = vec![t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
-                if bare == Bare::Copy {
-                    after.push(t(&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
-                }
-                list.ResourceBarrier(&after);
+                let after = [
+                    t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    t(&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                ];
+                list.ResourceBarrier(&after[..n]);
                 drawn
             }
             Bare::Whole => {
@@ -226,6 +229,46 @@ pub(crate) fn draw_hudless(
     };
     if drawn {
         held.drawn = Some((target, size));
+    }
+}
+
+/// The HUD-less ring's length for a swap chain of `buffers` back buffers.
+///
+/// Slot `n % len` is drawn again at present `n + len`. A present of
+/// Streamline's proxy may be queued while up to `buffers` earlier presents are
+/// still in flight on the GPU (Streamline's DLSS-G reads the tagged texture
+/// when it generates on its present queue, after `slSetTagForFrame` returns);
+/// with `buffers` slots the oldest in-flight present's texture would be the
+/// one redrawn. One slot more than the back buffers keeps it out of reach of
+/// every present that can still be in flight, as #1971's present-time rings
+/// (`in_flight + 1`) do.
+fn ring_len(buffers: u32) -> usize {
+    buffers as usize + 1
+}
+
+#[cfg(test)]
+#[test]
+fn hudless_ring_slot_is_not_redrawn_while_a_present_may_still_read_it() {
+    // Every back-buffer count `LARP_SL_BUFFERS` allows.
+    for buffers in 2..=8u32 {
+        let len = ring_len(buffers);
+        // Drive the ring as `draw_hudless` does and record, per slot, the
+        // present that last drew it.
+        let mut last_drawn: Vec<Option<u64>> = vec![None; len];
+        let mut next = 0usize;
+        for present in 0..(len as u64 * 10) {
+            let slot = next % len;
+            next = (next + 1) % len;
+            if let Some(earlier) = last_drawn[slot] {
+                // The earlier present may be in flight until `buffers` presents
+                // after it have been queued; its texture must outlive that.
+                assert!(
+                    present - earlier > u64::from(buffers),
+                    "buffers {buffers}: slot {slot} redrawn at present {present}, drawn at {earlier}"
+                );
+            }
+            last_drawn[slot] = Some(present);
+        }
     }
 }
 
@@ -1133,18 +1176,20 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         // The frame without the interface (`draw_hudless`).
         let mut bare = hudless.as_ref().map(|(texture, _)| abi::Resource::texture(texture.as_raw(), INPUT_STATE));
-        let mut tags = vec![
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-        ];
-        if let (Some(bare), Some((_, bare_size))) = (bare.as_mut(), hudless.as_ref()) {
-            tags.push(abi::ResourceTag::new(bare, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*bare_size)));
+        let bare_tag = if let (Some(bare), Some((_, bare_size))) = (bare.as_mut(), hudless.as_ref()) {
             once!(info, size = ?bare_size, "Streamline: the frame without the interface tagged (drawn as the window's picture)");
+            abi::ResourceTag::new(bare, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*bare_size))
         } else {
             // None drawn for this present: a null tag, so Streamline does
             // not keep an earlier frame's (or a texture since let go).
-            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        }
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
+        };
+        // Always three: on the stack, not allocated each present.
+        let tags = [
+            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
+            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            bare_tag,
+        ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
