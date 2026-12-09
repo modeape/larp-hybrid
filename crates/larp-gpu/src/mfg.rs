@@ -78,6 +78,42 @@ pub fn enabled() -> bool {
     parse_enabled(std::env::var("LARP_MFG_UNLOCKER").ok().as_deref())
 }
 
+pub(crate) fn parse_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+/// Whether `LARP_MFG_UNLOCKER` says off in so many words (`0`, `false`, `off`, `no`). Unset is
+/// not that: an MFG Unlocker the user put in larp's own folder is then used without being asked
+/// for (`larp run` identifies the file by its version resource); this is how to keep it out.
+pub fn explicitly_off() -> bool {
+    parse_off(std::env::var("LARP_MFG_UNLOCKER").ok().as_deref())
+}
+
+/// What `larp run` found of OptiScaler beside `larp.exe`, in a sentence for the menu's status.
+static OPTISCALER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Records that OptiScaler is beside `larp.exe`, with a sentence on what it does with frame
+/// generation (the first call stands). DLSS-G's own account of the frames it shows is not
+/// OptiScaler's, so `crate::slfg` no longer reads "no generated frame shown" as a refusal.
+pub fn set_optiscaler(note: String) {
+    let _ = OPTISCALER.set(note);
+}
+
+/// The sentence given to [`set_optiscaler`], if OptiScaler was found.
+pub fn optiscaler() -> Option<&'static str> {
+    OPTISCALER.get().map(String::as_str)
+}
+
+/// The unlocker's note and OptiScaler's, as one.
+pub(crate) fn join_notes(unlocker: Option<String>, optiscaler: Option<&str>) -> Option<String> {
+    match (unlocker, optiscaler) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.to_owned()),
+        (None, None) => None,
+    }
+}
+
 /// Records whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` was loaded.
 pub fn set_external_loaded(loaded: bool) {
     EXTERNAL_LOADED.store(loaded, Ordering::Release);
@@ -843,6 +879,10 @@ pub(crate) fn status_note_with(
 
 /// Optional status note for the overlay menu explaining Ada hold, rejection, or active unlocker state.
 pub fn status_note() -> Option<String> {
+    join_notes(unlocker_note(), optiscaler())
+}
+
+fn unlocker_note() -> Option<String> {
     status_note_with(
         arch(),
         enabled(),
@@ -1124,6 +1164,26 @@ mod tests {
         assert_eq!(effective_max_generated_with(1, Arch::Ada, true, true, false, false, true, 5), 5);
         assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, true, false, false, false, false, 5), 1);
         assert_eq!(effective_max_generated_with(5, Arch::AmpereTuring, true, false, false, false, false, 5), 5);
+    }
+
+    #[test]
+    fn off_in_so_many_words_is_not_unset() {
+        for v in ["0", "false", "OFF", " no\r"] {
+            assert!(parse_off(Some(v)), "{v:?}");
+            assert!(!parse_enabled(Some(v)), "{v:?}");
+        }
+        for v in ["", "1", "on", "auto"] {
+            assert!(!parse_off(Some(v)), "{v:?}");
+        }
+        assert!(!parse_off(None));
+    }
+
+    #[test]
+    fn optiscaler_note_joins_the_unlocker_note() {
+        assert_eq!(join_notes(None, None), None);
+        assert_eq!(join_notes(Some("A.".into()), None).as_deref(), Some("A."));
+        assert_eq!(join_notes(None, Some("B.")).as_deref(), Some("B."));
+        assert_eq!(join_notes(Some("A.".into()), Some("B.")).as_deref(), Some("A. B."));
     }
 
     #[test]

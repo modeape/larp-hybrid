@@ -513,6 +513,8 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        // A game save committed: the weather fix counts them (`crate::weather`).
+        crate::weather::saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);

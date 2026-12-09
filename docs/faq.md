@@ -52,7 +52,7 @@ Two possibilities:
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Open `Larp\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
+  2. Launch with **`series-s.cmd`** and leave **`stream_budget = default`** in `Larp\options.ini`: on cards under 10 GiB larp already lowers the streaming budget to a third of the card's memory (about 2500 MB on an 8 GB card; `play.log` says `the title's pool budget lowered from ...`). Do not set it lower: a starved stream budget leaves textures missing or popping in and can crash at `+0x2279daa` during scripted streaming waits (see [Troubleshooting](troubleshooting-and-crashes.md#3-diagnosing-exit--2147483645-0x80000003-by-exact-crash-offset)).
   3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**

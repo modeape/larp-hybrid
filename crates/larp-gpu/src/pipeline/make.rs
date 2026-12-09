@@ -577,20 +577,8 @@ struct SystemCommit {
 
 impl SystemCommit {
     fn sample() -> Option<Self> {
-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        let mut info = PERFORMANCE_INFORMATION {
-            cb: size,
-            ..Default::default()
-        };
-        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
-            return None;
-        }
-        Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
-        })
+        let (used, limit) = crate::host::system_commit()?;
+        Some(Self { used, limit })
     }
 
     fn headroom(&self) -> u64 {

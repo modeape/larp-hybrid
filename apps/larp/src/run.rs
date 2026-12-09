@@ -194,6 +194,11 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // A new install: the recommended settings for this PC are offered once
+    // (asked, never applied unasked).
+    if execute {
+        larp_hle::settings::recommend::offer();
+    }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
@@ -265,6 +270,9 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

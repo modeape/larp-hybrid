@@ -377,8 +377,8 @@ fn enabled() -> bool {
 }
 
 /// The account's figures as they stand: the system's count, the layer's
-/// pools on the card, its heaps' free space, and what is on the card in no
-/// pool of the layer's.
+/// pools on the card, its heaps' free space, what is on the card in no
+/// pool of the layer's, and the process's and the system's commit.
 fn figures() -> Vec<Figure> {
     use crate::hostmem::Place;
     let a = crate::hostmem::now();
@@ -422,6 +422,12 @@ fn figures() -> Vec<Figure> {
     let [.., heaps, released] = crate::heaps::counts();
     out.push(Figure::count("heaps of placed buffers held", heaps));
     out.push(Figure::count("heaps of placed buffers released", released));
+    // Last, so the figures before keep their places: the process's commit
+    // (its private bytes), then the system's, to tell the two apart.
+    out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));
+    if let Some((used, _)) = crate::host::system_commit() {
+        out.push(Figure::bytes("the system's commit", used));
+    }
     out
 }
 

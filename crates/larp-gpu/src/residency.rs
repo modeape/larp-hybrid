@@ -105,16 +105,10 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
-    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-    })
-}
-
 /// Whether the shared alias pool's heaps (`crate::poolheap`, cards with a
 /// budget under 10 GiB) are tagged [`Priority::Critical`], as the committed
 /// render targets and depth buffers they stand for are
-/// (`LARP_RESIDENCY_ALIAS_POOL=1`, default off; needs
+/// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
 /// `LARP_RESIDENCY_PRIORITY` on).
 ///
 /// Left at the default priority, that heap (about 0.5 GiB of every pass's
@@ -123,15 +117,15 @@ fn flag_asked(value: Option<&std::ffi::OsStr>) -> bool {
 /// on a card of 8 GB (issue #3789) shows a 512 MiB heap of aliased placed
 /// resources at the default class moved off the card for two new 128 MiB
 /// heaps of the high class, 22 failed moves back, and the wait for the card
-/// at 90 to 128 ms a frame from then on. Off by default until a run on such
-/// a card compares the two.
+/// at 90 to 128 ms a frame from then on. On by default since a run on a
+/// card of 8 GB (issue #4650) compared the two: without it 25.9 fps fell to
+/// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
+/// 18 to 20 with the wait at 3 to 15 ms.
 pub(crate) fn alias_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = enabled() && flag_asked(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
-        if on {
-            tracing::info!("residency: the shared alias pool's heaps are kept at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
-        }
+        let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
         on
     })
 }
@@ -252,14 +246,14 @@ mod tests {
     }
 
     #[test]
-    fn the_alias_pool_switch_is_off_unless_asked_for() {
-        use super::flag_asked;
-        assert!(!flag_asked(None));
-        for off in ["", "0", "off", "false", "no", "2", "maybe"] {
-            assert!(!flag_asked(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
+    fn the_alias_pool_switch_is_on_unless_turned_off() {
+        // `alias_pool` reads LARP_RESIDENCY_ALIAS_POOL with `flag_on`: unset is on.
+        assert!(flag_on(None));
+        for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+            assert!(flag_on(Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");
         }
-        for on in ["1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
-            assert!(flag_asked(Some(OsStr::new(on))), "{on:?} should ask for it");
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
+            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
         }
     }
 

@@ -86,6 +86,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
