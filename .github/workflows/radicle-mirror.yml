@@ -28,7 +28,7 @@ jobs:
     # linux-test, stock-original and v* tags may use: a workflow run from any other
     # branch cannot read it.
     environment: mirror
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       RAD_PASSPHRASE: ''
       RAD_RID: 'rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn'
@@ -141,13 +141,23 @@ jobs:
             --tags --force
 
           # rad sync exits 0 even when it reaches no seed ("Synced with 0 seed(s)"), so judge its output.
+          # Seeds sometimes time out for a minute or two (or the node has not finished connecting),
+          # so reconnect and retry with growing waits before failing.
           ok='Synced with [1-9][0-9]* seed|already in sync with [1-9][0-9]* seed'
           log="$(mktemp)"
-          rad sync --announce --replicas 3 --timeout 120sec 2>&1 | tee "$log" || true
-          if ! grep -Eq "$ok" "$log"; then
-            rad sync --announce --timeout 120sec 2>&1 | tee "$log" || true
-            grep -Eq "$ok" "$log" || { echo "::error::rad sync reached no seeds"; exit 1; }
-          fi
+          synced=no
+          for wait in 0 30 60 120; do
+            if [ "$wait" -gt 0 ]; then
+              echo "No seed reached; reconnecting and retrying in ${wait}s"
+              sleep "$wait"
+              for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
+                rad node connect "$peer" --timeout 15sec || true
+              done
+            fi
+            rad sync --announce --replicas 3 --timeout 120sec 2>&1 | tee "$log" || true
+            if grep -Eq "$ok" "$log"; then synced=yes; break; fi
+          done
+          [ "$synced" = yes ] || { echo "::error::rad sync reached no seeds after 4 attempts"; exit 1; }
           sleep 180
           rad sync status
           rad node stop || true

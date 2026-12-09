@@ -94,6 +94,14 @@ your controller, keyboard, and mouse will immediately work!
 
 Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
+#### Startup timings
+
+From the package folder, run `bin\larp.exe startup-report` to print a shareable timeline. Under Wine/Proton, invoke the same subcommand with your usual Wine runner from the folder containing `logs/play.log`. The command does not start the game. It finds the newest `logs/play.log` in the usual locations and displays the selected path separately on stderr. Use `--log FILE` for an archived log or a custom launcher directory.
+
+Timings start at the first timestamped line, not at process launch. The queue marker records when earlier pipelines finished being queued, not when pipeline work started. Time after menu input is released can include waiting for the player; the report shows any separately recorded pipeline wait during render setup.
+
+The report includes the build, runtime, console profile, hardware model and memory when the log provides them, but does not include launch arguments, the full environment or raw log lines. The first 3D sample is the first periodic frame report after render setup averaging at least 500 draws per frame. It includes FPS and estimated GPU activity when available. It is a heuristic, **not** the first visible frame of the world. Missing milestones are not inferred, and an incomplete log is not reported as a crash.
+
 ---
 
 ## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`

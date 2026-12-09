@@ -553,7 +553,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // goes on from it, so the seam is not decoded from a cold state.
 //
 // The title sizes the buffer for the hardware's own state, which need not
-// hold our decoder's carry (half a frame per channel, about 1 KiB stereo):
+// hold our decoder's carry (half a frame per channel, 2 KiB stereo):
 // writing it all could run past the buffer into the title's memory, or not
 // fit the buffer's heap block and be lost. So the carry itself stays with
 // us, and the buffer holds only a small marker naming it

@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -160,19 +160,26 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUDIO_NO_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+fn should_report_audio_change(last: &AtomicBool, no_output: bool, ending: bool) -> bool {
+    let was = last.swap(no_output, Ordering::Relaxed);
+    was != no_output && !ending
+}
 
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if !should_report_audio_change(&AUDIO_NO_OUTPUT, on, larp_hle::modules::lifecycle::title_ending()) {
+        return;
+    }
+    if on {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
         );
-    } else if !on && was {
+    } else {
         tracing::info!("audio: the title has an output again");
     }
 }
@@ -3127,7 +3134,8 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode};
+    use super::{fence_reached, map_upscaler_mode, should_report_audio_change};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3135,6 +3143,19 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn audio_output_changes_during_play_are_reported_once_and_shutdown_is_quiet() {
+        let no_output = AtomicBool::new(false);
+        assert!(!should_report_audio_change(&no_output, false, false));
+        assert!(should_report_audio_change(&no_output, true, false));
+        assert!(!should_report_audio_change(&no_output, true, false));
+        assert!(should_report_audio_change(&no_output, false, false));
+        assert!(!should_report_audio_change(&no_output, true, true));
+
+        let already_silent = AtomicBool::new(true);
+        assert!(!should_report_audio_change(&already_silent, false, true));
     }
 
     #[test]

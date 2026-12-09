@@ -1160,6 +1160,19 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// A short actionable hint for common source-data failures.
+fn failure_hint(hr: HRESULT) -> Option<&'static str> {
+    match hr {
+        INVALID_DATA => Some(
+            "the compressed source was rejected as invalid; if this repeats for one title, verify its game files",
+        ),
+        END_OF_FILE => Some(
+            "the requested range extends past the source length; check the request offset and file size",
+        ),
+        _ => None,
+    }
+}
+
 /// Says why a request failed; its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     tracing::warn!(
@@ -1171,6 +1184,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         tag = request.tag,
         name = text(request.name),
         hr = format_args!("{:#010x}", hr as u32),
+        hint = ?failure_hint(hr),
         "dstorage: request failed: {why}"
     );
     hr
@@ -1519,6 +1533,17 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn invalid_source_errors_include_a_repair_hint() {
+        assert!(failure_hint(INVALID_DATA).is_some_and(|hint| {
+            hint.contains("compressed source") && hint.contains("verify its game files")
+        }));
+        assert!(failure_hint(END_OF_FILE).is_some_and(|hint| {
+            hint.contains("requested range") && hint.contains("file size")
+        }));
+        assert_eq!(failure_hint(E_INVALIDARG), None);
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.

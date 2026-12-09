@@ -849,12 +849,15 @@ impl Channel {
 }
 
 /// What a [`Decoder`] carries from one frame into the next.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Carry {
     /// Each channel's last block length (unused channels as new).
     pub block_len: [u16; 2],
-    /// Half a frame per channel, interleaved.
-    pub samples: Vec<i16>,
+    /// Half a frame per channel, interleaved: the last block's tail before
+    /// its window, as decoded. Not 16-bit samples: for loud audio the tail
+    /// goes past full scale (by up to 3 dB with a sine window), and the
+    /// next frame's window and overlap bring it back.
+    pub samples: Vec<f32>,
 }
 
 /// Decodes the frames of one mono or stereo stream.
@@ -999,7 +1002,7 @@ impl Decoder {
         let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
-                samples.push(to_i16(self.ch[c].out[i]));
+                samples.push(self.ch[c].out[i]);
             }
         }
         Carry {
@@ -1023,7 +1026,7 @@ impl Decoder {
         for c in 0..self.channels {
             self.ch[c].prev_block_len = usize::from(carry.block_len[c]);
             for i in 0..FRAME_SAMPLES / 2 {
-                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+                self.ch[c].out[i] = carry.samples[i * self.channels + c];
             }
         }
         true
@@ -1548,8 +1551,8 @@ mod tests {
     use super::*;
 
     /// A decoder resumed from another's carry goes on as that one would:
-    /// the same overlap (to one 16-bit step) and block lengths, so the same
-    /// tail; other channel counts and bad block lengths are refused.
+    /// the same overlap and block lengths, so the same tail; other channel
+    /// counts and bad block lengths are refused.
     #[test]
     fn a_carried_stream_goes_on_in_another_decoder() {
         let mut first = Decoder::new(2, 48_000);
@@ -1567,7 +1570,7 @@ mod tests {
         let (mut a, mut b) = (Vec::new(), Vec::new());
         first.flush(&mut a);
         next.flush(&mut b);
-        assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1), "the same tail");
+        assert_eq!(a, b, "the same tail");
         assert!(a.iter().any(|&s| s != 0));
 
         assert!(!Decoder::new(1, 48_000).resume(&carry), "another channel count");
@@ -1842,6 +1845,11 @@ mod tests {
     /// factors, vec4 and coefficient codes, the stereo transform and the
     /// IMDCT: the decoder for it, the frame and its bits.
     fn stereo_frame() -> (Decoder, Vec<u8>, usize) {
+        stereo_frame_with_step(0)
+    }
+
+    /// [`stereo_frame`] with quantisation step `step` (dB, below 31).
+    fn stereo_frame_with_step(step: i32) -> (Decoder, Vec<u8>, usize) {
         let c = codes();
         let mut frame = vec![0u8; 512];
         let mut bw = 0usize;
@@ -1865,7 +1873,7 @@ mod tests {
         put_at(&mut frame, &mut bw, 1, 1); // transmit_num_vec_coeffs=true
         put_at(&mut frame, &mut bw, 16, 8); // ch0 num_vec_coeffs = 64
         put_at(&mut frame, &mut bw, 16, 8); // ch1 num_vec_coeffs = 64
-        put_at(&mut frame, &mut bw, 0, 6); // quant_step delta=0
+        put_at(&mut frame, &mut bw, step as u32 & 0x3f, 6); // quant_step delta
         put_at(&mut frame, &mut bw, 0, 3); // modifier_len=0
         put_at(&mut frame, &mut bw, 0, 1); // ch0 mod=false
         put_at(&mut frame, &mut bw, 0, 1); // ch1 mod=false
@@ -1921,6 +1929,118 @@ mod tests {
             let got = pcm[2 * i + 1];
             assert!((i32::from(got) - want).abs() <= 2, "sample {i}: {got}, pinned {want}");
         }
+    }
+
+    /// Mono frames of `signal` (one 512-sample block each, `signal` of
+    /// `frames + 1` blocks): each block's MDCT over its 1024-sample sine
+    /// window, quantised in steps of 60 dB (1000) and written as escape
+    /// codes, so the decoder gives the signal back from the second frame on.
+    fn mono_frames(signal: &[f32], frames: usize) -> Vec<(Vec<u8>, usize)> {
+        let c = codes();
+        let n = FRAME_SAMPLES;
+        let &(escape, escape_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 0).unwrap();
+        let &(same, same_len, _) = c.scale.codes.iter().find(|c| c.2 == 0).unwrap();
+        let window = |i: usize| ((i as f64 + 0.5) * std::f64::consts::PI / (2.0 * n as f64)).sin();
+        let bands = Decoder::new(1, 48_000).num_sfb[0];
+        (0..frames)
+            .map(|block| {
+                let mut frame = vec![0u8; 4096];
+                let mut bw = 0usize;
+                let mut put = |bits: u32, len: u32| {
+                    set_bits(&mut frame, bw, len, bits);
+                    bw += len as usize;
+                };
+                put(0, LENGTH_BITS);
+                put(1, 1); // fixed layout
+                put(0, 1); // one 512-sample subframe
+                put(0, 8); // drc
+                put(0, 1); // no trim
+                put(0, 1); // no fill
+                put(0, 1); // reserved
+                put(1, 1); // transmit coefficients
+                put(1, 1); // with a vector coefficient count,
+                put(0, 8); // of none
+                put((60 - 90i32) as u32 & 0x3f, 6); // quantisation step 60
+                put(0, 2); // scale factor step 1, every band the same
+                for _ in 0..bands {
+                    put(same >> (32 - same_len), same_len as u32);
+                }
+                put(0, 1); // coefficient table 0
+                let base = block * n;
+                for k in 0..n {
+                    let x: f64 = (0..2 * n)
+                        .map(|i| {
+                            let t = i as f64 + 0.5 + n as f64 / 2.0;
+                            -f64::from(signal[base + i])
+                                * window(i)
+                                * (std::f64::consts::PI / n as f64 * t * (k as f64 + 0.5)).cos()
+                        })
+                        .sum();
+                    let q = (x * 32768.0 / 1000.0).round() as i32;
+                    let v = q.unsigned_abs();
+                    put(escape >> (32 - escape_len), escape_len as u32);
+                    match v {
+                        0..256 => put(v, 9),
+                        256..65536 => {
+                            put(0b10, 2);
+                            put(v, 16);
+                        }
+                        _ => unreachable!("level {v}"),
+                    }
+                    put(0, 1); // no run
+                    put(u32::from(q >= 0), 1);
+                }
+                let bits = bw + 8;
+                set_bits(&mut frame, 0, LENGTH_BITS, bits as u32);
+                (frame, bits)
+            })
+            .collect()
+    }
+
+    /// A voice moved to another context goes on exactly as it would have
+    /// in its own. The overlap it carries is the last block's tail before
+    /// its window, which for loud audio (here a sine peaking at 0.9 of full
+    /// scale, -1 dBFS) goes past full scale: kept as 16-bit samples it was
+    /// clipped, and the first half frame of the next context came out
+    /// wrong by hundreds of steps, a click at every seam.
+    #[test]
+    fn a_loud_stream_goes_on_in_another_decoder_unchanged() {
+        let blocks = 6;
+        let signal: Vec<f32> = (0..(blocks + 1) * FRAME_SAMPLES)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI / 1000.0).sin() * 0.9)
+            .collect();
+        let frames = mono_frames(&signal, blocks);
+        let mut whole = Decoder::new(1, 48_000);
+        let mut pcm = Vec::new();
+        for (frame, bits) in &frames[..3] {
+            whole.decode(frame, *bits, &mut pcm).unwrap();
+        }
+        // The stream is decoded right and is not clipped.
+        for (i, &s) in pcm.iter().enumerate().skip(FRAME_SAMPLES) {
+            let want = signal[i] * 32768.0;
+            assert!(
+                (f32::from(s) - want).abs() < 64.0,
+                "sample {i}: {s}, want {want}"
+            );
+        }
+        let tail = whole.ch[0].out[..FRAME_SAMPLES / 2]
+            .iter()
+            .fold(0f32, |m, v| m.max(v.abs()));
+        assert!(
+            tail > 1.0,
+            "the carried tail peaks at {tail}, within full scale"
+        );
+
+        let mut next = Decoder::new(1, 48_000);
+        assert!(next.resume(&whole.carry()));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (frame, bits) in &frames[3..] {
+            whole.decode(frame, *bits, &mut a).unwrap();
+            next.decode(frame, *bits, &mut b).unwrap();
+        }
+        assert!(a.iter().all(|&s| s.unsigned_abs() < 32767), "not clipped");
+        let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        assert_eq!(worst, 0, "the resumed decoder is off by up to {worst}");
     }
 
     /// Baseline/comparison benchmark for XMA frame extraction, VLC lookups,
@@ -2540,14 +2660,16 @@ mod tests {
         let mut dec = Decoder::new(2, 48_000);
         let initial = Carry {
             block_len: [128, 256],
-            samples: (0..FRAME_SAMPLES).map(|i| ((i % 100) as i16) * 100).collect(),
+            samples: (0..FRAME_SAMPLES)
+                .map(|i| (i % 100) as f32 / 100.0)
+                .collect(),
         };
         assert!(dec.resume(&initial));
         let before = dec.carry();
 
         let bad = Carry {
             block_len: [256, 100],
-            samples: vec![4096; FRAME_SAMPLES],
+            samples: vec![0.125; FRAME_SAMPLES],
         };
         assert!(!dec.resume(&bad));
         assert_eq!(dec.carry(), before);
