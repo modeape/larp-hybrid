@@ -709,6 +709,23 @@ mod tests {
     }
 
     #[test]
+    fn helicopter_model_uses_aircraft_controls() {
+        // is_aircraft clears the vehicle pointer's low four flag bits.
+        #[repr(align(16))]
+        struct Vehicle([u8; 0x30]);
+
+        let mut vehicle = Vehicle([0; 0x30]);
+        let mut model = [0u32; 0x80];
+        model[0x99 / 4] = u32::from_ne_bytes([0, MODEL_TYPE_VEHICLE, 0, 0]);
+        write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
+        for (vehicle_type, aircraft) in [(0, false), (1, true), (5, true), (6, true), (9, false)] {
+            model[VEH_MODEL_TYPE_OFF as usize / 4] = vehicle_type;
+            // SAFETY: vehicle and model cover the offsets read by is_aircraft.
+            assert_eq!(unsafe { is_aircraft(vehicle.0.as_ptr() as u64) }, aircraft);
+        }
+    }
+
+    #[test]
     fn auto_center_mode_delays_for_1_5s_and_cycles() {
         assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
         assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
