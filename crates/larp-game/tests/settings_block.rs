@@ -26,9 +26,6 @@ fn settings_fields_fit_in_the_title_block() {
                 check_field(width_at, 4);
                 check_field(height_at, 4);
             }
-            // Scales the `object_detail_distance`, `grass_lod`, and `small_cull_threshold`
-            // `Target::Field` entries checked above rather than owning an offset of its own.
-            Target::DrawScale => {}
             target => assert!(
                 !target.in_block(),
                 "unhandled block target for {}",

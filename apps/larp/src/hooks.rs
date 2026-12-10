@@ -2698,105 +2698,6 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
-static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
-static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
-static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
-static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
-static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
-
-static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
-static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
-static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
-
-macro_rules! pop_density_hook {
-    ($name:ident, $orig:ident, $scale:ident) => {
-        #[unsafe(naked)]
-        extern "C" fn $name() {
-            core::arch::naked_asm!(
-                "pushfq",
-                "sub rsp, 0x20",
-                "call qword ptr [rip + {orig}]",
-                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
-                "add rsp, 0x20",
-                "popfq",
-                "ret",
-                orig = sym $orig,
-                scale = sym $scale,
-            )
-        }
-    };
-}
-
-pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
-pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
-pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
-pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
-pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
-
-/// Places a group's detours in order and stops at the first that fails, so a
-/// broken group adds no further detours. Returns how many were placed: the
-/// group works only if that is all of them. Those placed before a failure stay
-/// (a detour is not taken back) but scale by the group's value, which the
-/// settings then keep at 1.0: they run the original and multiply by one.
-fn install_population_group(
-    specs: &[(&str, &larp_game::hooks::Function, usize, &AtomicUsize)],
-    mut place: impl FnMut(&str, &larp_game::hooks::Function, usize, &AtomicUsize) -> bool,
-) -> usize {
-    specs
-        .iter()
-        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
-        .count()
-}
-
-/// Detours the title's population density getters in the image at `base` so
-/// the crowd and traffic density sliders adjust ambient spawns live.
-pub fn population(blake3_hex: &str, base: usize) {
-    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
-        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
-        larp_hle::population::mark_hooked(false, false);
-        return;
-    };
-    let mut place = |name: &str, f: &larp_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
-        // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
-            Ok(()) => {
-                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
-                true
-            }
-            Err(e) => {
-                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
-                false
-            }
-        }
-    };
-    let crowd_specs = [
-        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
-        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
-        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
-    ];
-    let traffic_specs = [
-        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
-        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
-    ];
-    let crowd_placed = install_population_group(&crowd_specs, &mut place);
-    let traffic_placed = install_population_group(&traffic_specs, &mut place);
-    let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
-    if !crowd_ok {
-        tracing::warn!(
-            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed, the rest skipped); crowd_density stays locked at 1.0",
-            crowd_specs.len()
-        );
-    }
-    if !traffic_ok {
-        tracing::warn!(
-            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed, the rest skipped); traffic_density stays locked at 1.0",
-            traffic_specs.len()
-        );
-    }
-    larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
-    larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
-}
-
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -3184,12 +3085,10 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-    use larp_game::hooks::Function;
+    use std::sync::atomic::AtomicBool;
 
     use super::{
-        FENCE_WAIT_TIMEOUT_MS, fence_reached, install_population_group, map_upscaler_mode, should_report_audio_change,
+        FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change,
     };
 
     #[test]
@@ -3198,26 +3097,6 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
-    }
-
-    #[test]
-    fn install_population_group_requires_every_detour_in_group() {
-        static S0: AtomicUsize = AtomicUsize::new(0);
-        static S1: AtomicUsize = AtomicUsize::new(0);
-        static S2: AtomicUsize = AtomicUsize::new(0);
-        const F: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
-        let specs = [("a", &F, 1, &S0), ("b", &F, 2, &S1), ("c", &F, 3, &S2)];
-
-        assert_eq!(install_population_group(&specs, |_, _, _, _| true), specs.len());
-        // The install stops at the first failure: nothing after "b" is tried.
-        let mut tried = Vec::new();
-        let placed = install_population_group(&specs, |name, _, _, _| {
-            tried.push(name.to_owned());
-            name != "b"
-        });
-        assert_eq!(placed, 1);
-        assert_eq!(tried, ["a", "b"]);
-        assert_eq!(install_population_group(&specs, |_, _, _, _| false), 0);
     }
 
     #[test]
