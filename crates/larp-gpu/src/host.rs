@@ -17701,6 +17701,16 @@ impl Host {
                 // compared with: the picture's here, but not where the back
                 // buffer is made in another format (an HDR10 one of ours).
                 crate::slfg::draw_hudless(self, list, [width, height], p.format, texture, format, scene, copy);
+                // The interface alone, drawn by the same planes pass as over
+                // the picture above, into a texture of its own, for DLSS-G to
+                // lay over the generated frames (`crate::slfg::draw_ui`).
+                crate::slfg::draw_ui(self, list, [width, height], overlay_shown, |target, ui_format| {
+                    let mut any = false;
+                    for plane in &over {
+                        any |= crate::planes::record(self, list, target, [width, height], ui_format, &plane.0.texture, plane.1, true);
+                    }
+                    any
+                });
             }
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {

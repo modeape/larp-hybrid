@@ -83,10 +83,86 @@ struct Hudless {
     retired: Vec<(ID3D12Resource, u32)>,
     /// The texture drawn for the present about to be made, with its size.
     drawn: Option<(ID3D12Resource, [u32; 2])>,
+    /// Where `drawn` came from (the frame without the interface only).
+    kind: Option<Bare>,
 }
 
-static HUDLESS: Mutex<Hudless> =
-    Mutex::new(Hudless { ring: Vec::new(), size: [0, 0], format: 0, next: 0, retired: Vec::new(), drawn: None });
+impl Hudless {
+    const fn new() -> Self {
+        Hudless { ring: Vec::new(), size: [0, 0], format: 0, next: 0, retired: Vec::new(), drawn: None, kind: None }
+    }
+
+    /// Counts down the textures let go (one draw more done).
+    fn age_retired(&mut self) {
+        self.retired.retain_mut(|(_, left)| {
+            *left = left.saturating_sub(1);
+            *left > 0
+        });
+    }
+
+    /// The next of the ring to draw, of `size` and `format`: the ring made
+    /// again (one texture per present that may be in flight, [`ring_len`])
+    /// after a change of the window's size or format, the old textures
+    /// waiting out the presents that may still use them.
+    fn next_texture(&mut self, host: &crate::host::Host, size: [u32; 2], format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, what: &str) -> Option<ID3D12Resource> {
+        let count = ring_len(buffers());
+        if self.size != size || self.format != format.0 || self.ring.len() != count {
+            let keep = 2 * buffers();
+            let old: Vec<_> = self.ring.drain(..).map(|t| (t, keep)).collect();
+            self.retired.extend(old);
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            for _ in 0..count {
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: plain object creation.
+                let ok = unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        None,
+                        &mut made,
+                    )
+                };
+                let Some(t) = ok.ok().and(made) else {
+                    tracing::warn!("Streamline: no texture for {what}");
+                    self.ring.clear();
+                    self.size = [0, 0];
+                    return None;
+                };
+                self.ring.push(t);
+            }
+            self.size = size;
+            self.format = format.0;
+            self.next = 0;
+        }
+        let target = self.ring[self.next % self.ring.len()].clone();
+        self.next = (self.next + 1) % self.ring.len();
+        Some(target)
+    }
+}
+
+static HUDLESS: Mutex<Hudless> = Mutex::new(Hudless::new());
+
+/// The interface alone, premultiplied by its alpha (0 where
+/// there is none), drawn as the window's picture draws it over the frame
+/// without it, for DLSS-G's `kBufferTypeUIColorAndAlpha`: with both tagged,
+/// DLSS-G generates the frame without the interface and lays the interface
+/// over it again (user interface recomposition), so the interface is not
+/// warped along the scene's motion in the generated frames.
+static UI: Mutex<Hudless> = Mutex::new(Hudless::new());
 
 /// Where the title's picture stands for [`draw_hudless`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,62 +198,14 @@ pub(crate) fn draw_hudless(
 ) {
     let mut held = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
     held.drawn = None;
-    held.retired.retain_mut(|(_, left)| {
-        *left = left.saturating_sub(1);
-        *left > 0
-    });
+    held.kind = None;
+    held.age_retired();
     // `LARP_FG_HUDLESS=0` leaves it out, as for larp's own frame generation.
     if !crate::hudless::wanted() {
         return;
     }
     let Some(bare) = bare_from(copy.is_some(), scene_kind) else { return };
-    let count = ring_len(buffers());
-    if held.size != size || held.format != out.0 || held.ring.len() != count {
-        // A change of the window's size or format: the old textures wait
-        // out the presents that may still use them.
-        let keep = 2 * buffers();
-        let old: Vec<_> = held.ring.drain(..).map(|t| (t, keep)).collect();
-        held.retired.extend(old);
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(size[0]),
-            Height: size[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: out,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            ..Default::default()
-        };
-        for _ in 0..count {
-            let mut made: Option<ID3D12Resource> = None;
-            // SAFETY: plain object creation.
-            let ok = unsafe {
-                host.device.CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    None,
-                    &mut made,
-                )
-            };
-            let Some(t) = ok.ok().and(made) else {
-                tracing::warn!("Streamline: no texture for the frame without the interface");
-                held.ring.clear();
-                held.size = [0, 0];
-                return;
-            };
-            held.ring.push(t);
-        }
-        held.size = size;
-        held.format = out.0;
-        held.next = 0;
-    }
-    let target = held.ring[held.next % held.ring.len()].clone();
-    held.next = (held.next + 1) % held.ring.len();
+    let Some(target) = held.next_texture(host, size, out, "the frame without the interface") else { return };
     let t = crate::host::transition;
     // SAFETY: an open list of ours; our texture at rest; the copy at rest as
     // a copy's destination, or the scene in the state `scene_kind` says.
@@ -229,7 +257,74 @@ pub(crate) fn draw_hudless(
     };
     if drawn {
         held.drawn = Some((target, size));
+        held.kind = Some(bare);
     }
+}
+
+/// The format of the interface's texture for DLSS-G
+/// ([`UI`]). Its alpha needs more than R10G10B10A2's 2 bits and DLSS-G takes
+/// no FP16, so 8 bits a channel, holding the colours the window's picture is
+/// made of (HDR10's PQ codes under HDR), as #1971 found.
+const UI_FORMAT: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT =
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+/// Draws the interface alone for DLSS-G ([`UI`]) after
+/// [`draw_hudless`], with `draw` (the interface planes drawn as over the
+/// window's picture, into the target and format it is given; false if
+/// none was drawn). Only where the frame without the interface was drawn
+/// from the title's picture with the interface in planes of its own (not
+/// a capture, whose interface the title drew into the picture), and not
+/// while a panel of the layer's own is shown (`overlay`: drawn into the
+/// back buffer alone, it would be in neither texture and missing from the
+/// generated frames). `LARP_SL_UI=0` leaves it out.
+pub(crate) fn draw_ui(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    size: [u32; 2],
+    overlay: bool,
+    draw: impl FnOnce(&ID3D12Resource, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool,
+) {
+    let mut held = UI.lock().unwrap_or_else(|e| e.into_inner());
+    held.drawn = None;
+    held.age_retired();
+    if overlay || !ui_wanted() {
+        return;
+    }
+    let bare = {
+        let hudless = HUDLESS.lock().unwrap_or_else(|e| e.into_inner());
+        hudless.drawn.as_ref().filter(|(_, s)| *s == size).and(hudless.kind)
+    };
+    if !matches!(bare, Some(Bare::Scene | Bare::Whole)) {
+        return;
+    }
+    let Some(target) = held.next_texture(host, size, UI_FORMAT, "the interface alone") else { return };
+    let t = crate::host::transition;
+    let rtv = host.rtv(0, Some(&target), None);
+    // SAFETY: an open list of ours; our texture at rest.
+    unsafe {
+        list.ResourceBarrier(&[t(&target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+    }
+    let drawn = draw(&target, UI_FORMAT);
+    // SAFETY: as above.
+    unsafe {
+        list.ResourceBarrier(&[t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+    }
+    if drawn {
+        held.drawn = Some((target, size));
+    }
+}
+
+/// `LARP_SL_UI=0` leaves the interface alone out ([`draw_ui`]): read
+/// once, not at each present.
+fn ui_wanted() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| !std::env::var("LARP_SL_UI").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The interface alone drawn for the present about to be made, once.
+fn take_ui() -> Option<(ID3D12Resource, [u32; 2])> {
+    UI.lock().unwrap_or_else(|e| e.into_inner()).drawn.take()
 }
 
 /// The HUD-less ring's length for a swap chain of `buffers` back buffers.
@@ -311,6 +406,35 @@ fn the_frame_without_the_interface_is_the_capture_then_the_scene() {
 /// once, with its size.
 fn take_hudless() -> Option<(ID3D12Resource, [u32; 2])> {
     HUDLESS.lock().unwrap_or_else(|e| e.into_inner()).drawn.take()
+}
+
+/// The format of the interface alone (`DXGI_FORMAT`), 0
+/// before the first is drawn: `ui_buffer_format` for `slDLSSGSetOptions`.
+fn ui_format() -> u32 {
+    let held = UI.lock().unwrap_or_else(|e| e.into_inner());
+    if held.ring.is_empty() { 0 } else { held.format as u32 }
+}
+
+/// Presents in a row with the interface tagged before DLSS-G is asked to
+/// lay it over the generated frames again.
+const RECOMPOSE_AFTER: u32 = 8;
+
+/// Whether user interface recomposition is to be on, given the presents in
+/// a row the interface was tagged at (`run`, this one counted) and whether
+/// it is on: on after [`RECOMPOSE_AFTER`], kept while the run goes on, off
+/// at once when it breaks.
+fn wants_recomposition(run: u32, on: bool) -> bool {
+    run > 0 && (on || run >= RECOMPOSE_AFTER)
+}
+
+#[cfg(test)]
+#[test]
+fn recomposition_waits_for_a_run_of_interfaces_and_stops_at_once() {
+    assert!(!wants_recomposition(0, false));
+    assert!(!wants_recomposition(0, true));
+    assert!(!wants_recomposition(RECOMPOSE_AFTER - 1, false));
+    assert!(wants_recomposition(RECOMPOSE_AFTER, false));
+    assert!(wants_recomposition(1, true));
 }
 
 /// The format of the frames without the interface (`DXGI_FORMAT`), 0 before
@@ -1083,6 +1207,14 @@ struct State {
     stepped_down: bool,
     /// The `hud_less_buffer_format` `slDLSSGSetOptions` was last given.
     hudless_format: u32,
+    /// The `ui_buffer_format` and user interface
+    /// recomposition `slDLSSGSetOptions` was last given; whether it refused
+    /// recomposition (then the interface is tagged without it); and the
+    /// presents in a row the interface alone was tagged at.
+    ui_format: u32,
+    recompose: bool,
+    recompose_refused: bool,
+    ui_run: u32,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -1164,6 +1296,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     // The frame without the interface (`draw_hudless`).
     let hudless = take_hudless();
+    // The interface alone (`draw_ui`), only with the frame without it.
+    let ui = take_ui().filter(|_| hudless.is_some());
+    let mut ui_tagged = false;
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -1184,11 +1319,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             // not keep an earlier frame's (or a texture since let go).
             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
         };
-        // Always three: on the stack, not allocated each present.
+        // The interface alone, the window's size as the frame
+        // without it; a null tag when there is none for this present.
+        let mut ui_texture = ui.as_ref().map(|(texture, _)| abi::Resource::texture(texture.as_raw(), INPUT_STATE));
+        let ui_tag = if let (Some(texture), Some((_, ui_size))) = (ui_texture.as_mut(), ui.as_ref()) {
+            once!(info, size = ?ui_size, "Streamline: the interface alone tagged (UI colour and alpha)");
+            abi::ResourceTag::new(texture, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*ui_size))
+        } else {
+            abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
+        };
+        // Always four: on the stack, not allocated each present.
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             bare_tag,
+            ui_tag,
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -1197,6 +1342,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
         }
+        ui_tagged = ui_texture.is_some();
         once!(
             info,
             render = ?f.render,
@@ -1215,7 +1361,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -1223,11 +1369,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         // With the frame without the interface tagged alongside.
-        state.kept.push(Box::new((f.keep, hudless.map(|(texture, _)| texture))));
+        state.kept.push(Box::new((f.keep, hudless.map(|(texture, _)| texture), ui.map(|(texture, _)| texture))));
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
     }
+    state.ui_run = if ui_tagged { state.ui_run.saturating_add(1) } else { 0 };
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
@@ -1262,13 +1409,19 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     // The format of the frame without the interface, as drawn now: a change
     // (the first drawn, a new swap chain format) is given to DLSS-G too.
     let format = hudless_format();
-    if on == state.on && generated == state.generated && format == state.hudless_format {
+    // The interface laid over the generated frames again
+    // (`draw_ui`) once it has been tagged a few presents in a row, off at
+    // once at a present without it (a panel of the layer's shown, a frame
+    // whose interface is the title's own): it is set before that present.
+    let ui_format = ui_format();
+    let recompose = on && !state.recompose_refused && wants_recomposition(state.ui_run, state.recompose);
+    if on == state.on && generated == state.generated && format == state.hudless_format && ui_format == state.ui_format && recompose == state.recompose {
         return;
     }
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let try_set = |enable: bool, gen_count: u32| -> i32 {
+    let try_set = |enable: bool, gen_count: u32, recompose: bool| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
@@ -1276,12 +1429,24 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         options.color_width = size[0];
         options.color_height = size[1];
         options.hud_less_buffer_format = format;
+        options.ui_buffer_format = ui_format;
+        options.enable_user_interface_recomposition = abi::boolean(recompose);
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
-    let code = try_set(on, generated);
+    let mut recompose = recompose;
+    let mut code = try_set(on, generated, recompose);
+    if recompose && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
+        tracing::warn!(code, result = abi::result_name(code), "Streamline: DLSS Frame Generation refused user interface recomposition; the interface is tagged without it");
+        state.recompose_refused = true;
+        recompose = false;
+        code = try_set(on, generated, false);
+    }
+    if recompose != state.recompose {
+        tracing::info!(recompose, "Streamline: DLSS Frame Generation: the interface laid over the generated frames again");
+    }
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
@@ -1290,6 +1455,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.on = on;
         state.generated = generated;
         state.hudless_format = format;
+        state.ui_format = ui_format;
+        state.recompose = recompose;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1315,7 +1482,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let code = try_set(true, fallback);
+            let code = try_set(true, fallback, recompose);
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
@@ -1327,6 +1494,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 state.on = true;
                 state.generated = fallback;
                 state.hudless_format = format;
+                state.ui_format = ui_format;
+                state.recompose = recompose;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
