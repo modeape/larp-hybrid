@@ -293,12 +293,6 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
-// Packed SLOT_TABLES words reserve bits 29..=30 for raw-view alignment shifts
-// and bit 31 for BYTES_IN_HEAP/CONSTANTS_IN_HEAP, so every host view-heap
-// slot must fit within TABLE_SLOT_MASK (bits 0..=28).
-const _: () = assert!(PORTABLE_VIEWS - 1 <= larp_shader::emit::TABLE_SLOT_MASK);
-const _: () = assert!(UNCAPPED_VIEWS - 1 <= larp_shader::emit::TABLE_SLOT_MASK);
-
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -1194,12 +1188,6 @@ impl HostHeap {
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
         self.shifts.as_ref().map(|s| &s.1.buffer)
-    }
-
-    /// CPU shadow of raw view shifts by host slot (`Shifts::held`), for
-    /// packing into `SLOT_TABLES` words without reading upload memory back.
-    pub(crate) fn shifts_held(&self) -> Option<&[std::sync::atomic::AtomicU8]> {
-        self.shifts.as_ref().map(|s| &*s.1.held)
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
