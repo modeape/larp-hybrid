@@ -363,12 +363,10 @@ fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
         && !(key == "ds_haptics" && haptics_live)
 }
 
-/// Whether the Controls values to import wait for the next start: keyboard
-/// driving is read once at the title's start (`running`: what the title runs
-/// with), and the vehicle camera's auto-center only without its hook.
-fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
-    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
-        || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
+/// Whether the Controls values to import wait for the next start: only the vehicle camera's
+/// auto-center, without its hook (keyboard driving applies at once).
+fn controls_need_restart(c: &ControlsImport, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
+    !hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now)
 }
 
 /// Puts a checked plan into the menu: every value through the menu's own
@@ -431,7 +429,6 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     // Read before the import changes them: what runs now against what is asked.
     let controls_restart = controls_need_restart(
         &controls,
-        crate::vehicle::keyboard_driving(),
         mouse::vehicle_auto_center_mode(),
         crate::vehicle::auto_center_hook_active(),
     );
@@ -952,18 +949,18 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_driving_and_the_auto_center_without_its_hook_ask_for_a_restart() {
+    fn only_the_auto_center_without_its_hook_asks_for_a_restart() {
         let none = ControlsImport::default();
         let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
         let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
-        assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
-        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
-        assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
+        assert!(!controls_need_restart(&none, AutoCenterMode::Auto, false));
+        // Keyboard driving applies at once.
+        assert!(!controls_need_restart(&drive(true), AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(false), AutoCenterMode::Auto, false));
         // The auto-center is live with its hook, a restart without it.
-        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, false));
-        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), AutoCenterMode::Auto, false));
     }
 
     #[test]

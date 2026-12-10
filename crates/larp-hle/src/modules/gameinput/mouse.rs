@@ -262,14 +262,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "move_up",
         aliases: &["moveup"],
         label: "Move forward / Gas",
-        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
+        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section); otherwise LMB.",
         default_text: "W",
     },
     ControlMeta {
         key: "move_down",
         aliases: &["movedown"],
         label: "Move backward / Brake",
-        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise RMB.",
+        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section); otherwise RMB.",
         default_text: "S",
     },
     ControlMeta {
@@ -915,11 +915,9 @@ fn place_key(path: &std::path::Path) -> String {
 }
 
 fn default_controls_save_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    // Spaces and cmd's quotes trimmed, as for the folder variables.
+    if let Some(explicit) = larp_core::config::env_path("LARP_CONTROLS_INI") {
+        return explicit;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin) = exe.parent() {
@@ -1138,6 +1136,7 @@ fn sync_atomics(s: &LiveStore) {
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
+    crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
@@ -1158,22 +1157,15 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
             .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
             .is_ok_and(|v| v.trim() == "1");
-        let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
-            .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-            .ok()
-            .and_then(|v| AutoCenterMode::parse(&v))
-            .unwrap_or(AutoCenterMode::On);
+        let mut auto_center = default_vehicle_auto_center();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
         let mut loaded_path: Option<PathBuf> = None;
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
+        if let Some(explicit) = larp_core::config::env_path("LARP_CONTROLS_INI") {
+            candidates.push(explicit);
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(root) = exe.parent().and_then(|p| p.parent()) {
@@ -1462,8 +1454,7 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
-/// Saves whether W/S should drive the vehicle throttle and brake. The hook
-/// reads this preference at title startup, so the setting takes effect after a restart.
+/// Saves whether W/S should drive the vehicle throttle and brake. It takes effect at once.
 pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.keyboard_driving = on;
@@ -1983,6 +1974,14 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     })
 }
 
+fn default_vehicle_auto_center() -> AutoCenterMode {
+    std::env::var("LARP_VEHICLE_AUTO_CENTER")
+        .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
+        .ok()
+        .and_then(|v| AutoCenterMode::parse(&v))
+        .unwrap_or(AutoCenterMode::On)
+}
+
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
     let mut lines = vec![
         "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned(),
@@ -1990,7 +1989,6 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
-        "vehicle_auto_center = 1".to_owned(),
         format!(
             "keyboard_driving = {}",
             if keyboard_driving { "1" } else { "0" }
@@ -2011,7 +2009,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
+        s.vehicle_auto_center = default_vehicle_auto_center();
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
@@ -2113,6 +2111,14 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+fn reset_look_filter() {
+    let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+    f.vx = 0.0;
+    f.vy = 0.0;
+    f.last = None;
+    f.last_motion = None;
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
@@ -2124,12 +2130,10 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+    *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
-    let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
-    f.vx = 0.0;
-    f.vy = 0.0;
-    f.last = None;
-    f.last_motion = None;
+    reset_look_filter();
 }
 
 /// The saved look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`;
@@ -3089,7 +3093,16 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+/// Whether a Windows Alt system chord (`Alt+Enter`, `Alt+Tab`, `Alt+F4`) is
+/// currently held, so those keys do not leak into gameplay bindings or stick drags.
+fn is_alt_system_chord(keys: &[KeyState]) -> bool {
+    key_held(keys, 0x12) && (key_held(keys, 0x0D) || key_held(keys, 0x09) || key_held(keys, 0x73))
+}
+
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
+    if matches!(vk, 0x09 | 0x0D | 0x12 | 0x73 | 0xA4 | 0xA5) && is_alt_system_chord(keys) {
+        return false;
+    }
     match vk {
         0x01 => mb & MB_LEFT != 0,
         0x02 => mb & MB_RIGHT != 0,
@@ -3122,6 +3135,26 @@ fn is_mouse_vk(vk: u8) -> bool {
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
+
+fn mouse_stick_holds(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    direct_active: bool,
+    captured: bool,
+    map_open: bool,
+) -> (bool, bool, bool) {
+    let alt_chord = is_alt_system_chord(keys);
+    let rs_mouse_held = direct_active
+        && captured
+        && !alt_chord
+        && cfg.right_stick_mouse_vk != 0
+        && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk);
+    let drag_ok = captured && !map_open && !alt_chord;
+    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
+    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    (rs_mouse_held, left_drag_held, right_drag_held)
+}
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
@@ -3193,7 +3226,7 @@ fn eval_buttons(
         buttons |= A;
     }
 
-    if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
+    if any_bound_vk_held(keys, mb, &cfg.focus_vks) {
         buttons |= LEFT_STICK | RIGHT_STICK;
     }
 
@@ -3376,14 +3409,16 @@ fn phone_input_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
     })
 }
 
-/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+/// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
+/// and whether the right drag is the one pressed last.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
     left: Option<(f32, f32)>,
     right: Option<(f32, f32)>,
+    right_newest: bool,
 }
 
-static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, right_newest: false });
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -3414,6 +3449,27 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
     let pos = drag_step(slot.unwrap_or((0.0, 0.0)), dx, dy, range, invert_y);
     *slot = Some(pos);
     Some(drag_output(pos))
+}
+
+/// Advances both drags. With both held, the mouse moves only the one pressed
+/// last and the other stays where it was left, so a two-stick puzzle
+/// (hotwiring: each stick held at its own spot) can be set one stick at a time.
+fn advance_drags(d: &mut DragSticks, left_held: bool, right_held: bool, dx: f32, dy: f32, range: f32, invert_y: bool) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    if right_held && d.right.is_none() {
+        d.right_newest = true;
+    }
+    if left_held && d.left.is_none() {
+        d.right_newest = false;
+    }
+    let both = left_held && right_held;
+    let (left_moves, right_moves) = (!both || !d.right_newest, !both || d.right_newest);
+    let delta = |moves: bool| if moves { (dx, dy) } else { (0.0, 0.0) };
+    let (ldx, ldy) = delta(left_moves);
+    let (rdx, rdy) = delta(right_moves);
+    (
+        advance_drag(&mut d.left, left_held, ldx, ldy, range, invert_y),
+        advance_drag(&mut d.right, right_held, rdx, rdy, range, invert_y),
+    )
 }
 
 fn drag_range() -> f32 {
@@ -3608,25 +3664,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
-    // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
-    // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
-    // steers the 360-degree analog right stick directly with the mouse.
-    let rs_mouse_held = direct_active
-        && captured
-        && cfg.right_stick_mouse_vk != 0
-        && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
-        && !key_held(keys, 0x0D) // don't collide with Alt+Enter
-        && !key_held(keys, 0x09); // don't collide with Alt+Tab
-    // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
-    // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
-    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    // Right-Stick mouse hold (default Alt) and puzzle drag (`left_stick_drag` / `right_stick_drag`):
+    // temporarily pause direct camera look and steer the analog stick directly with the mouse,
+    // yielding to Windows Alt system chords (`Alt+Enter`, `Alt+Tab`, `Alt+F4`).
+    let (rs_mouse_held, left_drag_held, right_drag_held) =
+        mouse_stick_holds(&cfg, keys, mb, direct_active, captured, map_open);
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
-    if mouse_on_pad && !was_on_pad {
+    static WAS_WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
+    let was_wheel = WAS_WHEEL_OPEN.swap(wheel_open, Ordering::Relaxed);
+    if mouse_on_pad != was_on_pad || wheel_open != was_wheel {
         crate::mousehook::clear_motion();
+        reset_look_filter();
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
@@ -3752,11 +3802,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
-        let range = drag_range();
-        (
-            advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
-            advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
-        )
+        advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
     };
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
@@ -3809,10 +3855,71 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
+static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct StoreTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_path: PathBuf,
+    prev_raw_text: String,
+    prev_entries: HashMap<String, String>,
+    prev_sens: f32,
+    prev_invert_y: bool,
+    prev_wheel_invert: bool,
+    prev_auto_center: AutoCenterMode,
+    prev_keyboard_driving: bool,
+    prev_enabled: bool,
+    prev_profile: Profile,
+    temp_dir: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for StoreTestGuard {
+    fn drop(&mut self) {
+        let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+        s.path = std::mem::take(&mut self.prev_path);
+        s.raw_text = std::mem::take(&mut self.prev_raw_text);
+        s.entries = std::mem::take(&mut self.prev_entries);
+        s.sens = self.prev_sens;
+        s.invert_y = self.prev_invert_y;
+        s.wheel_invert = self.prev_wheel_invert;
+        s.vehicle_auto_center = self.prev_auto_center;
+        s.keyboard_driving = self.prev_keyboard_driving;
+        s.enabled = self.prev_enabled;
+        s.profile = self.prev_profile;
+        s.bindings = Arc::new(build_bindings(&s.entries));
+        sync_atomics(&s);
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn isolate_store_for_test(tag: &str) -> StoreTestGuard {
+    let lock = MOUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = std::env::temp_dir().join(format!("larp-store-{tag}-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
+    StoreTestGuard {
+        _lock: lock,
+        prev_path: std::mem::replace(&mut s.path, temp_dir.join("controls.ini")),
+        prev_raw_text: s.raw_text.clone(),
+        prev_entries: s.entries.clone(),
+        prev_sens: s.sens,
+        prev_invert_y: s.invert_y,
+        prev_wheel_invert: s.wheel_invert,
+        prev_auto_center: s.vehicle_auto_center,
+        prev_keyboard_driving: s.keyboard_driving,
+        prev_enabled: s.enabled,
+        prev_profile: s.profile,
+        temp_dir,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     #[cfg(windows)]
@@ -3902,6 +4009,47 @@ mod tests {
         let bound = bound_keys_of(&cfg);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
         assert!(keys_of(&bound, C::LeftStickUp).contains(&0x05));
+    }
+
+    #[test]
+    fn reset_leaves_vehicle_auto_center_to_the_launcher() {
+        // The settings store and launcher environment are process-wide. Give each
+        // case its own test process and a real controls.ini with an old override.
+        const CASE: &str = "LARP_TEST_RESET_CAMERA_EXPECTED";
+        if let Ok(expected) = std::env::var(CASE) {
+            let ini = PathBuf::from(std::env::var_os("LARP_CONTROLS_INI").unwrap());
+            assert!(ini.starts_with(std::env::temp_dir()));
+            assert_eq!(controls_path(), ini);
+            assert_eq!(vehicle_auto_center_mode(), AutoCenterMode::Auto);
+            let saved = reset_defaults().unwrap();
+            assert_eq!(saved, ini);
+            assert_eq!(vehicle_auto_center_mode().as_str(), expected);
+            let text = std::fs::read_to_string(saved).unwrap();
+            assert!(!parse_ini_text(&text).contains_key("vehicle_auto_center"));
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("larp-reset-camera-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("controls.ini");
+        let thread = std::thread::current();
+        for (value, expected) in [("0", "off"), ("1", "on")] {
+            std::fs::write(&ini, "vehicle_auto_center = auto\n").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture"])
+                .env("LARP_VEHICLE_AUTO_CENTER", value)
+                .env("LARP_CONTROLS_INI", &ini)
+                .env(CASE, expected)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4170,7 +4318,7 @@ mod tests {
         for key in ["move_up", "move_down"] {
             let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
             assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
-            assert!(m.about.contains("restart"), "{key}: {}", m.about);
+            assert!(!m.about.contains("restart"), "{key}: {}", m.about);
         }
     }
 
@@ -5087,6 +5235,22 @@ mod tests {
         assert_eq!(slot, None);
         let again = advance_drag(&mut slot, true, 0.0, 0.0, 400.0, false);
         assert_eq!(again, Some((0.0, 0.0)), "a new hold starts centered");
+    }
+
+    #[test]
+    fn with_both_drags_held_the_mouse_moves_only_the_one_pressed_last() {
+        let mut d = DragSticks::default();
+        let (left, right) = advance_drags(&mut d, true, false, 400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5) && right.is_none());
+        let (left, right) = advance_drags(&mut d, true, true, -400.0, 0.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5), "the left stick stays right");
+        assert!(right.is_some_and(|r| (r.0 + 1.0).abs() < 1e-5), "the right stick goes left");
+        let (left, right) = advance_drags(&mut d, true, true, 0.0, -400.0, 400.0, false);
+        assert!(left.is_some_and(|l| (l.0 - 1.0).abs() < 1e-5));
+        assert!(right.is_some_and(|r| r.1 > 0.5), "the newest drag keeps the mouse");
+        let (left, right) = advance_drags(&mut d, true, false, 0.0, 400.0, 400.0, false);
+        assert!(right.is_none());
+        assert!(left.is_some_and(|l| l.1 < -0.5), "alone again, the left drag takes the mouse back");
     }
 
     #[test]
@@ -6150,5 +6314,70 @@ mod tests {
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
+    }
+
+    #[test]
+    fn alt_system_chords_do_not_leak_into_buttons_or_stick_drag() {
+        let mut map = preset_entries(Profile::Classic);
+        map.insert("dpad_up".to_owned(), "F4".to_owned());
+        map.insert("right_stick_mouse".to_owned(), "ALT".to_owned());
+        map.insert("left_stick_drag".to_owned(), "ALT".to_owned());
+        map.insert("right_stick_drag".to_owned(), "ALT".to_owned());
+        let cfg = build_bindings(&map);
+
+        for (chord_vk, standalone_button) in [(0x0D, A), (0x09, LEFT_SHOULDER), (0x73, UP)] {
+            // Left/right Alt + Enter/Tab/F4 suppress both pad buttons and stick holds/drags.
+            for alt_vk in [0xA4, 0xA5] {
+                let chord = [ks(alt_vk), ks(chord_vk)];
+                assert_eq!(eval_buttons(&cfg, &chord, 0, false, false, true), 0);
+                assert_eq!(
+                    mouse_stick_holds(&cfg, &chord, 0, true, true, false),
+                    (false, false, false),
+                );
+            }
+            // Standalone Enter / Tab / F4 still emit their bound pad button.
+            assert_eq!(
+                eval_buttons(&cfg, &[ks(chord_vk)], 0, false, false, true),
+                standalone_button,
+            );
+        }
+
+        // Standalone Left/Right Alt activates right-stick mouse and stick drags normally.
+        for alt_vk in [0xA4, 0xA5] {
+            assert_eq!(
+                mouse_stick_holds(&cfg, &[ks(alt_vk)], 0, true, true, false),
+                (true, true, true),
+            );
+        }
+
+        // Non-Alt drag bindings (e.g. MOUSE4 / R) also yield while an Alt system chord is held.
+        let mut non_alt_drag = preset_entries(Profile::Classic);
+        non_alt_drag.insert("left_stick_drag".to_owned(), "MOUSE4".to_owned());
+        non_alt_drag.insert("right_stick_drag".to_owned(), "R".to_owned());
+        let cfg_non_alt = build_bindings(&non_alt_drag);
+        assert_eq!(
+            mouse_stick_holds(&cfg_non_alt, &[ks(b'R')], MB_X1, true, true, false),
+            (false, true, true),
+        );
+        for chord_vk in [0x0D, 0x09, 0x73] {
+            assert_eq!(
+                mouse_stick_holds(&cfg_non_alt, &[ks(0xA4), ks(chord_vk), ks(b'R')], MB_X1, true, true, false),
+                (false, false, false),
+            );
+        }
+    }
+
+    #[test]
+    fn discard_motion_clears_drag_state_and_right_stick_mouse_flag() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        RIGHT_STICK_MOUSE_ACTIVE.store(true, Ordering::Relaxed);
+        *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks {
+            left: Some((0.5, -0.5)),
+            right: Some((-0.8, 0.4)),
+            right_newest: false,
+        };
+        discard_motion();
+        assert!(!RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed));
+        assert_eq!(*DRAG.lock().unwrap_or_else(|e| e.into_inner()), DragSticks::default());
     }
 }

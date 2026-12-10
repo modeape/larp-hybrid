@@ -94,7 +94,13 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                 p95=number(line, r"95th percentile ([\d.]+)"),
                 worst=number(line, r"longest ([\d.]+)"),
             )
-        elif row and "dropped per frame:" in line and "ms" not in row:
+        elif row and "dropped per frame:" in line:
+            if "ms" in row:
+                # Another FPS report without a presents marker starts an untracked window.
+                if row.get("ms"):
+                    yield row
+                row = None
+                continue
             row.update({k: number(line, p) for k, p in HOST.items()})
         elif row and "card's time by what ran" in line:
             count = number(line, r"per frame over (\d+) frames")

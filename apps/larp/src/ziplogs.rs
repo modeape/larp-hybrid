@@ -528,7 +528,7 @@ fn controls_file(
     cwd: Option<&Path>,
     settings_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+    let explicit = explicit.and_then(|p| larp_core::config::env_path_value(std::ffi::OsStr::new(p)));
     explicit
         .into_iter()
         .chain([
@@ -1054,6 +1054,9 @@ mod place_tests {
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
         assert_eq!(controls_file(Some(&given), &root, &bin, None, None), Some(elsewhere.clone()));
+        // cmd keeps the quotes of `set LARP_CONTROLS_INI="D:\my keys\controls.ini"`.
+        let quoted = format!("\"{}\" ", elsewhere.display());
+        assert_eq!(controls_file(Some(&quoted), &root, &bin, None, None), Some(elsewhere.clone()));
         // A path given that is not there: larp goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
         assert_eq!(

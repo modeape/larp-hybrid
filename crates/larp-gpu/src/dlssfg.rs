@@ -1328,6 +1328,28 @@ fn four_x_anchor_preserves_the_title_deadline() {
 
 #[cfg(test)]
 #[test]
+fn four_x_wake_past_the_cap_keeps_the_title_deadline() {
+    // The pacer's own path at 4x: a 32 ms title interval, a fence wake at
+    // 25 ms, the shift capped by `anchor_wait_cap` (7 ms).
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let most = anchor_wait_cap(Duration::from_millis(32), 3);
+    assert_eq!(most, Duration::from_millis(7));
+    let took = Duration::from_millis(25);
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, took.min(most));
+    assert_eq!(pending.back().map(|&(at, _)| at), Some(at(24)));
+    // A uniform shift would leave `Kept` due at 31 ms and show `Generated(2)` at 25.
+    assert!(take_due(&mut pending, start + took) == Some((Shown::Kept, 2)));
+    assert!(pending.is_empty());
+}
+
+#[cfg(test)]
+#[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);

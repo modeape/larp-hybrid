@@ -107,7 +107,7 @@ The report includes the build, runtime, console profile, hardware model and memo
 ## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
 
 - **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
-- **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
+- **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`. A folder whose name has a `;` or `#` goes in double quotes (`pipeline_cache_dir = "D:\My #1 games\pipelines"`); unquoted, a `;` or `#` starts a comment.
 - **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
 - **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
 
@@ -115,21 +115,17 @@ The report includes the build, runtime, console profile, hardware model and memo
 
 ## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Larp)
 
-Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
-
-1. **Close the game completely.**
-2. Open your source save directory:
+1. Close the game. Find the source profile containing **both** `saves\` and `storage\`. If either folder is missing, stop before moving anything at the destination. Keep the source intact. Common source locations include
    - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
    - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
-3. Copy **both** the **`saves`** folder and the **`storage`** folder.
-4. Paste both folders into the active data directory's `7952987A` folder:
-   - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`, because those launchers set `LARP_DATA_DIR` to the package's `data` folder.
-   - **Custom launcher / custom data directory**: `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`, where `<data_dir>` is the effective `LARP_DATA_DIR` value. Run `larp.exe config` in the same environment to see it.
+   - If an earlier copy created `7952987A\7952987A\saves\`, the inner `7952987A\` is a separate profile. Choose it as the source only if it contains the saves you want and both folders are present.
+2. Locate the destination profile using the launcher you normally use.
+   - With the packaged Windows `series-s.cmd` or `series-x.cmd`, open `data\7952987A\` in the `Larp\` folder containing that launcher. If the launcher prints a `log:` path ending in `logs\play.log`, the folder containing `logs` is the package root.
+   - With a custom launcher, run `larp.exe config` in its environment and open `7952987A\` under the reported `data_dir`.
+3. If both paths name the same profile, stop here. If the destination already contains `saves\` or `storage\`, move those destination folders to a new backup folder outside both profiles. Leave the destination’s other files in place.
+4. Create the destination `7952987A\` folder if needed. Once neither destination folder exists, copy `saves\` and `storage\` from the chosen source directly into the destination. For a nested source, this copies both folders up one level and leaves the originals intact. Wait for both copies to finish without errors before starting the game. If either copy fails, keep the game closed and move the partial copies aside before retrying or restoring the backup.
 
-
-
-> [!IMPORTANT]
-> If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Larp\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
+A folder merge can leave two versions of the same save slot together. LARP opens the highest complete numbered version and can remove older versions, including the one just copied. To restore the backup, close the game, move the imported folders aside, and return the backed-up folders to the destination profile.
 
 ---
 

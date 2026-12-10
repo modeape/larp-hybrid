@@ -1858,10 +1858,12 @@ pub(crate) fn log(frames: f64) {
             .map(|(n, w)| format!("{} {w}", n.load(Relaxed)))
             .collect();
         let [taken, taken_bytes] = taken_now();
+        let [packed, packed_heaps, packed_refused] = crate::copyheaps::counts();
         tracing::debug!(
             "  memory the GPU owns: {} alias pool ranges ({}) and {taken} taken buffers of the write-combined heap \
              ({:.1} MB); {copies} host copies alive in the card's memory ({:.1} MB), {windows} of them windows \
-             outside buffers; since the start: {}",
+             outside buffers; small copies (theirs and buffer objects') packed in heaps they share since the start: \
+             {packed} in {packed_heaps} heaps, {packed_refused} refused; since the start: {}",
             owned.len(),
             owned.iter().map(|(b, n)| format!("{b:#x}+{n:#x}")).collect::<Vec<_>>().join(", "),
             taken_bytes as f64 / 1e6,

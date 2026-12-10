@@ -212,6 +212,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
+        // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
+        // without a 1-poll fallback into `smooth_mouse_stick`.
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
     let (dx, dy) = take_motion(block as usize);
@@ -406,5 +410,19 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn camera_live_is_true_immediately_after_fresh_last_look() {
+        let prev_base = super::BASE.swap(0x1000, std::sync::atomic::Ordering::SeqCst);
+        let prev_last = super::LAST_LOOK_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
+        let prev_wheel = super::RADIAL_WHEEL_CACHED.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let prev_wheel_us = super::RADIAL_WHEEL_CACHED_US.swap(super::now_us(), std::sync::atomic::Ordering::SeqCst);
+        let live = super::camera_live();
+        super::BASE.store(prev_base, std::sync::atomic::Ordering::SeqCst);
+        super::LAST_LOOK_US.store(prev_last, std::sync::atomic::Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED.store(prev_wheel, std::sync::atomic::Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED_US.store(prev_wheel_us, std::sync::atomic::Ordering::SeqCst);
+        assert!(live);
     }
 }

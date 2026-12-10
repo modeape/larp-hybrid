@@ -401,7 +401,7 @@ pub(crate) fn say(why: &str) {
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
-    if let Some(dir) = std::env::var_os("LARP_DATA_DIR") {
+    if let Some(dir) = larp_core::config::env_path("LARP_DATA_DIR") {
         use std::io::Write;
         if let Ok(mut file) =
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))

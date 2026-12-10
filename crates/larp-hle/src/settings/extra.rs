@@ -6,8 +6,9 @@
 //! shader heap (read at the start, set by `larp nv-profile` as
 //! Administrator).
 
-use std::path::PathBuf;
 use std::sync::Mutex;
+
+use crate::modules::gameinput::mouse;
 
 use super::State;
 use super::menu;
@@ -203,56 +204,28 @@ pub(super) fn name(text: &'static str) -> &'static str {
     larp_core::i18n::lookup(text).unwrap_or(text)
 }
 
-/// The `controls.ini` the layer reads: the first of its places that is
-/// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
-fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
-    }
-    let exe = std::env::current_exe().ok();
-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
-        places.push(root.join("controls.ini"));
-        places.push(root.join("data").join("7952987A").join("controls.ini"));
-    }
-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
-    places.extend(beside.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        places.push(cwd.join("controls.ini"));
-    }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
-}
-
-fn controls_value(key: &str) -> Option<String> {
-    controls_value_at(&controls_path(), key)
-}
-
 /// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
 /// it (UTF-16 or a code page too).
+#[cfg(test)]
 fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
-    controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
+    controls_value_in(&mouse::decode_controls(&std::fs::read(path).ok()?), key)
 }
 
 /// `key`'s value in a `controls.ini` text as the game reads it
 /// (`crate::modules::gameinput::mouse`): its last line, empty values and a
 /// byte order mark skipped.
+#[cfg(test)]
 fn controls_value_in(text: &str, key: &str) -> Option<String> {
-    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
-}
-
-/// `key = to` in `controls.ini`, its other lines kept.
-fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
-    set_controls_value_at(&controls_path(), key, to)
+    mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
 }
 
 /// `key = to` in the `controls.ini` at `path`, decoded as the game reads it
 /// (UTF-16 or a code page too). A file that is there but cannot be read is
 /// left as it is: written from nothing, it would lose every other line.
+#[cfg(test)]
 fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io::Result<()> {
     let text = match std::fs::read(path) {
-        Ok(bytes) => crate::modules::gameinput::mouse::decode_controls(&bytes),
+        Ok(bytes) => mouse::decode_controls(&bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
             tracing::warn!(path = %path.display(), %e, "controls.ini not read, so not written");
@@ -280,6 +253,36 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
+/// Matches a numeric sensitivity (e.g. `1.50` from `mouse::look_sensitivity()`)
+/// against `Start::values` (e.g. `"1.5"`), returning the closest option index.
+fn sensitivity_value_index(values: &[(&str, &str)], sens: f32) -> usize {
+    values
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (v, _))| v.parse::<f32>().ok().map(|n| (idx, (n - sens).abs())))
+        .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn current_controls_index(o: &Start) -> usize {
+    match o.key {
+        "sensitivity" => sensitivity_value_index(o.values, mouse::look_sensitivity()),
+        "invert_y" => {
+            let wanted = if mouse::look_invert_y() { "1" } else { "0" };
+            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
+        }
+        "wheel_invert" => {
+            let wanted = if mouse::wheel_invert() { "1" } else { "0" };
+            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
+        }
+        "vehicle_auto_center" => {
+            let wanted = mouse::vehicle_auto_center_mode().ini_value();
+            o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0)
+        }
+        _ => default_of(o),
+    }
+}
+
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
@@ -290,11 +293,12 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
     }
-    let kept = match o.store {
-        Store::Menu => menu::value(s, o.key),
-        Store::Controls => controls_value(o.key),
-    };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+    match o.store {
+        Store::Menu => menu::value(s, o.key)
+            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+            .unwrap_or_else(|| default_of(o)),
+        Store::Controls => current_controls_index(o),
+    }
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
@@ -342,9 +346,29 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
+            let res = match o.key {
+                "sensitivity" => value
+                    .parse::<f32>()
+                    .map_err(|e| e.to_string())
+                    .and_then(mouse::set_sensitivity),
+                "invert_y" => mouse::set_invert_y(value == "1"),
+                "wheel_invert" => mouse::set_wheel_invert(value == "1"),
+                "vehicle_auto_center" => mouse::AutoCenterMode::parse(value)
+                    .ok_or_else(|| format!("invalid auto-center mode: {value}"))
+                    .and_then(mouse::set_vehicle_auto_center_mode),
+                other => Err(format!("unknown controls option: {other}")),
+            };
+            if let Err(e) = res {
                 println!("settings       menu: controls.ini not written ({e})");
             }
+            let now = o.key != "vehicle_auto_center" || crate::vehicle::auto_center_hook_active();
+            println!(
+                "settings       menu: {} -> {}{}",
+                o.key,
+                name(o.values[to].1),
+                if now { "" } else { " at the next start" }
+            );
+            return;
         }
     }
     if o.key.starts_with("panel_") {
@@ -798,5 +822,52 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    #[test]
+    fn store_controls_matches_numeric_sensitivity_and_updates_live_store() {
+        let sens_idx = start("sensitivity").expect("sensitivity start");
+        let inv_idx = start("invert_y").expect("invert_y start");
+        let wheel_idx = start("wheel_invert").expect("wheel_invert start");
+        let ac_idx = start("vehicle_auto_center").expect("vehicle_auto_center start");
+
+        // `1.50` written by `mouse::set_sensitivity` must match `"1.5"` in STARTS.
+        assert_eq!(
+            STARTS[sens_idx].values[sensitivity_value_index(STARTS[sens_idx].values, 1.50)].0,
+            "1.5"
+        );
+        assert_eq!(
+            STARTS[sens_idx].values[sensitivity_value_index(STARTS[sens_idx].values, 1.00)].0,
+            "1"
+        );
+
+        let _guard = mouse::isolate_store_for_test("extra-live");
+        let mut s = State {
+            path: std::env::temp_dir().join("larp-extra-live-dummy.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let pick_15 = STARTS[sens_idx].values.iter().position(|(v, _)| *v == "1.5").unwrap();
+        set(&mut s, sens_idx, pick_15);
+        assert!((mouse::look_sensitivity() - 1.5).abs() < 1e-4);
+        assert_eq!(current(&s, sens_idx), pick_15);
+
+        set(&mut s, inv_idx, 1);
+        assert!(mouse::look_invert_y());
+        assert_eq!(current(&s, inv_idx), 1);
+
+        set(&mut s, wheel_idx, 1);
+        assert!(mouse::wheel_invert());
+        assert_eq!(current(&s, wheel_idx), 1);
+
+        let pick_auto = STARTS[ac_idx].values.iter().position(|(v, _)| *v == "auto").unwrap();
+        set(&mut s, ac_idx, pick_auto);
+        assert_eq!(mouse::vehicle_auto_center_mode(), mouse::AutoCenterMode::Auto);
+        assert_eq!(current(&s, ac_idx), pick_auto);
     }
 }

@@ -465,6 +465,12 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
+
+    #[test]
+    fn ui_pool_for_3840x1200_keeps_the_authored_and_virtual_hud_layouts() {
+        assert_eq!(ui_pool_bytes_for(3840, 1200), 102 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((6912, 2160), (3840, 1200)), 154 << 20);
+    }
 }
 
 #[cfg(test)]

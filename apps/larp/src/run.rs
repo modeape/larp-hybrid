@@ -31,7 +31,7 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_dir(exe);
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -224,7 +224,7 @@ pub fn run(
     }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if uses_native_ultrawide(res) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -343,6 +343,31 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+fn uses_native_ultrawide(size: (u32, u32)) -> bool {
+    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+}
+
+#[cfg(test)]
+#[test]
+fn native_ultrawide_modes_are_explicit_startup_choices() {
+    use larp_game::settings::{SETTINGS, When, size_of};
+
+    let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
+    assert!(matches!(setting.when, When::Start(_)));
+    for (label, size) in [
+        ("3840x1200", (3840, 1200)),
+        ("3440x1440", (3440, 1440)),
+        ("5120x1440", (5120, 1440)),
+    ] {
+        let choice = setting.choices.iter().find(|c| c.text == label);
+        assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
+        assert!(uses_native_ultrawide(size), "{label}");
+    }
+    assert!(!uses_native_ultrawide((3840, 2160)));
+    assert!(!uses_native_ultrawide((2560, 800)));
+    assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
@@ -974,7 +999,7 @@ mod prompt_style_tests {
 /// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_dir(exe);
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
@@ -1153,6 +1178,40 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
             );
             None
         }
+    }
+}
+
+/// Directory containing `exe`. `Path::parent` returns `Some("")` for a bare
+/// filename like `game.exe`; map that to `"."` so `std::path::absolute` and
+/// `G:` virtual-drive mounting resolve against the current working directory
+/// instead of an empty root path.
+fn title_dir(exe: &Path) -> &Path {
+    exe.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(test)]
+mod title_dir_tests {
+    use super::title_dir;
+    use std::path::Path;
+
+    #[test]
+    fn bare_filename_resolves_to_current_directory() {
+        let dir = title_dir(Path::new("game.exe"));
+        assert_eq!(dir, Path::new("."));
+        assert!(
+            std::path::absolute(dir).is_ok(),
+            "title_dir must be accepted by std::path::absolute for G: mounting"
+        );
+    }
+
+    #[test]
+    fn explicit_directories_are_preserved() {
+        assert_eq!(title_dir(Path::new(r".\game.exe")), Path::new("."));
+        assert_eq!(title_dir(Path::new(r"sub\game.exe")), Path::new("sub"));
+        assert_eq!(title_dir(Path::new(r"D:\titles\game.exe")), Path::new(r"D:\titles"));
+        assert_eq!(title_dir(Path::new(r"D:\game.exe")), Path::new(r"D:\"));
     }
 }
 

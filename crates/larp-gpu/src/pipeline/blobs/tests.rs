@@ -493,6 +493,20 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("OFF")));
 }
 
+#[test]
+fn prepare_host_skips_vkd3d_app_cache_when_blobs_are_off() {
+    assert_eq!(vkd3d_app_cache_config(true, true, false, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, false, "no_descriptor_heap"), None);
+    assert_eq!(vkd3d_app_cache_config(false, true, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, false, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, true, ""), Some(APP_CACHE.to_owned()));
+    assert_eq!(
+        vkd3d_app_cache_config(true, true, true, "no_descriptor_heap"),
+        Some(format!("no_descriptor_heap,{APP_CACHE}"))
+    );
+    assert_eq!(vkd3d_app_cache_config(true, true, true, "no_descriptor_heap,pipeline_library_app_cache"), None);
+}
+
 /// The only user of [`in_play`] among the tests, so no other test writes
 /// these counters.
 #[test]

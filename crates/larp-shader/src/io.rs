@@ -6,7 +6,8 @@
 //! `v_interp_p2` (and their f16 forms) evaluate an attribute from a pair of
 //! barycentrics; `v_interp_mov` reads one vertex's value. After the 32-bit
 //! export patch ([`NativeProgram::patched_code`]) exports carry plain
-//! 32-bit values: `mrt<n>` is render target n, `mrtz` depth, stencil and
+//! 32-bit values: `mrt<n>` is color export slot n (which can be compacted
+//! across enabled render targets), `mrtz` depth, stencil and
 //! sample mask, `null` nothing. A lane whose EXEC bit is clear at the
 //! export that ends the program (`done`) is discarded: that export's guard
 //! after structurisation.

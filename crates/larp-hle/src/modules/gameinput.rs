@@ -684,14 +684,26 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert_eq!((held_past, btns_past), (menu::RIGHT, 0));
     assert!(!sw.active(held_past, btns_past, &vks_past, t1));
 
-    // Even if the stick was deflected past 0.5 at the moment of close, the
-    // swallow still clears cleanly at SWALLOW_MAX.
-    let held_past_close = PadState { buttons: B, left_x: 0.55, ..Default::default() };
-    let (h, b, v) = menu_poll_state(&[Some(held_past_close), None, None, None], &[]);
-    assert_eq!((h, b), (menu::BACK | menu::RIGHT, B));
+    // The same stick direction on both sides of closing F10 must not extend
+    // the block once the digital closer releases (#3646).
+    let held_left = PadState { left_x: -0.55, ..Default::default() };
+    let pads_left = [Some(held_left), None, None, None];
+    let (left, buttons, keys) = menu_poll_state(&pads_left, &[]);
+    assert_eq!((left, buttons), (menu::LEFT, 0));
+    let closing = PadState { buttons: B, ..held_left };
+    let (h, b, v) = menu_poll_state(&[Some(closing), None, None, None], &[]);
     let sw_deflected = menu::Swallow::start(h, b, &v, t0);
-    assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
-    assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
+    assert!(sw_deflected.active(h, b, &v, t1));
+    assert!(!sw_deflected.active(left, buttons, &keys, t1));
+
+    // A real D-pad or keyboard Left still blocks until it releases, even
+    // when the stick keeps producing that same menu action.
+    let dpad = menu::Swallow::start(menu::LEFT, LEFT, &[], t0);
+    assert!(dpad.active(left, LEFT, &[], t1));
+    assert!(!dpad.active(left, 0, &[], t1));
+    let arrow = menu::Swallow::start(menu::LEFT, 0, &[0x25], t0);
+    assert!(arrow.active(left, 0, &[0x25], t1));
+    assert!(!arrow.active(left, 0, &[], t1));
 
     // Controller close chord (View+Menu) with analog drift stays swallowed
     // across a slow (~1 s) hold while either chord button is held, then

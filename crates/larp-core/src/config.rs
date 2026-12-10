@@ -86,7 +86,7 @@ pub fn env_path(name: &str) -> Option<PathBuf> {
 /// An environment value as a path: surrounding spaces and quotes go, as cmd
 /// keeps them (`set LARP_CACHE_DIR="D:\my cache"`); a value that is no
 /// Unicode is taken as it is. Empty after that, as unset.
-fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+pub fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
     if v.is_empty() { None } else { Some(PathBuf::from(v)) }
 }

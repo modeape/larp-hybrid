@@ -160,6 +160,28 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["vram_used_mb"], 2)
         self.assertEqual(result["coverage"]["shared_used_mb"], 2)
 
+    def test_fps_without_marker_cannot_supply_memory_to_previous_window(self):
+        marker = " times between presents over 60 frames: median 16, 95th percentile 20, longest 24"
+        fps = "60 fps, 16.7 ms/frame, 4000 draws/frame; dropped per frame: 0"
+        memory = ("card memory, the system's count: the card's own in use {} MB of a budget of 8192 MB, "
+                  "the PC's shared with the card in use 512 MB of 16384 MB")
+        end = frame_report.timestamp("2026-01-01T00:00:05Z")
+        for original in (4096, None):
+            with self.subTest(original=original):
+                lines = ["2026-01-01T00:00:00Z" + marker, fps]
+                if original is not None:
+                    lines.append(memory.format(original))
+                lines.extend([
+                    "2026-01-01T00:00:06Z " + fps,
+                    "2026-01-01T00:00:06Z " + memory.format(7168),
+                    "2026-01-01T00:00:08Z" + marker, fps, memory.format(2048),
+                ])
+                result = frame_report.summarize(list(frame_report.windows(lines, end=end)))
+                self.assertEqual(result["peak_vram_used_mb"], original)
+                self.assertEqual(result["coverage"]["vram_used_mb"], int(original is not None))
+                rows = list(frame_report.windows(lines))
+                self.assertEqual([r.get("vram_used_mb") for r in rows], [original, 2048])
+
     def test_cli_reads_a_log_whatever_its_byte_order_mark(self):
         # The launchers log through Windows PowerShell's Tee-Object, which writes UTF-16 LE with a mark.
         text = (

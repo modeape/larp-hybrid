@@ -54,7 +54,7 @@ pub fn mfg_loaded() -> bool {
 /// `LARP_MFG_UNLOCKER_DLL`, or the unlocker itself in larp's folder
 /// ([`mfg_installed`]).
 fn mfg_asked() -> bool {
-    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty())
+    larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some()
         || larp_hle::mfg::enabled()
         || mfg_installed().is_some()
 }
@@ -72,7 +72,7 @@ fn mfg_installed() -> Option<PathBuf> {
     installed_unlocker(
         found,
         larp_hle::mfg::explicitly_off(),
-        larp_hle::mfg::enabled() || std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()),
+        larp_hle::mfg::enabled() || larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some(),
     )
 }
 
@@ -87,10 +87,7 @@ fn installed_unlocker(found: Option<PathBuf>, off: bool, asked: bool) -> Option<
 /// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
 /// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
-    if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
+    if let Some(explicit) = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL") {
         return vec![explicit];
     }
     let mut dirs = Vec::new();
@@ -212,7 +209,7 @@ pub fn load_mfg() {
     if !mfg_asked() {
         return;
     }
-    let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
+    let explicit_dll = larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some();
     let installed = mfg_installed();
     if let Some(dll) = &installed {
         tracing::info!(
@@ -860,7 +857,7 @@ mod fg_choice_tests {
 
     #[test]
     fn mfg_candidates_falls_back_to_winmm_beside_exe() {
-        if std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+        if larp_core::config::env_path("LARP_MFG_UNLOCKER_DLL").is_some() {
             return;
         }
         let cands = mfg_candidates();

@@ -16,6 +16,47 @@ pub(super) struct Entry<'a> {
     pub(super) value: &'a str,
 }
 
+/// A `key = value` line's value (the text after `=`) split into the value
+/// and where its inline comment starts, if it has one.
+///
+/// As before, a `;` or `#` anywhere in a plain value starts a comment
+/// (`x;note`, `x ; note`). A value in double quotes is read up to its
+/// closing quote, so it can hold either: `"D:\My #1 games\cache" ; mine` is
+/// the folder and a comment. The closing quote is the first quote followed
+/// by spaces and then a comment, or, with none, the last quote followed only
+/// by spaces; so a value may hold quotes itself (`""a" b"` is `"a" b`), and
+/// a comment that holds or ends in a quote stays a comment (`"b" ; x"` is
+/// `b`). A value with no such quote (`"a"junk`, `"no end`) is read the plain
+/// way, whole up to its comment. The menu's save writes quotes itself when a
+/// value needs them ([`written`]), and what it writes reads back, except a
+/// value holding a quote then spaces and a `;` or `#`, which no line can
+/// tell from a value and a comment (a Windows path holds no quote).
+fn split_value(value: &str) -> (&str, Option<usize>) {
+    let start = value.len() - value.trim_start().len();
+    if let Some(rest) = value[start..].strip_prefix('"') {
+        let mut quotes = rest.match_indices('"').map(|(at, _)| at);
+        let end = quotes.clone().find(|&at| rest[at + 1..].trim_start().starts_with([';', '#'])).or_else(|| quotes.next_back().filter(|&at| rest[at + 1..].trim().is_empty()));
+        if let Some(end) = end {
+            let after = start + 1 + end + 1;
+            let comment = value[after..].find([';', '#']).map(|at| after + at);
+            return (&rest[..end], comment);
+        }
+    }
+    let comment = value.find([';', '#']);
+    (value[..comment.unwrap_or(value.len())].trim(), comment)
+}
+
+/// `value` as the menu's save writes it: in double quotes when, written
+/// plain, it would not read back as itself (a `;` or `#` in it, spaces at
+/// either end, or a leading quote).
+fn written(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.contains([';', '#']) || value.trim() != value || value.starts_with('"') {
+        format!("\"{value}\"").into()
+    } else {
+        value.into()
+    }
+}
+
 /// A line's key and value, if it is a `key = value` line.
 fn entry(line: &str) -> Option<(&str, &str)> {
     let t = line.trim();
@@ -23,15 +64,14 @@ fn entry(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (key, value) = t.split_once('=')?;
-    let value = value.split([';', '#']).next().unwrap_or("");
-    Some((key.trim(), value.trim()))
+    Some((key.trim(), split_value(value).0))
 }
 
 /// A `key = value` line's inline comment, from its `;` or `#` on (what
 /// [`entry`] leaves out of the value), trailing spaces left out.
 fn inline_comment(line: &str) -> Option<&str> {
     let (_, value) = line.split_once('=')?;
-    let at = value.find([';', '#'])?;
+    let at = split_value(value).1?;
     Some(value[at..].trim_end())
 }
 
@@ -86,7 +126,7 @@ impl File {
     /// at the end of the file. The replaced line's inline comment stays
     /// after the new value.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
-        let line = format!("{key} = {value}");
+        let line = format!("{key} = {}", written(value));
         if let Some(i) = self
             .lines
             .iter()
@@ -177,6 +217,8 @@ fn localize_start_reason(why: &str) -> &str {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+        "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
+        "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
         _ => return why,
     };
     larp_core::i18n::text(key)
@@ -267,6 +309,83 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_value_ends_at_its_first_semicolon_or_hash_as_before() {
+        let file = File::parse("[picture]\na = x;note\nb = x#note\nc = x ; note\nd = ; nothing\ne = D:\\C# games\n");
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("a", "x"), ("b", "x"), ("c", "x"), ("d", ""), ("e", "D:\\C")]);
+    }
+
+    #[test]
+    fn a_quoted_value_keeps_its_semicolons_and_hashes() {
+        let file = File::parse(concat!(
+            "[untested]\n",
+            "a = \"D:\\My #1 games\\cache\" ; mine\n",
+            "b = \"E:\\a ; b\"#note\n",
+            "c = \"D:\\C# games\"\n",
+            "d = \" padded \"\n",
+            "e = \"no end ; cut\n",
+            "f = \"\"a\" b\" ; q\n",
+            "g = \"a\"junk ; j\n",
+            "h = a\"b\n",
+            "i = \"b\" ; x\"\n",
+            "j = \"b\" ; x\"y\n",
+            "k = \"D:\\games\" ; \"old\"\n",
+        ));
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(
+            entries,
+            [
+                ("a", "D:\\My #1 games\\cache"),
+                ("b", "E:\\a ; b"),
+                ("c", "D:\\C# games"),
+                ("d", " padded "),
+                ("e", "\"no end"),
+                ("f", "\"a\" b"),
+                ("g", "\"a\"junk"),
+                ("h", "a\"b"),
+                ("i", "b"),
+                ("j", "b"),
+                ("k", "D:\\games"),
+            ]
+        );
+        let comments: Vec<Option<&str>> = file.lines.iter().skip(1).map(|l| inline_comment(l)).collect();
+        assert_eq!(
+            comments,
+            [
+                Some("; mine"),
+                Some("#note"),
+                None,
+                None,
+                Some("; cut"),
+                Some("; q"),
+                Some("; j"),
+                None,
+                Some("; x\""),
+                Some("; x\"y"),
+                Some("; \"old\""),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_saved_from_the_menu_reads_back_whole() {
+        for folder in ["D:\\My #1 games\\cache", "D:\\My ; archive\\cache", "D:\\C# games", "E:\\a;b", "\"foo", "\"a\" b\"", " x\" "] {
+            let mut file = File::parse("[untested]\npipeline_cache_dir = D:\\old ; moved\n");
+            file.set("pipeline_cache_dir", folder, Page::Untested);
+            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
+            let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+            assert_eq!(entries, [("pipeline_cache_dir", folder)], "{folder}");
+            // Saved again, the comment is still found after the quotes.
+            file.set("pipeline_cache_dir", folder, Page::Untested);
+            assert_eq!(file.text(), format!("[untested]\npipeline_cache_dir = \"{folder}\" ; moved\n"));
+        }
+        // A value that needs no quotes is written plain, as before.
+        let mut file = File::parse("[untested]\npipeline_cache_dir = \"D:\\x #1\"\n");
+        file.set("pipeline_cache_dir", "D:\\larp cache", Page::Untested);
+        assert_eq!(file.text(), "[untested]\npipeline_cache_dir = D:\\larp cache\n");
+    }
+
+    #[test]
     fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
         let mut file = File::parse("[picture]\nupscaler = fsr ; best on my card\nreflex = on # boost stutters\nsharpening = 0.5\n");
         file.set("upscaler", "dlss", Page::Picture);
@@ -278,5 +397,46 @@ mod tests {
         );
         let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
         assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
+    }
+
+    /// The reasons already mapped to a locale key keep their localised text
+    /// under the default (English) catalog.
+    #[test]
+    fn mapped_start_reasons_keep_their_localised_text() {
+        let mapped = [
+            ("the title makes its window and back buffers at this size once, at start", "setting.start_reason.resolution"),
+            ("no hook of the condition of the settings manager's update", "setting.start_reason.no_update_hook"),
+            ("neither DLSS nor FSR is there, or no hook of the title's frame reset", "setting.start_reason.no_upscaler_or_reset"),
+        ];
+        for (why, key) in mapped {
+            let expected = larp_core::i18n::format("menu.effect.start", &[&larp_core::i18n::text(key)]);
+            assert_eq!(when_localized(When::Start(why)), expected);
+        }
+    }
+
+    /// The two reasons that used to fall through to raw English (upload
+    /// buffers, HUD reset) now have locale keys of their own: the key must
+    /// exist in the catalog (not fall back to the raw key) and the menu
+    /// text must be built from the catalog entry, like the mapped reasons.
+    #[test]
+    fn unmapped_start_reasons_have_locale_keys() {
+        for (why, key) in [
+            (
+                "host GPU upload buffers are chosen once at device startup",
+                "setting.start_reason.upload_buffers",
+            ),
+            (
+                "the experimental HUD frame reset is unavailable",
+                "setting.start_reason.hud_reset",
+            ),
+        ] {
+            assert!(
+                larp_core::i18n::lookup(key).is_some(),
+                "{key} is missing from every locale catalog"
+            );
+            let out = when_localized(When::Start(why));
+            let expected = larp_core::i18n::format("menu.effect.start", &[&larp_core::i18n::text(key)]);
+            assert_eq!(out, expected);
+        }
     }
 }
