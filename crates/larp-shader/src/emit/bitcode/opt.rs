@@ -620,7 +620,6 @@ impl Module {
                     if passes & DEAD != 0 && !dead_clean {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
-                        let effects = effects.as_deref().expect("effects computed");
                         reached = Some(self.drop_dead_insts(effects));
                         dead_clean = true;
                     }
@@ -4645,439 +4644,6 @@ mod tests {
         assert!(matches!(set.get_or_insert(&insts, &types, 3), Lookup::Hit(V::Inst(1))));
         assert_eq!(set.len, 3);
     }
-
-    fn inst_id(v: V) -> u32 {
-        match v {
-            V::Inst(i) => i,
-            _ => panic!("expected an instruction, got {v:?}"),
-        }
-    }
-
-    fn in_block(m: &Module, b: usize, v: V) -> bool {
-        m.blocks[b].body.contains(&inst_id(v))
-    }
-
-    /// `entry: CondBr(n > 0, head, exit)`, `head` a one-block loop holding
-    /// invariant values that may and may not leave it.
-    struct GuardedLoop {
-        k: Kit,
-        head: usize,
-        hoist: Vec<V>,
-        stay: Vec<V>,
-    }
-
-    fn guarded_loop() -> GuardedLoop {
-        let mut k = kit();
-        let i32t = k.m.int(32);
-        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
-        let cfty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
-        let inp = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
-        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", cfty, Some(Attr::ReadOnly), false);
-        let wave = k.m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false);
-        let (k0, k1, k3, k7, k59) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(7), k.m.i32(59));
-        let km1 = k.m.i32(u32::MAX);
-        let n = k.m.call(k.b, inp, vec![k0, k0]);
-        let a = k.m.call(k.b, inp, vec![k1, k0]);
-        // May be 0.
-        let d = k.m.call(k.b, inp, vec![k1, k1]);
-        let enter = k.m.cmp(k.b, pred::IUGT, n, k0);
-        let (head, exit) = (k.m.new_block(), k.m.new_block());
-        k.m.terminate(k.b, Term::CondBr(enter, head, exit));
-
-        let idx = k.m.phi(head, i32t);
-        let acc = k.m.phi(head, i32t);
-        let mul = k.m.bin(head, Bin::Mul, a, k3);
-        let add = k.m.bin(head, Bin::Add, mul, k7);
-        let div_by_3 = k.m.bin(head, Bin::UDiv, add, k3);
-        let sdiv_by_3 = k.m.bin(head, Bin::SDiv, add, k3);
-        let row = k.m.call(head, cb, vec![k59, k0, k1]);
-        let div_by_d = k.m.bin(head, Bin::UDiv, a, d);
-        let div_by_0 = k.m.bin(head, Bin::UDiv, a, k0);
-        let rem_by_d = k.m.bin(head, Bin::URem, a, d);
-        let rem_by_0 = k.m.bin(head, Bin::URem, a, k0);
-        let sdiv_by_d = k.m.bin(head, Bin::SDiv, a, d);
-        let sdiv_by_0 = k.m.bin(head, Bin::SDiv, a, k0);
-        let sdiv_by_m1 = k.m.bin(head, Bin::SDiv, a, km1);
-        let read = k.m.call(head, k.reads, vec![k0, k1]);
-        let lane = k.m.call(head, wave, vec![a, k1]);
-        let mut sum = acc;
-        for v in [
-            div_by_3, sdiv_by_3, row, div_by_d, div_by_0, rem_by_d, rem_by_0, sdiv_by_d,
-            sdiv_by_0, sdiv_by_m1, read, lane,
-        ] {
-            sum = k.m.bin(head, Bin::Add, sum, v);
-        }
-        let next_idx = k.m.bin(head, Bin::Add, idx, k1);
-        let more = k.m.cmp(head, pred::IULT, next_idx, n);
-        k.m.terminate(head, Term::CondBr(more, head, exit));
-        k.m.set_phi(idx, vec![(k0, k.b), (next_idx, head)]);
-        k.m.set_phi(acc, vec![(k0, k.b), (sum, head)]);
-
-        let out = k.m.phi(exit, i32t);
-        k.m.set_phi(out, vec![(k0, k.b), (sum, head)]);
-        // The loop's only write is after it.
-        k.m.call(exit, k.writes, vec![k0, out]);
-        k.m.terminate(exit, Term::Ret);
-        GuardedLoop {
-            k,
-            head,
-            hoist: vec![mul, add, div_by_3, sdiv_by_3, row],
-            // `read`: a buffer read through no view known to be read-only.
-            stay: vec![
-                div_by_d, div_by_0, rem_by_d, rem_by_0, sdiv_by_d, sdiv_by_0, sdiv_by_m1, read,
-                lane,
-            ],
-        }
-    }
-
-    #[test]
-    fn licm_hoists_invariants_to_a_split_preheader_and_keeps_faulting_ops() {
-        let GuardedLoop { mut k, head, hoist, stay } = guarded_loop();
-        let entry = k.b;
-        k.m.optimise(LICM);
-        let Some(Term::CondBr(_, ph, _)) = k.m.blocks[entry].term else {
-            panic!("the entry keeps its conditional branch");
-        };
-        assert_ne!(ph, head, "a conditional entry gets a preheader of its own");
-        assert!(matches!(k.m.blocks[ph].term, Some(Term::Br(h)) if h == head));
-        for v in hoist {
-            assert!(in_block(&k.m, ph, v), "{v:?} leaves the loop");
-            assert!(!in_block(&k.m, head, v));
-        }
-        for v in stay {
-            assert!(in_block(&k.m, head, v), "{v:?} stays in the loop");
-        }
-        for &p in &k.m.blocks[head].phis {
-            let Op::Phi(inc) = &k.m.insts[p as usize].op else { unreachable!() };
-            assert!(inc.iter().any(|&(_, from)| from == ph));
-            assert!(!inc.iter().any(|&(_, from)| from == entry));
-        }
-        k.m.write();
-    }
-
-    #[test]
-    fn licm_bit_off_leaves_loops_as_main_does() {
-        assert_eq!(LICM, 256);
-        assert_eq!(MODULE, 479);
-        assert_eq!(ALL, 511);
-        assert_eq!(ALL & !LICM, 255);
-        assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
-        assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
-        assert_eq!(crate::emit::parse_shader_opt(Some("511")), ALL);
-        assert_ne!(crate::emit::parse_shader_opt(None) & LICM, 0);
-
-        // A/B `127` vs `383` on a hoistable loop: bit off adds no preheader and
-        // leaves invariants inside the loop; bit on hoists them.
-        let GuardedLoop { mut k, head, hoist, stay } = guarded_loop();
-        let blocks = k.m.blocks.len();
-        k.m.optimise(127);
-        assert_eq!(k.m.blocks.len(), blocks);
-        for v in hoist.into_iter().chain(stay) {
-            assert!(in_block(&k.m, head, v), "{v:?} stays in the loop under 127");
-        }
-        let bytes_off = k.m.write();
-
-        let GuardedLoop { mut k, head, hoist, stay } = guarded_loop();
-        let entry = k.b;
-        k.m.optimise(383);
-        let Some(Term::CondBr(_, ph, _)) = k.m.blocks[entry].term else {
-            panic!("the entry keeps its conditional branch");
-        };
-        assert_ne!(ph, head);
-        for v in hoist {
-            assert!(in_block(&k.m, ph, v), "{v:?} leaves the loop under 383");
-            assert!(!in_block(&k.m, head, v));
-        }
-        for v in stay {
-            assert!(in_block(&k.m, head, v), "{v:?} stays in the loop under 383");
-        }
-        let bytes_on = k.m.write();
-        assert_ne!(bytes_off, bytes_on);
-
-        // Without a loop (including a 2-hop constant-table load) the bit changes nothing.
-        let build = || {
-            let mut k = kit();
-            let i32t = k.m.int(32);
-            let (k0, k1, k3) = (k.m.i32(0), k.m.i32(1), k.m.i32(3));
-            let row_ty = k.m.array(2, i32t);
-            let mat_ty = k.m.array(2, row_ty);
-            let r0 = k.m.aggregate(row_ty, &[k0, k1]);
-            let r1 = k.m.aggregate(row_ty, &[k1, k3]);
-            let mat_init = k.m.aggregate(mat_ty, &[r0, r1]);
-            let mat = k.m.constant_global("mat", mat_init);
-            let x = k.m.call(k.b, k.reads, vec![k0, k1]);
-            let row_p = k.m.element(k.b, mat, x);
-            let elem_p = k.m.element(k.b, row_p, k1);
-            let ld1 = k.m.load(k.b, elem_p);
-            let c = k.m.cmp(k.b, pred::IULT, x, k3);
-            let (t, f, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
-            k.m.terminate(k.b, Term::CondBr(c, t, f));
-            let a = k.m.bin(t, Bin::Mul, x, k3);
-            let b = k.m.bin(f, Bin::Add, x, k1);
-            k.m.terminate(t, Term::Br(join));
-            k.m.terminate(f, Term::Br(join));
-            let p = k.m.phi(join, i32t);
-            k.m.set_phi(p, vec![(a, t), (b, f)]);
-            let y = k.m.call(join, k.reads, vec![k0, k1]);
-            let ld2 = k.m.load(join, elem_p);
-            let s0 = k.m.bin(join, Bin::Add, p, y);
-            let s1 = k.m.bin(join, Bin::Add, s0, ld1);
-            let s2 = k.m.bin(join, Bin::Add, s1, ld2);
-            k.m.call(join, k.writes, vec![k0, s2]);
-            k.m.terminate(join, Term::Ret);
-            k.m
-        };
-        let (mut on, mut off) = (build(), build());
-        on.optimise(383);
-        off.optimise(127);
-        assert_eq!(on.write(), off.write());
-    }
-
-    #[test]
-    fn licm_speculates_only_bounded_constant_rows_and_tables_out_of_branches() {
-        let mut k = kit();
-        let i32t = k.m.int(32);
-        let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
-        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
-        let (k0, k1, k2, k3, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(3), k.m.i32(4));
-        let (k59, k4095, k4096) = (k.m.i32(59), k.m.i32(4095), k.m.i32(4096));
-        let arr = k.m.array(4, i32t);
-        let init = k.m.aggregate(arr, &[k0, k1, k2, k3]);
-        let tbl = k.m.constant_global("tbl", init);
-        let handle = k.m.call(k.b, k.reads, vec![k2, k0]);
-        let cond = k.m.call(k.b, k.reads, vec![k1, k0]);
-        let dynamic = k.m.call(k.b, k.reads, vec![k3, k0]);
-        let p_in = k.m.element(k.b, tbl, k2);
-        let p_out = k.m.element(k.b, tbl, k4);
-        let p_dyn = k.m.element(k.b, tbl, dynamic);
-        let (head, guarded, latch, exit) =
-            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
-        k.m.terminate(k.b, Term::Br(head));
-        let idx = k.m.phi(head, i32t);
-        let has = k.m.cmp(head, pred::NE, cond, k0);
-        k.m.terminate(head, Term::CondBr(has, guarded, latch));
-        let row_3 = k.m.call(guarded, cb, vec![k59, handle, k3]);
-        let row_last = k.m.call(guarded, cb, vec![k59, handle, k4095]);
-        let row_past = k.m.call(guarded, cb, vec![k59, handle, k4096]);
-        let row_dyn = k.m.call(guarded, cb, vec![k59, handle, dynamic]);
-        let row_idx = k.m.call(guarded, cb, vec![k59, handle, idx]);
-        let ld_in = k.m.load(guarded, p_in);
-        let ld_out = k.m.load(guarded, p_out);
-        let ld_dyn = k.m.load(guarded, p_dyn);
-        let mut sum = idx;
-        for v in [row_3, row_last, row_past, row_dyn, row_idx, ld_in, ld_out, ld_dyn] {
-            sum = k.m.bin(guarded, Bin::Add, sum, v);
-        }
-        k.m.call(guarded, k.writes, vec![idx, sum]);
-        k.m.terminate(guarded, Term::Br(latch));
-        let next = k.m.bin(latch, Bin::Add, idx, k1);
-        let more = k.m.cmp(latch, pred::IULT, next, k4);
-        k.m.terminate(latch, Term::CondBr(more, head, exit));
-        k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
-        k.m.terminate(exit, Term::Ret);
-
-        k.m.optimise(LICM);
-        for v in [row_3, row_last, ld_in] {
-            assert!(in_block(&k.m, k.b, v), "{v:?} leaves the branch and the loop");
-        }
-        for v in [row_past, row_dyn, row_idx, ld_out, ld_dyn] {
-            assert!(in_block(&k.m, guarded, v), "{v:?} stays behind the branch");
-        }
-        k.m.write();
-    }
-
-    #[test]
-    fn licm_stops_at_a_discard() {
-        let mut k = kit();
-        let (i32t, i1t, void) = (k.m.int(32), k.m.int(1), k.m.void());
-        let dty = k.m.func_ty(void, vec![i32t, i1t]);
-        let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
-        k.m.ptr(dty);
-        let discard = k.m.function("dx.op.discard", dty, Some(Attr::NoUnwind), false);
-        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
-        let arr = k.m.array(4, i32t);
-        let init = k.m.undef(arr);
-        let tbl = k.m.constant_global("tbl", init);
-        let (k0, k1, k4, k59, k82) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(59), k.m.i32(82));
-        let dynamic = k.m.call(k.b, k.reads, vec![k0, k0]);
-        let bad = k.m.cmp(k.b, pred::IUGE, dynamic, k4);
-        let p_dyn = k.m.element(k.b, tbl, dynamic);
-        let (head, body, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
-        k.m.terminate(k.b, Term::Br(head));
-        let iter = k.m.phi(head, i32t);
-        let before = k.m.call(head, cb, vec![k59, k0, dynamic]);
-        k.m.call(head, discard, vec![k82, bad]);
-        let after = k.m.call(head, cb, vec![k59, k0, dynamic]);
-        let ld_after = k.m.load(head, p_dyn);
-        k.m.terminate(head, Term::Br(body));
-        let in_body = k.m.call(body, cb, vec![k59, k0, dynamic]);
-        let mut sum = iter;
-        for v in [before, after, ld_after, in_body] {
-            sum = k.m.bin(body, Bin::Add, sum, v);
-        }
-        k.m.call(body, k.writes, vec![iter, sum]);
-        let next = k.m.bin(body, Bin::Add, iter, k1);
-        let more = k.m.cmp(body, pred::IULT, next, k4);
-        k.m.terminate(body, Term::CondBr(more, head, exit));
-        k.m.set_phi(iter, vec![(k0, k.b), (next, body)]);
-        k.m.terminate(exit, Term::Ret);
-
-        k.m.optimise(LICM);
-        // Every entry into the loop reads the row before the discard.
-        assert!(in_block(&k.m, k.b, before));
-        assert!(in_block(&k.m, head, after));
-        assert!(in_block(&k.m, head, ld_after));
-        assert!(in_block(&k.m, body, in_body));
-        k.m.write();
-    }
-
-    #[test]
-    fn licm_hoists_reads_only_of_read_only_views_out_of_loops_that_write_nothing() {
-        #[derive(Clone, Copy)]
-        enum View {
-            Srv,
-            Uav,
-            SlotMemory,
-        }
-        #[derive(Clone, Copy)]
-        enum SideEffect {
-            None,
-            StoreCall,
-            Barrier,
-            LdsStore,
-            LdsAtomic,
-        }
-        let build = |view: View, side: SideEffect| {
-            let mut k = kit();
-            let (i32t, i1t, void) = (k.m.int(32), k.m.int(1), k.m.void());
-            let props_ty = k.m.named_struct("dx.types.ResProps", vec![i32t, i32t]);
-            let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t; 4]);
-            let mk_ty = k.m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
-            let ann_ty = k.m.func_ty(i32t, vec![i32t, i32t, props_ty]);
-            let bar_ty = k.m.func_ty(void, vec![i32t, i32t]);
-            k.m.ptr(bar_ty);
-            let mk = k.m.function("dx.op.createHandleFromBinding", mk_ty, Some(Attr::ReadNone), false);
-            let ann = k.m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
-            let barrier = k.m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
-            let arr = k.m.array(4, i32t);
-            let lds = k.m.global("lds", arr, 3);
-            let (k0, k1, k4, k80, k216, k217) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(4),
-                k.m.i32(80),
-                k.m.i32(216),
-                k.m.i32(217),
-            );
-            let no = k.m.bool(false);
-            let bind = match view {
-                View::SlotMemory => {
-                    let slot = k.m.i32(u32::from(SLOT_MEMORY));
-                    let space = k.m.i32(ROOT_CBV_SPACE);
-                    k.m.aggregate(bind_ty, &[slot, slot, space, k0])
-                }
-                View::Srv | View::Uav => k.m.aggregate(bind_ty, &[k0, k0, k0, k0]),
-            };
-            // A raw buffer SRV, or the same as a UAV.
-            let kind = k.m.i32(match view {
-                View::Uav => 0x100b,
-                View::Srv | View::SlotMemory => 11,
-            });
-            let props = k.m.aggregate(props_ty, &[kind, k0]);
-            let h = k.m.call(k.b, mk, vec![k217, bind, k0, no]);
-            let ah = k.m.call(k.b, ann, vec![k216, h, props]);
-            let (head, exit) = (k.m.new_block(), k.m.new_block());
-            k.m.terminate(k.b, Term::Br(head));
-            let iter = k.m.phi(head, i32t);
-            let read = k.m.call(head, k.reads, vec![k1, ah]);
-            let p = k.m.element(head, lds, k0);
-            let shared = k.m.load(head, p);
-            match side {
-                SideEffect::None => {}
-                SideEffect::StoreCall => {
-                    k.m.call(head, k.writes, vec![k0, read]);
-                }
-                SideEffect::Barrier => {
-                    k.m.call(head, barrier, vec![k80, k1]);
-                }
-                SideEffect::LdsStore => {
-                    k.m.store(head, p, read);
-                }
-                SideEffect::LdsAtomic => {
-                    k.m.atomic(head, super::super::Rmw::Add, p, k1);
-                }
-            }
-            let next = k.m.bin(head, Bin::Add, iter, k1);
-            let more = k.m.cmp(head, pred::IULT, next, k4);
-            k.m.terminate(head, Term::CondBr(more, head, exit));
-            k.m.set_phi(iter, vec![(k0, k.b), (next, head)]);
-            let s = k.m.bin(exit, Bin::Add, read, shared);
-            k.m.call(exit, k.writes, vec![k0, s]);
-            k.m.terminate(exit, Term::Ret);
-            let entry = k.b;
-            k.m.optimise(LICM);
-            (k.m, entry, head, read, shared)
-        };
-        let (m, entry, head, read, shared) = build(View::Srv, SideEffect::None);
-        assert!(in_block(&m, entry, read));
-        // Group-shared memory other threads write stays.
-        assert!(in_block(&m, head, shared));
-        m.write();
-        for (view, side) in [
-            (View::Uav, SideEffect::None),
-            (View::SlotMemory, SideEffect::None),
-            (View::Srv, SideEffect::StoreCall),
-            (View::Srv, SideEffect::Barrier),
-            (View::Srv, SideEffect::LdsStore),
-            (View::Srv, SideEffect::LdsAtomic),
-        ] {
-            let (m, _, head, read, _) = build(view, side);
-            assert!(in_block(&m, head, read));
-            m.write();
-        }
-    }
-
-    #[test]
-    fn licm_hoists_through_nested_loops_and_their_split_preheaders() {
-        let mut k = kit();
-        let i32t = k.m.int(32);
-        let (k0, k1, k3, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(4));
-        let a = k.m.call(k.b, k.reads, vec![k0, k1]);
-        let (outer, inner, latch, exit) =
-            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
-        k.m.terminate(k.b, Term::Br(outer));
-        let i = k.m.phi(outer, i32t);
-        // The inner loop is entered conditionally.
-        let odd = k.m.bin(outer, Bin::And, i, k1);
-        let enter = k.m.cmp(outer, pred::NE, odd, k0);
-        k.m.terminate(outer, Term::CondBr(enter, inner, latch));
-        let j = k.m.phi(inner, i32t);
-        let inv = k.m.bin(inner, Bin::Mul, a, k3);
-        let by_i = k.m.bin(inner, Bin::Mul, i, k3);
-        let s0 = k.m.bin(inner, Bin::Add, j, inv);
-        let s1 = k.m.bin(inner, Bin::Add, s0, by_i);
-        k.m.call(inner, k.writes, vec![j, s1]);
-        let next_j = k.m.bin(inner, Bin::Add, j, k1);
-        let more_j = k.m.cmp(inner, pred::IULT, next_j, k4);
-        k.m.terminate(inner, Term::CondBr(more_j, inner, latch));
-        k.m.set_phi(j, vec![(k0, outer), (next_j, inner)]);
-        let next_i = k.m.bin(latch, Bin::Add, i, k1);
-        let more_i = k.m.cmp(latch, pred::IULT, next_i, k4);
-        k.m.terminate(latch, Term::CondBr(more_i, outer, exit));
-        k.m.set_phi(i, vec![(k0, k.b), (next_i, latch)]);
-        k.m.terminate(exit, Term::Ret);
-
-        k.m.optimise(LICM);
-        let Some(Term::CondBr(_, ph, _)) = k.m.blocks[outer].term else {
-            panic!("the outer header keeps its conditional branch");
-        };
-        assert_ne!(ph, inner);
-        // Invariant in both loops: before the outer one.
-        assert!(in_block(&k.m, k.b, inv));
-        // Invariant in the inner loop only: in its preheader, inside the outer.
-        assert!(in_block(&k.m, ph, by_i));
-        k.m.write();
-    }
 }
 
 #[cfg(test)]
@@ -8413,5 +7979,438 @@ mod cfg_bitcast_tests {
             assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop by default");
         }
         assert_ne!(k.m.write(), without);
+    }
+
+    fn inst_id(v: V) -> u32 {
+        match v {
+            V::Inst(i) => i,
+            _ => panic!("expected an instruction, got {v:?}"),
+        }
+    }
+
+    fn in_block(m: &Module, b: usize, v: V) -> bool {
+        m.blocks[b].body.contains(&inst_id(v))
+    }
+
+    /// `entry: CondBr(n > 0, head, exit)`, `head` a one-block loop holding
+    /// invariant values that may and may not leave it.
+    struct GuardedLoop {
+        k: Kit,
+        head: usize,
+        hoist: Vec<V>,
+        stay: Vec<V>,
+    }
+
+    fn guarded_loop() -> GuardedLoop {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let cfty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let inp = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", cfty, Some(Attr::ReadOnly), false);
+        let wave = k.m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false);
+        let (k0, k1, k3, k7, k59) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(7), k.m.i32(59));
+        let km1 = k.m.i32(u32::MAX);
+        let n = k.m.call(k.b, inp, vec![k0, k0]);
+        let a = k.m.call(k.b, inp, vec![k1, k0]);
+        // May be 0.
+        let d = k.m.call(k.b, inp, vec![k1, k1]);
+        let enter = k.m.cmp(k.b, pred::IUGT, n, k0);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(enter, head, exit));
+
+        let idx = k.m.phi(head, i32t);
+        let acc = k.m.phi(head, i32t);
+        let mul = k.m.bin(head, Bin::Mul, a, k3);
+        let add = k.m.bin(head, Bin::Add, mul, k7);
+        let div_by_3 = k.m.bin(head, Bin::UDiv, add, k3);
+        let sdiv_by_3 = k.m.bin(head, Bin::SDiv, add, k3);
+        let row = k.m.call(head, cb, vec![k59, k0, k1]);
+        let div_by_d = k.m.bin(head, Bin::UDiv, a, d);
+        let div_by_0 = k.m.bin(head, Bin::UDiv, a, k0);
+        let rem_by_d = k.m.bin(head, Bin::URem, a, d);
+        let rem_by_0 = k.m.bin(head, Bin::URem, a, k0);
+        let sdiv_by_d = k.m.bin(head, Bin::SDiv, a, d);
+        let sdiv_by_0 = k.m.bin(head, Bin::SDiv, a, k0);
+        let sdiv_by_m1 = k.m.bin(head, Bin::SDiv, a, km1);
+        let read = k.m.call(head, k.reads, vec![k0, k1]);
+        let lane = k.m.call(head, wave, vec![a, k1]);
+        let mut sum = acc;
+        for v in [
+            div_by_3, sdiv_by_3, row, div_by_d, div_by_0, rem_by_d, rem_by_0, sdiv_by_d,
+            sdiv_by_0, sdiv_by_m1, read, lane,
+        ] {
+            sum = k.m.bin(head, Bin::Add, sum, v);
+        }
+        let next_idx = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next_idx, n);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next_idx, head)]);
+        k.m.set_phi(acc, vec![(k0, k.b), (sum, head)]);
+
+        let out = k.m.phi(exit, i32t);
+        k.m.set_phi(out, vec![(k0, k.b), (sum, head)]);
+        // The loop's only write is after it.
+        k.m.call(exit, k.writes, vec![k0, out]);
+        k.m.terminate(exit, Term::Ret);
+        GuardedLoop {
+            k,
+            head,
+            hoist: vec![mul, add, div_by_3, sdiv_by_3, row],
+            // `read`: a buffer read through no view known to be read-only.
+            stay: vec![
+                div_by_d, div_by_0, rem_by_d, rem_by_0, sdiv_by_d, sdiv_by_0, sdiv_by_m1, read,
+                lane,
+            ],
+        }
+    }
+
+    #[test]
+    fn licm_hoists_invariants_to_a_split_preheader_and_keeps_faulting_ops() {
+        let GuardedLoop { mut k, head, hoist, stay } = guarded_loop();
+        let entry = k.b;
+        k.m.optimise(LICM);
+        let Some(Term::CondBr(_, ph, _)) = k.m.blocks[entry].term else {
+            panic!("the entry keeps its conditional branch");
+        };
+        assert_ne!(ph, head, "a conditional entry gets a preheader of its own");
+        assert!(matches!(k.m.blocks[ph].term, Some(Term::Br(h)) if h == head));
+        for v in hoist {
+            assert!(in_block(&k.m, ph, v), "{v:?} leaves the loop");
+            assert!(!in_block(&k.m, head, v));
+        }
+        for v in stay {
+            assert!(in_block(&k.m, head, v), "{v:?} stays in the loop");
+        }
+        for &p in &k.m.blocks[head].phis {
+            let Op::Phi(inc) = &k.m.insts[p as usize].op else { unreachable!() };
+            assert!(inc.iter().any(|&(_, from)| from == ph));
+            assert!(!inc.iter().any(|&(_, from)| from == entry));
+        }
+        k.m.write();
+    }
+
+    #[test]
+    fn licm_bit_off_leaves_loops_as_main_does() {
+        assert_eq!(LICM, 256);
+        assert_eq!(MODULE, 479);
+        assert_eq!(ALL, 511);
+        assert_eq!(ALL & !LICM, 255);
+        assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
+        assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
+        assert_eq!(crate::emit::parse_shader_opt(Some("511")), ALL);
+        assert_ne!(crate::emit::parse_shader_opt(None) & LICM, 0);
+
+        // A/B `127` vs `383` on a hoistable loop: bit off adds no preheader and
+        // leaves invariants inside the loop; bit on hoists them.
+        let GuardedLoop { mut k, head, hoist, stay } = guarded_loop();
+        let blocks = k.m.blocks.len();
+        k.m.optimise(127);
+        assert_eq!(k.m.blocks.len(), blocks);
+        for v in hoist.into_iter().chain(stay) {
+            assert!(in_block(&k.m, head, v), "{v:?} stays in the loop under 127");
+        }
+        let bytes_off = k.m.write();
+
+        let GuardedLoop { mut k, head, hoist, stay } = guarded_loop();
+        let entry = k.b;
+        k.m.optimise(383);
+        let Some(Term::CondBr(_, ph, _)) = k.m.blocks[entry].term else {
+            panic!("the entry keeps its conditional branch");
+        };
+        assert_ne!(ph, head);
+        for v in hoist {
+            assert!(in_block(&k.m, ph, v), "{v:?} leaves the loop under 383");
+            assert!(!in_block(&k.m, head, v));
+        }
+        for v in stay {
+            assert!(in_block(&k.m, head, v), "{v:?} stays in the loop under 383");
+        }
+        let bytes_on = k.m.write();
+        assert_ne!(bytes_off, bytes_on);
+
+        // Without a loop (including a 2-hop constant-table load) the bit changes nothing.
+        let build = || {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let (k0, k1, k3) = (k.m.i32(0), k.m.i32(1), k.m.i32(3));
+            let row_ty = k.m.array(2, i32t);
+            let mat_ty = k.m.array(2, row_ty);
+            let r0 = k.m.aggregate(row_ty, &[k0, k1]);
+            let r1 = k.m.aggregate(row_ty, &[k1, k3]);
+            let mat_init = k.m.aggregate(mat_ty, &[r0, r1]);
+            let mat = k.m.constant_global("mat", mat_init);
+            let x = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let row_p = k.m.element(k.b, mat, x);
+            let elem_p = k.m.element(k.b, row_p, k1);
+            let ld1 = k.m.load(k.b, elem_p);
+            let c = k.m.cmp(k.b, pred::IULT, x, k3);
+            let (t, f, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::CondBr(c, t, f));
+            let a = k.m.bin(t, Bin::Mul, x, k3);
+            let b = k.m.bin(f, Bin::Add, x, k1);
+            k.m.terminate(t, Term::Br(join));
+            k.m.terminate(f, Term::Br(join));
+            let p = k.m.phi(join, i32t);
+            k.m.set_phi(p, vec![(a, t), (b, f)]);
+            let y = k.m.call(join, k.reads, vec![k0, k1]);
+            let ld2 = k.m.load(join, elem_p);
+            let s0 = k.m.bin(join, Bin::Add, p, y);
+            let s1 = k.m.bin(join, Bin::Add, s0, ld1);
+            let s2 = k.m.bin(join, Bin::Add, s1, ld2);
+            k.m.call(join, k.writes, vec![k0, s2]);
+            k.m.terminate(join, Term::Ret);
+            k.m
+        };
+        let (mut on, mut off) = (build(), build());
+        on.optimise(383);
+        off.optimise(127);
+        assert_eq!(on.write(), off.write());
+    }
+
+    #[test]
+    fn licm_speculates_only_bounded_constant_rows_and_tables_out_of_branches() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k2, k3, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(3), k.m.i32(4));
+        let (k59, k4095, k4096) = (k.m.i32(59), k.m.i32(4095), k.m.i32(4096));
+        let arr = k.m.array(4, i32t);
+        let init = k.m.aggregate(arr, &[k0, k1, k2, k3]);
+        let tbl = k.m.constant_global("tbl", init);
+        let handle = k.m.call(k.b, k.reads, vec![k2, k0]);
+        let cond = k.m.call(k.b, k.reads, vec![k1, k0]);
+        let dynamic = k.m.call(k.b, k.reads, vec![k3, k0]);
+        let p_in = k.m.element(k.b, tbl, k2);
+        let p_out = k.m.element(k.b, tbl, k4);
+        let p_dyn = k.m.element(k.b, tbl, dynamic);
+        let (head, guarded, latch, exit) =
+            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let has = k.m.cmp(head, pred::NE, cond, k0);
+        k.m.terminate(head, Term::CondBr(has, guarded, latch));
+        let row_3 = k.m.call(guarded, cb, vec![k59, handle, k3]);
+        let row_last = k.m.call(guarded, cb, vec![k59, handle, k4095]);
+        let row_past = k.m.call(guarded, cb, vec![k59, handle, k4096]);
+        let row_dyn = k.m.call(guarded, cb, vec![k59, handle, dynamic]);
+        let row_idx = k.m.call(guarded, cb, vec![k59, handle, idx]);
+        let ld_in = k.m.load(guarded, p_in);
+        let ld_out = k.m.load(guarded, p_out);
+        let ld_dyn = k.m.load(guarded, p_dyn);
+        let mut sum = idx;
+        for v in [row_3, row_last, row_past, row_dyn, row_idx, ld_in, ld_out, ld_dyn] {
+            sum = k.m.bin(guarded, Bin::Add, sum, v);
+        }
+        k.m.call(guarded, k.writes, vec![idx, sum]);
+        k.m.terminate(guarded, Term::Br(latch));
+        let next = k.m.bin(latch, Bin::Add, idx, k1);
+        let more = k.m.cmp(latch, pred::IULT, next, k4);
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(LICM);
+        for v in [row_3, row_last, ld_in] {
+            assert!(in_block(&k.m, k.b, v), "{v:?} leaves the branch and the loop");
+        }
+        for v in [row_past, row_dyn, row_idx, ld_out, ld_dyn] {
+            assert!(in_block(&k.m, guarded, v), "{v:?} stays behind the branch");
+        }
+        k.m.write();
+    }
+
+    #[test]
+    fn licm_stops_at_a_discard() {
+        let mut k = kit();
+        let (i32t, i1t, void) = (k.m.int(32), k.m.int(1), k.m.void());
+        let dty = k.m.func_ty(void, vec![i32t, i1t]);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        k.m.ptr(dty);
+        let discard = k.m.function("dx.op.discard", dty, Some(Attr::NoUnwind), false);
+        let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let arr = k.m.array(4, i32t);
+        let init = k.m.undef(arr);
+        let tbl = k.m.constant_global("tbl", init);
+        let (k0, k1, k4, k59, k82) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(59), k.m.i32(82));
+        let dynamic = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let bad = k.m.cmp(k.b, pred::IUGE, dynamic, k4);
+        let p_dyn = k.m.element(k.b, tbl, dynamic);
+        let (head, body, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let iter = k.m.phi(head, i32t);
+        let before = k.m.call(head, cb, vec![k59, k0, dynamic]);
+        k.m.call(head, discard, vec![k82, bad]);
+        let after = k.m.call(head, cb, vec![k59, k0, dynamic]);
+        let ld_after = k.m.load(head, p_dyn);
+        k.m.terminate(head, Term::Br(body));
+        let in_body = k.m.call(body, cb, vec![k59, k0, dynamic]);
+        let mut sum = iter;
+        for v in [before, after, ld_after, in_body] {
+            sum = k.m.bin(body, Bin::Add, sum, v);
+        }
+        k.m.call(body, k.writes, vec![iter, sum]);
+        let next = k.m.bin(body, Bin::Add, iter, k1);
+        let more = k.m.cmp(body, pred::IULT, next, k4);
+        k.m.terminate(body, Term::CondBr(more, head, exit));
+        k.m.set_phi(iter, vec![(k0, k.b), (next, body)]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(LICM);
+        // Every entry into the loop reads the row before the discard.
+        assert!(in_block(&k.m, k.b, before));
+        assert!(in_block(&k.m, head, after));
+        assert!(in_block(&k.m, head, ld_after));
+        assert!(in_block(&k.m, body, in_body));
+        k.m.write();
+    }
+
+    #[test]
+    fn licm_hoists_reads_only_of_read_only_views_out_of_loops_that_write_nothing() {
+        #[derive(Clone, Copy)]
+        enum View {
+            Srv,
+            Uav,
+            SlotMemory,
+        }
+        #[derive(Clone, Copy)]
+        enum SideEffect {
+            None,
+            StoreCall,
+            Barrier,
+            LdsStore,
+            LdsAtomic,
+        }
+        let build = |view: View, side: SideEffect| {
+            let mut k = kit();
+            let (i32t, i1t, void) = (k.m.int(32), k.m.int(1), k.m.void());
+            let props_ty = k.m.named_struct("dx.types.ResProps", vec![i32t, i32t]);
+            let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t; 4]);
+            let mk_ty = k.m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+            let ann_ty = k.m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+            let bar_ty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bar_ty);
+            let mk = k.m.function("dx.op.createHandleFromBinding", mk_ty, Some(Attr::ReadNone), false);
+            let ann = k.m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+            let barrier = k.m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k4, k80, k216, k217) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(4),
+                k.m.i32(80),
+                k.m.i32(216),
+                k.m.i32(217),
+            );
+            let no = k.m.bool(false);
+            let bind = match view {
+                View::SlotMemory => {
+                    let slot = k.m.i32(u32::from(SLOT_MEMORY));
+                    let space = k.m.i32(ROOT_CBV_SPACE);
+                    k.m.aggregate(bind_ty, &[slot, slot, space, k0])
+                }
+                View::Srv | View::Uav => k.m.aggregate(bind_ty, &[k0, k0, k0, k0]),
+            };
+            // A raw buffer SRV, or the same as a UAV.
+            let kind = k.m.i32(match view {
+                View::Uav => 0x100b,
+                View::Srv | View::SlotMemory => 11,
+            });
+            let props = k.m.aggregate(props_ty, &[kind, k0]);
+            let h = k.m.call(k.b, mk, vec![k217, bind, k0, no]);
+            let ah = k.m.call(k.b, ann, vec![k216, h, props]);
+            let (head, exit) = (k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::Br(head));
+            let iter = k.m.phi(head, i32t);
+            let read = k.m.call(head, k.reads, vec![k1, ah]);
+            let p = k.m.element(head, lds, k0);
+            let shared = k.m.load(head, p);
+            match side {
+                SideEffect::None => {}
+                SideEffect::StoreCall => {
+                    k.m.call(head, k.writes, vec![k0, read]);
+                }
+                SideEffect::Barrier => {
+                    k.m.call(head, barrier, vec![k80, k1]);
+                }
+                SideEffect::LdsStore => {
+                    k.m.store(head, p, read);
+                }
+                SideEffect::LdsAtomic => {
+                    k.m.atomic(head, super::super::Rmw::Add, p, k1);
+                }
+            }
+            let next = k.m.bin(head, Bin::Add, iter, k1);
+            let more = k.m.cmp(head, pred::IULT, next, k4);
+            k.m.terminate(head, Term::CondBr(more, head, exit));
+            k.m.set_phi(iter, vec![(k0, k.b), (next, head)]);
+            let s = k.m.bin(exit, Bin::Add, read, shared);
+            k.m.call(exit, k.writes, vec![k0, s]);
+            k.m.terminate(exit, Term::Ret);
+            let entry = k.b;
+            k.m.optimise(LICM);
+            (k.m, entry, head, read, shared)
+        };
+        let (m, entry, head, read, shared) = build(View::Srv, SideEffect::None);
+        assert!(in_block(&m, entry, read));
+        // Group-shared memory other threads write stays.
+        assert!(in_block(&m, head, shared));
+        m.write();
+        for (view, side) in [
+            (View::Uav, SideEffect::None),
+            (View::SlotMemory, SideEffect::None),
+            (View::Srv, SideEffect::StoreCall),
+            (View::Srv, SideEffect::Barrier),
+            (View::Srv, SideEffect::LdsStore),
+            (View::Srv, SideEffect::LdsAtomic),
+        ] {
+            let (m, _, head, read, _) = build(view, side);
+            assert!(in_block(&m, head, read));
+            m.write();
+        }
+    }
+
+    #[test]
+    fn licm_hoists_through_nested_loops_and_their_split_preheaders() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k3, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(3), k.m.i32(4));
+        let a = k.m.call(k.b, k.reads, vec![k0, k1]);
+        let (outer, inner, latch, exit) =
+            (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(outer));
+        let i = k.m.phi(outer, i32t);
+        // The inner loop is entered conditionally.
+        let odd = k.m.bin(outer, Bin::And, i, k1);
+        let enter = k.m.cmp(outer, pred::NE, odd, k0);
+        k.m.terminate(outer, Term::CondBr(enter, inner, latch));
+        let j = k.m.phi(inner, i32t);
+        let inv = k.m.bin(inner, Bin::Mul, a, k3);
+        let by_i = k.m.bin(inner, Bin::Mul, i, k3);
+        let s0 = k.m.bin(inner, Bin::Add, j, inv);
+        let s1 = k.m.bin(inner, Bin::Add, s0, by_i);
+        k.m.call(inner, k.writes, vec![j, s1]);
+        let next_j = k.m.bin(inner, Bin::Add, j, k1);
+        let more_j = k.m.cmp(inner, pred::IULT, next_j, k4);
+        k.m.terminate(inner, Term::CondBr(more_j, inner, latch));
+        k.m.set_phi(j, vec![(k0, outer), (next_j, inner)]);
+        let next_i = k.m.bin(latch, Bin::Add, i, k1);
+        let more_i = k.m.cmp(latch, pred::IULT, next_i, k4);
+        k.m.terminate(latch, Term::CondBr(more_i, outer, exit));
+        k.m.set_phi(i, vec![(k0, k.b), (next_i, latch)]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(LICM);
+        let Some(Term::CondBr(_, ph, _)) = k.m.blocks[outer].term else {
+            panic!("the outer header keeps its conditional branch");
+        };
+        assert_ne!(ph, inner);
+        // Invariant in both loops: before the outer one.
+        assert!(in_block(&k.m, k.b, inv));
+        // Invariant in the inner loop only: in its preheader, inside the outer.
+        assert!(in_block(&k.m, ph, by_i));
+        k.m.write();
     }
 }
