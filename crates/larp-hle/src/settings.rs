@@ -513,7 +513,8 @@ fn ours_status(target: Target) -> String {
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::CrowdDensity | Target::TrafficDensity => crate::population::status(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
         Target::Language
@@ -1423,6 +1424,9 @@ pub unsafe fn asking(manager: usize) {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            if o.def.key == LOD_KEY {
+                lod_want(pick.map(|_| v).filter(|v| v.is_finite() && *v > 0.0));
+            }
             if is_draw_scale_controlled(o.def.key) && pick.is_none() {
                 recalc_draw_scale = true;
             }
@@ -1766,40 +1770,55 @@ mod tests {
         let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
         let block = copy.as_mut_ptr().cast::<u8>();
 
-        // 50% draw scale with base cull=0.0 raises small_cull_threshold and halves lod/grass.
+        // 50% draw scale with base cull=0.0 raises small_cull_threshold, halves lod/grass, and sets LOD_WANT.
         unsafe {
             apply_draw_scale(block, &opts, Some(0.5));
             assert!((get(block, lod_def.target).unwrap() - 0.5).abs() < 1e-6);
             assert!((get(block, grass_def.target).unwrap() - 0.5).abs() < 1e-6);
             assert!((get(block, cull_def.target).unwrap() - 1.25).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0.5f32.to_bits());
             // Re-applying is idempotent and leaves o.title untouched.
             apply_draw_scale(block, &opts, Some(0.5));
             assert_eq!(opts[1].title, Some(1.0));
             assert!((get(block, lod_def.target).unwrap() - 0.5).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0.5f32.to_bits());
         }
+
+        // Non-positive base leaves object_detail_distance unscaled and clears LOD_WANT.
+        opts[1].title = Some(0.0);
+        unsafe {
+            apply_draw_scale(block, &opts, Some(0.5));
+            assert!((get(block, lod_def.target).unwrap() - 0.0).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0);
+        }
+        opts[1].title = Some(1.0);
 
         // Base cull > 0 scales inversely for < 1.0, and stays at base for >= 1.0.
         opts[3].title = Some(1.0);
         unsafe {
             apply_draw_scale(block, &opts, Some(0.5));
             assert!((get(block, cull_def.target).unwrap() - 2.0).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0.5f32.to_bits());
             apply_draw_scale(block, &opts, Some(1.25));
             assert!((get(block, lod_def.target).unwrap() - 1.25).abs() < 1e-6);
             assert!((get(block, cull_def.target).unwrap() - 1.0).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 1.25f32.to_bits());
         }
 
-        // Explicit object_detail_distance override wins over draw_scale while grass/cull still scale.
+        // Explicit object_detail_distance override wins over draw_scale and keeps explicit LOD_WANT.
         let lod_2x = lod_def.choices.iter().position(|c| (c.value - 2.0).abs() < 1e-6);
         opts[1].wanted = lod_2x;
         opts[1].running = lod_2x;
+        super::lod_want(Some(2.0));
         unsafe {
             put(block, lod_def.target, 2.0);
             apply_draw_scale(block, &opts, Some(0.5));
             assert!((get(block, lod_def.target).unwrap() - 2.0).abs() < 1e-6);
             assert!((get(block, grass_def.target).unwrap() - 0.5).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 2.0f32.to_bits());
         }
 
-        // Restoring draw_scale to None restores un-overridden fields back to base o.title.
+        // Restoring draw_scale to None restores un-overridden fields back to base o.title and clears LOD_WANT.
         opts[1].wanted = None;
         opts[1].running = None;
         unsafe {
@@ -1807,6 +1826,7 @@ mod tests {
             assert!((get(block, lod_def.target).unwrap() - 1.0).abs() < 1e-6);
             assert!((get(block, grass_def.target).unwrap() - 1.0).abs() < 1e-6);
             assert!((get(block, cull_def.target).unwrap() - 1.0).abs() < 1e-6);
+            assert_eq!(super::LOD_WANT.load(Ordering::Relaxed), 0);
         }
     }
 
@@ -1852,6 +1872,121 @@ mod tests {
         assert_eq!(held(half, None, 0.0), None);
         assert_eq!(held(half, lod_2x, 1.0), Some(2.0));
         assert_eq!(held(None, None, 1.0), None);
+    }
+
+    /// Live F10 changes through [`super::asking`]: the picks go into a copy of the
+    /// manager's current block, handed to its set, whose apply runs [`applying`]. The
+    /// LOD hold follows each step, both when the copy is handed over and after the
+    /// apply: a `draw_scale` pick holds the scaled distance, `draw_scale` back to its
+    /// default clears the hold, and an explicit `object_detail_distance` keeps its own
+    /// value whatever `draw_scale` does until it is itself back to default.
+    #[test]
+    fn the_lod_hold_follows_live_draw_scale_changes() {
+        use std::sync::atomic::AtomicU32;
+
+        use larp_game::hooks::{Function, SettingsManager};
+
+        const CURRENT_AT: usize = 16;
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        // A manager whose vtable is its first word, both flags clear (bytes 8 and 9),
+        // and its current block at CURRENT_AT; the set is the vtable's first slot.
+        static MANAGER: SettingsManager = SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: CURRENT_AT,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        };
+        /// LOD_WANT when the copy reached the set: what `asking` itself held.
+        static HANDED: AtomicU32 = AtomicU32::new(0);
+
+        /// The title's set and the update's apply of it: the copy is applied
+        /// (through our hook) and becomes the current block.
+        extern "system" fn set(manager: usize, block: usize) -> u8 {
+            HANDED.store(LOD_WANT.load(Ordering::Relaxed), Ordering::Relaxed);
+            let mut pending = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let p = pending.as_mut_ptr().cast::<u8>();
+            // SAFETY: `block` is asking's copy and `manager + CURRENT_AT` the
+            // test's block, BLOCK_SIZE bytes each; `p` is ours.
+            unsafe {
+                std::ptr::copy_nonoverlapping(block as *const u8, p, BLOCK_SIZE);
+                applying(p);
+                std::ptr::copy_nonoverlapping(p, (manager + CURRENT_AT) as *mut u8, BLOCK_SIZE);
+            }
+            1
+        }
+
+        let _globals = globals();
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+        let (draw_def, lod_def) = (find("draw_scale"), find("object_detail_distance"));
+        let pick = |def: &Setting, text: &str| def.choices.iter().position(|c| c.text == text);
+        let (half, boost) = (pick(draw_def, "50%"), pick(draw_def, "125%"));
+        let lod_2x = lod_def.choices.iter().position(|c| (c.value - 2.0).abs() < 1e-6);
+        assert!(half.is_some() && boost.is_some() && lod_2x.is_some());
+
+        let mut memory = vec![0u128; (CURRENT_AT + BLOCK_SIZE).div_ceil(16)];
+        let manager = memory.as_mut_ptr() as usize;
+        let vtable = [set as *const () as usize];
+        // SAFETY: the first word of `memory`.
+        unsafe { (manager as *mut usize).write(vtable.as_ptr() as usize) };
+        let current = (manager + CURRENT_AT) as *mut u8;
+        let as_f32 = |bits: u32| (bits != 0).then(|| f32::from_bits(bits));
+        // SAFETY: the current block, BLOCK_SIZE bytes of `memory`.
+        let distance = || unsafe { get(current, lod_def.target) };
+
+        // Start-up: draw_scale 50% over a title distance of 1.0, through the first apply.
+        let opt = |def, pick: Pick| Opt { def, wanted: pick, running: pick, queued: None, title: None, env: None };
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts: vec![opt(draw_def, half), opt(lod_def, None)],
+            menu: menu::Menu::default(),
+            manager: Some(&MANAGER),
+            live: true,
+            applied: false,
+        });
+        // SAFETY: the current block, BLOCK_SIZE bytes, on this thread only.
+        unsafe {
+            put(current, lod_def.target, 1.0);
+            applying(current);
+        }
+        assert_eq!(as_f32(LOD_WANT.load(Ordering::Relaxed)), Some(0.5));
+        assert_eq!(distance(), Some(0.5));
+
+        // One F10 change of the listed options (index into opts, pick): the hold
+        // when handed to the set, and after the apply.
+        let ask = |picks: &[(usize, Pick)]| {
+            for &(i, p) in picks {
+                state().as_mut().expect("state").opts[i].queued = Some(p);
+            }
+            super::QUEUED.store(true, Ordering::Release);
+            HANDED.store(u32::MAX, Ordering::Relaxed);
+            // SAFETY: the test's manager, as above.
+            unsafe { super::asking(manager) };
+            let handed = HANDED.load(Ordering::Relaxed);
+            assert_ne!(handed, u32::MAX, "the change was not handed to the set");
+            (as_f32(handed), as_f32(LOD_WANT.load(Ordering::Relaxed)))
+        };
+
+        assert_eq!(ask(&[(0, boost)]), (Some(1.25), Some(1.25)));
+        assert_eq!(distance(), Some(1.25));
+        // draw_scale back to default: the title's distance, nothing held.
+        assert_eq!(ask(&[(0, None)]), (None, None));
+        assert_eq!(distance(), Some(1.0));
+        // An explicit distance is held as written, with or without draw_scale.
+        assert_eq!(ask(&[(1, lod_2x), (0, half)]), (Some(2.0), Some(2.0)));
+        assert_eq!(distance(), Some(2.0));
+        assert_eq!(ask(&[(0, None)]), (Some(2.0), Some(2.0)));
+        assert_eq!(distance(), Some(2.0));
+        // And back to default itself: the title's distance, nothing held.
+        assert_eq!(ask(&[(1, None)]), (None, None));
+        assert_eq!(distance(), Some(1.0));
+
+        state().take();
+        super::QUEUED.store(false, Ordering::Release);
+        LOD_WANT.store(0, Ordering::Relaxed);
     }
 
     /// `s` read from a variable of its own (`LARP_TEST_ENV_<key>`), so no
