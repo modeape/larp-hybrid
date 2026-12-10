@@ -135,11 +135,16 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 /// The poll after a wheel notch's press shows none ([`wheel_press`]).
 static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
-static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
-/// Buttons that went down since the last poll: a click whose up message
+/// The mouse buttons from the window's messages. The bits under
+/// [`PRESSED_SHIFT`] are the buttons held now; the same bits above it are the
+/// buttons that went down since the last poll, so a click whose up message
 /// came before the poll (the window's messages handled in a burst after a
-/// stall) still shows down to it once ([`mouse_down`]).
-static MOUSE_PRESSED: AtomicU32 = AtomicU32::new(0);
+/// stall) still shows down to it once. One word, so a down message and a
+/// poll can't interleave ([`mouse_down`], [`polled_mouse_buttons`]).
+static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+const PRESSED_SHIFT: u32 = 16;
+/// The held half of [`MOUSE_BUTTONS`].
+const HELD: u32 = (1 << PRESSED_SHIFT) - 1;
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -2114,7 +2119,7 @@ pub(super) fn discard_motion() {
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     WHEEL_GAP.store(false, Ordering::Relaxed);
     SCOPE_ZOOM_AIM.store(false, Ordering::Relaxed);
-    MOUSE_PRESSED.store(0, Ordering::Relaxed);
+    MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
@@ -3482,17 +3487,19 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
-/// A mouse button went down (its window message).
+/// A mouse button went down (its window message): held, and pressed since
+/// the last poll, in one step.
 fn mouse_down(bit: u32) {
-    MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
-    MOUSE_PRESSED.fetch_or(bit, Ordering::Relaxed);
+    MOUSE_BUTTONS.fetch_or(bit | bit << PRESSED_SHIFT, Ordering::Relaxed);
 }
 
 /// The mouse buttons a poll sees: held now, or pressed since the last poll.
+/// Reading them and taking the presses is one step, so a press the poll sees
+/// held is taken with it and can't show again after its up.
 fn polled_mouse_buttons(captured: bool) -> u32 {
-    let pressed = MOUSE_PRESSED.swap(0, Ordering::Relaxed);
+    let state = MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
     if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed) | pressed
+        (state | state >> PRESSED_SHIFT) & HELD
     } else {
         0
     }
@@ -4328,6 +4335,114 @@ mod tests {
         discard_motion();
     }
 
+    /// A button's up message (the window thread) between two polls.
+    fn mouse_up_for_test(bit: u32) {
+        MOUSE_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn one_click_is_one_press_to_the_polls_in_every_order() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = MOUSE_BUTTONS.swap(0, Ordering::Relaxed);
+        let poll = || polled_mouse_buttons(true) & MB_LEFT != 0;
+        // Poll, down, poll (held), poll (held), up, poll.
+        let mut polls = vec![poll()];
+        mouse_down(MB_LEFT);
+        polls.push(poll());
+        polls.push(poll());
+        mouse_up_for_test(MB_LEFT);
+        polls.push(poll());
+        assert_eq!(polls, [false, true, true, false]);
+        // Down and up both between two polls (a burst after a stall).
+        mouse_down(MB_LEFT);
+        mouse_up_for_test(MB_LEFT);
+        assert_eq!([poll(), poll()], [true, false]);
+        // Not captured: the press is dropped, not kept for a later poll.
+        mouse_down(MB_LEFT);
+        mouse_up_for_test(MB_LEFT);
+        assert_eq!(polled_mouse_buttons(false), 0);
+        assert!(!poll());
+        MOUSE_BUTTONS.store(saved, Ordering::Relaxed);
+    }
+
+    /// The window thread's down message racing the title thread's poll:
+    /// whichever comes first, exactly one poll shows the click. A poll that
+    /// sees it held takes its press too, so the poll after its up does not
+    /// show it again.
+    #[test]
+    fn a_down_racing_a_poll_is_one_press() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+        const ROUNDS: usize = 50_000;
+        // Round handshakes: a round starts when GO reaches its number and
+        // the down message is done when DOWN reaches it. Spinning on these
+        // starts both sides within a cache-line transfer of each other; a
+        // blocking barrier wakes them microseconds apart, wider than the race.
+        static GO: AtomicUsize = AtomicUsize::new(0);
+        static DOWN: AtomicUsize = AtomicUsize::new(0);
+        fn wait_for(flag: &AtomicUsize, round: usize) {
+            let mut spins = 0u32;
+            while flag.load(Ordering::Acquire) != round {
+                spins = spins.wrapping_add(1);
+                if spins % 4096 == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        fn pause(n: usize) {
+            for _ in 0..n {
+                std::hint::spin_loop();
+            }
+        }
+        // Round r delays one side by up to 63 pauses: the down message for
+        // even r, the poll for odd r, so they meet at many points.
+        fn delays(round: usize) -> (usize, usize) {
+            let d = (round / 2) % 64;
+            if round % 2 == 0 { (d, 0) } else { (0, d) }
+        }
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = MOUSE_BUTTONS.swap(0, Ordering::Relaxed);
+        GO.store(0, Ordering::Relaxed);
+        DOWN.store(0, Ordering::Relaxed);
+        let start = Arc::new(Barrier::new(2));
+        let window = {
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                for round in 1..=ROUNDS {
+                    wait_for(&GO, round);
+                    pause(delays(round).0);
+                    mouse_down(MB_LEFT);
+                    DOWN.store(round, Ordering::Release);
+                }
+            })
+        };
+        start.wait();
+        let mut wrong = Vec::new();
+        for round in 1..=ROUNDS {
+            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            GO.store(round, Ordering::Release);
+            pause(delays(round).1);
+            let raced = polled_mouse_buttons(true) & MB_LEFT != 0;
+            wait_for(&DOWN, round);
+            mouse_up_for_test(MB_LEFT);
+            let polls = [raced, polled_mouse_buttons(true) & MB_LEFT != 0, polled_mouse_buttons(true) & MB_LEFT != 0];
+            if polls != [true, false, false] && polls != [false, true, false] {
+                wrong.push((round, polls));
+            }
+        }
+        window.join().unwrap();
+        MOUSE_BUTTONS.store(saved, Ordering::Relaxed);
+        assert!(wrong.is_empty(), "{} of {ROUNDS} rounds, first {:?}", wrong.len(), wrong.first());
+    }
+
 
     #[test]
     fn lmb_melee_only_on_foot_unarmed_and_when_on() {
@@ -5145,7 +5260,6 @@ mod tests {
             CAPTURE_HWND.store(0, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(0);
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
-            MOUSE_PRESSED.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
