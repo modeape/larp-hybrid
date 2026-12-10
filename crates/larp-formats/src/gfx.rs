@@ -21,6 +21,8 @@ const DEFINE_SHAPE_3: u16 = 32;
 const DEFINE_SPRITE: u16 = 39;
 const PLACE_OBJECT_3: u16 = 70;
 const SYMBOL_CLASS: u16 = 76;
+const EXPORT_ASSETS: u16 = 56;
+const DO_ABC: u16 = 82;
 
 /// A tag header's length field when the real length follows as a `u32`.
 const LONG_TAG: u16 = 0x3F;
@@ -174,14 +176,15 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// The tags in `range` of `bytes`, up to and including the first end tag.
-/// `None` when `range` is out of bounds (including `range.start > range.end`)
-/// or a tag runs past the range.
+/// `None` when `range` is out of bounds (including `range.start > range.end`),
+/// a tag runs past the range, or no end tag appears in the range.
 fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
     if range.start > range.end || range.end > bytes.len() {
         return None;
     }
     let mut found = Vec::new();
     let mut at = range.start;
+    let mut ended = false;
     while at < range.end {
         let head = u16_at(bytes, at)?;
         let code = head >> 6;
@@ -199,11 +202,15 @@ fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
             body: body..end,
         });
         if code == END {
+            if body != end {
+                return None;
+            }
+            ended = true;
             break;
         }
         at = end;
     }
-    Some(found)
+    ended.then_some(found)
 }
 
 /// The placements among `tags` of `bytes`, frame by frame. `None` when a
@@ -403,6 +410,129 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+
+    /// The body of the one top-level tag with `code` whose body starts with
+    /// the character `id`; `None` when there is none or more than one.
+    fn defined(&self, code: u16, id: u16) -> Option<&'a [u8]> {
+        let mut found = self.bodies(code).filter(|body| u16_at(body, 0) == Some(id));
+        let body = found.next()?;
+        found.next().is_none().then_some(body)
+    }
+
+    /// The highest character id the movie defines or names in a class or
+    /// export table.
+    fn highest_character(&self) -> Option<u16> {
+        let defined = self
+            .tags
+            .iter()
+            .filter(|tag| matches!(tag.code, DEFINE_SHAPE_3 | DEFINE_SPRITE | DEFINE_BUTTON | DEFINE_BUTTON_2))
+            .filter_map(|tag| u16_at(self.bytes.get(tag.body.clone())?, 0));
+        let named = self.classes()?.into_iter().map(|(id, _)| id);
+        Some(defined.chain(named).max().unwrap_or(0))
+    }
+
+    /// A copy of the movie that also defines a copy of each sprite of
+    /// `copies` (and of the shapes it places) under new character ids,
+    /// exported under its class name, with `abc` (a `DoABC` body, as
+    /// [`crate::abc::Abc`] makes) defining those classes. The new tags
+    /// go before the first `ShowFrame` (or the end, in a movie without
+    /// one); every other tag is as it was. `None`
+    /// when a sprite is not one `DefineSprite` of its movie, places anything
+    /// but shapes each defined once there, uses `PlaceObject3`, or the ids
+    /// run out.
+    #[must_use]
+    pub fn with_sprite_copies(&self, copies: &[SpriteCopy], abc: &[u8]) -> Option<Vec<u8>> {
+        let mut next = self.highest_character()?.checked_add(1)?;
+        let mut take = || {
+            let id = next;
+            next = next.checked_add(1)?;
+            Some(id)
+        };
+        let mut added = Vec::new();
+        let mut names: Vec<(u16, &[u8])> = Vec::with_capacity(copies.len());
+        for copy in copies {
+            let from = copy.from;
+            let body = from.defined(DEFINE_SPRITE, copy.sprite)?;
+            let mut sprite = body.to_vec();
+            let mut renamed: HashMap<u16, u16> = HashMap::new();
+            for tag in tags(body, 4..body.len())? {
+                let at = match tag.code {
+                    PLACE_OBJECT => tag.body.start,
+                    PLACE_OBJECT_2 if body.get(tag.body.start)? & PLACE_NAMES_CHARACTER != 0 => tag.body.start + 3,
+                    PLACE_OBJECT_2 => continue,
+                    PLACE_OBJECT_3 | DEFINE_BUTTON | DEFINE_BUTTON_2 => return None,
+                    _ => continue,
+                };
+                let shape = u16_at(body, at)?;
+                let new = match renamed.get(&shape) {
+                    Some(&new) => new,
+                    None => {
+                        let shape_body = from.defined(DEFINE_SHAPE_3, shape)?;
+                        let new = take()?;
+                        let mut copied = shape_body.to_vec();
+                        copied.get_mut(..2)?.copy_from_slice(&new.to_le_bytes());
+                        added.extend(tag_bytes(DEFINE_SHAPE_3, &copied)?);
+                        renamed.insert(shape, new);
+                        new
+                    }
+                };
+                sprite.get_mut(at..at + 2)?.copy_from_slice(&new.to_le_bytes());
+            }
+            let id = take()?;
+            sprite.get_mut(..2)?.copy_from_slice(&id.to_le_bytes());
+            added.extend(tag_bytes(DEFINE_SPRITE, &sprite)?);
+            names.push((id, &copy.class));
+        }
+        let mut table = u16::try_from(names.len()).ok()?.to_le_bytes().to_vec();
+        for (id, name) in &names {
+            if name.contains(&0) {
+                return None;
+            }
+            table.extend(id.to_le_bytes());
+            table.extend(*name);
+            table.push(0);
+        }
+        added.extend(tag_bytes(EXPORT_ASSETS, &table)?);
+        added.extend(tag_bytes(DO_ABC, abc)?);
+        added.extend(tag_bytes(SYMBOL_CLASS, &table)?);
+
+        // Before the first frame ends; a movie of one frame may not say so.
+        let show_frame = self
+            .tags
+            .iter()
+            .find(|tag| tag.code == SHOW_FRAME)
+            .or_else(|| self.tags.iter().find(|tag| tag.code == END))?
+            .start;
+        let mut out = Vec::with_capacity(self.bytes.len() + added.len());
+        out.extend(self.bytes.get(..show_frame)?);
+        out.extend(added);
+        out.extend(self.bytes.get(show_frame..)?);
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        Some(out)
+    }
+}
+
+/// A sprite of a movie, to copy into another one under a class name
+/// ([`Movie::with_sprite_copies`]).
+pub struct SpriteCopy<'m, 'a> {
+    pub from: &'m Movie<'a>,
+    pub sprite: u16,
+    /// The full class name, package and all, without a NUL.
+    pub class: Vec<u8>,
+}
+
+/// A whole tag: its header, long when the body needs it, then `body`.
+fn tag_bytes(code: u16, body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(body.len() + 6);
+    if body.len() < usize::from(LONG_TAG) {
+        out.extend(((code << 6) | u16::try_from(body.len()).ok()?).to_le_bytes());
+    } else {
+        out.extend(((code << 6) | LONG_TAG).to_le_bytes());
+        out.extend(u32::try_from(body.len()).ok()?.to_le_bytes());
+    }
+    out.extend(body);
+    Some(out)
 }
 
 /// A defined shape seen from outside: its bounds in twips, and the colour
@@ -729,6 +859,15 @@ mod tests {
     }
 
     #[test]
+    fn malformed_end_tags_are_refused() {
+        let missing_end = movie(&[tag(DEFINE_SPRITE, &[1, 2, 3, 4])]);
+        let end_with_body = movie(&[tag(END, &[0])]);
+
+        assert!(Movie::parse(&missing_end).is_none());
+        assert!(Movie::parse(&end_with_body).is_none());
+    }
+
+    #[test]
     fn bytes_that_are_no_movie_are_not_parsed() {
         let good = movie(&[tag(END, &[])]);
         let mut compressed = good.clone();
@@ -819,8 +958,8 @@ mod tests {
     #[test]
     fn a_shape_tag_too_short_for_an_id_names_no_shape() {
         // The empty shape's id would otherwise be read from the next tag's
-        // header, which reads as 7.
-        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[0; 7])]);
+        // header, which reads as 0.
+        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[])]);
 
         let parsed = Movie::parse(&movie).unwrap();
 

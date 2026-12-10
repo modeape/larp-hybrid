@@ -21,6 +21,9 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Re
 #[cfg(feature = "diagnostics")]
 pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
 
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) use on::shown_object;
+
 /// The descriptor at `at` was written by `by`: a view of `object`, or one
 /// of no host object (a null view, a constant view, a structure's).
 #[inline]
@@ -141,6 +144,11 @@ mod on {
             return format!("slot {index} ({region})");
         }
         format!("a descriptor of another heap at {at:#x}")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_object(at: usize) -> Option<usize> {
+        record().as_ref()?.shown.get(&at).map(|s| s.object)
     }
 
     pub(super) fn wrote(at: usize, object: Option<&ID3D12Resource>, by: &'static str) {

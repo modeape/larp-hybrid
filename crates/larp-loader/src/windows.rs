@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
+use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -183,13 +184,121 @@ impl ImportResolver for WithTitleDlls<'_> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
         return Ok(());
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
+}
+
+/// Compare the cached image without allocating another executable-sized buffer.
+fn same_image(mut file: impl Read, bytes: &[u8]) -> bool {
+    const CHUNK: usize = 64 * 1024;
+    let mut buffer = vec![0; bytes.len().min(CHUNK)];
+    for chunk in bytes.chunks(CHUNK) {
+        let read = &mut buffer[..chunk.len()];
+        if file.read_exact(read).is_err() || read != chunk {
+            return false;
+        }
+    }
+    matches!(file.read_exact(&mut [0]), Err(e) if e.kind() == ErrorKind::UnexpectedEof)
+}
+
+#[cfg(test)]
+mod image_cache_tests {
+    use std::io::{self, ErrorKind, Read};
+
+    use super::same_image;
+
+    struct ShortReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl<'a> ShortReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, pos: 0, step: 0, fail_at: None }
+        }
+
+        fn failing_at(data: &'a [u8], fail_at: usize) -> Self {
+            Self { data, pos: 0, step: 0, fail_at: Some(fail_at) }
+        }
+    }
+
+    impl Read for ShortReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_at.is_some_and(|at| self.pos >= at) {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, "simulated read error"));
+            }
+            let remaining = &self.data[self.pos..];
+            if remaining.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            let limit = (self.step % 7) + 1;
+            self.step += 1;
+            let count = remaining.len().min(buf.len()).min(limit);
+            let count = match self.fail_at {
+                Some(at) => count.min(at.saturating_sub(self.pos).max(1)),
+                None => count,
+            };
+            buf[..count].copy_from_slice(&remaining[..count]);
+            self.pos += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn cached_images_must_match_including_their_last_byte_and_length() {
+        let expected = vec![0x5a; 131_073];
+        assert!(same_image(&expected[..], &expected));
+        assert!(same_image(&[][..], &[]));
+        assert!(!same_image(&expected[..131_072], &expected));
+        assert!(!same_image(&expected[..], &expected[..131_072]));
+        let mut other = expected.clone();
+        for index in [0, 65_536, expected.len() - 1] {
+            other[index] ^= 1;
+            assert!(!same_image(&other[..], &expected));
+            other[index] ^= 1;
+        }
+    }
+
+    #[test]
+    fn short_reads_and_one_byte_suffixes_preserve_comparison_semantics() {
+        let expected: Vec<u8> = (0u32..131_073).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        assert!(same_image(ShortReader::new(&expected), &expected));
+        assert!(same_image(ShortReader::new(&[]), &[]));
+
+        // One-byte suffix on either side: empty, exact chunk boundary, and multi-chunk.
+        for (file_len, expected_len) in [
+            (0, 1),
+            (1, 0),
+            (65_535, 65_536),
+            (65_536, 65_535),
+            (131_072, 131_073),
+            (131_073, 131_072),
+        ] {
+            assert!(!same_image(ShortReader::new(&expected[..file_len]), &expected[..expected_len]));
+        }
+
+        let mut other = expected.clone();
+        for index in [0, 65_536, expected.len() - 1] {
+            other[index] ^= 1;
+            assert!(!same_image(ShortReader::new(&other), &expected));
+            other[index] ^= 1;
+        }
+    }
+
+    #[test]
+    fn read_errors_mid_stream_and_at_eof_probe_report_mismatch() {
+        let expected = vec![0x5a; 131_073];
+        for fail_at in [0, 100, 65_536, 65_540, expected.len()] {
+            assert!(!same_image(ShortReader::failing_at(&expected, fail_at), &expected));
+        }
+    }
 }
 
 impl LoadedImage {

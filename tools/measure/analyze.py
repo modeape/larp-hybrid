@@ -48,19 +48,28 @@ CRASH_MARKERS = (
     "unhandled exception",
     "title main thread panicked",
     "panicked",
+    # larp-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
+    "title: aborts",
+    "title: calls terminate",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
+    # larp-gpu's other wordings, whose reason may carry none of the codes below (DXGI_ERROR_DEVICE_RESET,
+    # DXGI_ERROR_DRIVER_INTERNAL_ERROR): the removal context, and a removal found while views were made.
+    "device removal:",
+    "host device: removed",
     "dxgi_error_device_removed",
     "0x887a0005",
     "0x887a0006",
+    # DXGI_ERROR_DEVICE_REMOVED and DXGI_ERROR_DEVICE_HUNG as signed exit codes (0x887A0004 is UNSUPPORTED).
     "-2005270523",
-    "-2005270524",
+    "-2005270522",
 )
 CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
-DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270524))
+DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
 _KNOWN_LINES = (
     "fps,",
@@ -115,7 +124,9 @@ def _hostname() -> str | None:
 
 # The rest of a path: everything up to the end of the line, a quote, or the next command-line option: a word
 # that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
-_PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
+# An apostrophe followed by a letter or digit is part of a name (C:\Users\O'Brien, D:\Bob's Games), not a quote.
+_PATH_CHAR = r"""(?:[^"'\r\n]|'(?=\w))"""
+_PATH_END = rf"""(?:{_PATH_CHAR}(?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*{_PATH_CHAR}?"""
 
 
 def redact(text: str, *, redact_ip: bool = True) -> str:
@@ -344,9 +355,18 @@ def parse_log_text(text: str) -> dict:
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
     exit_code = None
-    match = re.search(r"title exited with(?: code)?\s+(-?\d+)", lower)
-    if match:
-        exit_code = int(match.group(1))
+    # larp logs the title's exit as a tracing field: "title: exits code=-1073741819 from=..." from the CRT's exit,
+    # "title: terminates the process code=3221225477 ..." from TerminateProcess (a u32 there). Colours between
+    # the field's name, "=" and its value are taken out first. "title exited with N" is the older wording.
+    plain = _ANSI_RE.sub("", lower)
+    matches = re.findall(
+        r"title: (?:exits|terminates the process) code=(-?\d+)|title exited with(?: code)?\s+(-?\d+)", plain
+    )
+    if matches:
+        exit_code = int("".join(matches[-1]))
+        if 2**31 <= exit_code < 2**32:
+            # The same NTSTATUS as the signed codes below, e.g. 0xC0000005.
+            exit_code -= 2**32
         if exit_code in CRASH_EXIT_CODES:
             crash.append(str(exit_code))
         if exit_code in DEVICE_REMOVED_EXIT_CODES:
@@ -825,6 +845,7 @@ def _run(argv: list[str]) -> int:
     summary = summary or {}
 
     intervals: list[float] = []
+    times: list[float] = []
     csv_seconds: float | None = None
     csv_error = None
     if csv_path.is_file():

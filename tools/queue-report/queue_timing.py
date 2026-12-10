@@ -2,7 +2,16 @@
 import argparse
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
+
+
+def log_encoding(path):
+    """UTF-16 for a log that starts with its byte order mark, as Windows PowerShell writes it; else UTF-8."""
+    with path.open("rb") as src:
+        mark = src.read(2)
+    # Both codecs drop the mark, which would otherwise precede the first timestamp.
+    return "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
 
 
 def bins(text):
@@ -13,7 +22,20 @@ def bins(text):
     return sum(values), values[47] if len(values) == 48 else 0
 
 
+def utc_bound(text):
+    """A bound as the log's UTC text. One with Z or ±HH:MM, as frame_report takes, is moved to UTC; any other
+    (a bare UTC time, or a prefix such as "2026") is compared as it is written."""
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,6})?(Z|[+-]\d\d:\d\d)", text)
+    if not match:
+        return text
+    clock, fraction, zone = match.groups()
+    # Python 3.9 takes a numeric offset only.
+    instant = datetime.fromisoformat(clock + zone.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return instant.strftime("%Y-%m-%dT%H:%M:%S") + (fraction or "")
+
+
 def summarize(lines, start, end):
+    start, end = utc_bound(start), utc_bound(end)
     counts = {"records": 0, "submits": 0}
     late = dict.fromkeys(counts, 0)
     frames = 0
@@ -26,7 +48,8 @@ def summarize(lines, start, end):
     covered = dict.fromkeys(labels, 0)
     for raw in lines:
         line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
-        if not start <= line[:19] < end or "framewaits:" not in line:
+        # Each bound against as much of the line as it writes, so a bound's fraction of a second counts.
+        if not (start <= line[:len(start)] and line[:len(end)] < end) or "framewaits:" not in line:
             continue
         match = re.search(r"per frame over (\d+) frames", line)
         if not match:
@@ -60,8 +83,8 @@ def summarize(lines, start, end):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
-    parser.add_argument("start", help="UTC, inclusive")
-    parser.add_argument("end", help="UTC, exclusive")
+    parser.add_argument("start", help="inclusive: UTC, or ISO with Z or a numeric offset")
+    parser.add_argument("end", help="exclusive: UTC, or ISO with Z or a numeric offset")
     args = parser.parse_args()
-    with args.log.open(encoding="utf-8", errors="replace") as src:
+    with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
         print(json.dumps(summarize(src, args.start, args.end), indent=2))

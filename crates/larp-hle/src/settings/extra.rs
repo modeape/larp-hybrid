@@ -307,9 +307,18 @@ fn default_of(o: &Start) -> usize {
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         None => false,
     }
+}
+
+/// Whether a start option's variable, of the value `value`, chooses for it:
+/// set and not blank. Every reader of these variables takes a blank value
+/// (cmd keeps the space of `set LARP_CONTROLS= && ...`) as unset, so it
+/// neither fixes the option here nor keeps `larp run` from taking the
+/// menu's choice.
+pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
@@ -619,6 +628,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// An empty or blank variable chooses nothing, as its readers take it:
+    /// the menu's choice is used at the start and the row is not shown as
+    /// fixed by the environment.
+    #[test]
+    fn a_blank_variable_leaves_the_choice_to_the_menu() {
+        use std::ffi::OsStr;
+        for value in [None, Some(""), Some(" "), Some("\t"), Some(" \r")] {
+            assert!(!env_chooses(value.map(OsStr::new)), "{value:?}");
+        }
+        for value in ["pad", " mnk ", "0"] {
+            assert!(env_chooses(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
 
     /// The heap's size reaches the log at the start (#2925), and nothing is
     /// said without an NVIDIA driver.

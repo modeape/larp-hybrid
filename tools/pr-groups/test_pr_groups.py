@@ -39,6 +39,22 @@ class LinkTests(unittest.TestCase):
         prs = [pr(1, body="Fixes #12"), pr(2, body="closes: #12")]
         self.assertEqual(pr_groups.find_links(prs)[(1, 2)]["refs"], {12})
 
+    def test_repo_reference_and_url_link_like_a_number(self):
+        prs = [
+            pr(1, body="Fixes larpcity/larp#12"),
+            pr(2, body="Closes https://github.com/larpcity/larp/issues/12"),
+            pr(3, body="Supersedes https://github.com/larpcity/larp/pull/1"),
+        ]
+        links = pr_groups.find_links(prs)
+        self.assertEqual(links[(1, 2)]["refs"], {12})
+        self.assertTrue(links[(1, 3)]["supersedes"])
+        # Another repository's number is not this one's.
+        other = [pr(1, body="Fixes other/repo#12"), pr(2, body="Fixes https://github.com/other/repo/issues/12")]
+        self.assertEqual(pr_groups.find_links(other), {})
+        # The repository the workflow passes with --repo.
+        fork = [pr(1, body="Fixes me/fork#12"), pr(2, body="Fixes #12")]
+        self.assertEqual(pr_groups.find_links(fork, repo="me/fork")[(1, 2)]["refs"], {12})
+
     def test_issue_referenced_by_too_many_prs_is_ignored(self):
         prs = [pr(n, body="Fixes #7") for n in range(10, 10 + pr_groups.REF_LIMIT + 1)]
         self.assertEqual(pr_groups.find_links(prs), {})

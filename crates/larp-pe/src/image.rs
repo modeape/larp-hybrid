@@ -169,7 +169,7 @@ impl ImageInfo {
             None => Vec::new(),
         };
         let delay_imports = parse_delay_imports(&file, size_of_image)?;
-        let exports = parse_exports(&file)?;
+        let exports = parse_exports(&file, size_of_image)?;
         let tls = parse_tls(&file, data, opt.image_base(), size_of_image)?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
@@ -353,12 +353,26 @@ fn entries<'data>(
     Ok(entries)
 }
 
-fn parse_exports(file: &PeFile64<'_>) -> Result<Vec<ExportInfo>, PeError> {
+fn parse_exports(file: &PeFile64<'_>, size_of_image: u32) -> Result<Vec<ExportInfo>, PeError> {
     let Some(table) = file.export_table()? else {
         return Ok(Vec::new());
     };
-    Ok(table
-        .exports()?
+    let exports = table.exports()?;
+    // Header values are untrusted: an export address is an RVA into the
+    // image, so a target at or past `SizeOfImage` cannot be real. Checked
+    // before the map so a malformed table fails the parse instead of
+    // handing consumers an address no section backs.
+    for export in &exports {
+        if let ExportTarget::Address(rva) = export.target
+            && rva >= size_of_image
+        {
+            return Err(PeError::Malformed(format!(
+                "export #{} address {rva:#x} is outside the image (size {size_of_image:#x})",
+                export.ordinal.0
+            )));
+        }
+    }
+    Ok(exports
         .into_iter()
         // An address of 0 marks an unused slot in the address table (a gap
         // in the ordinals), not an export at the image base.
@@ -563,5 +577,94 @@ mod tests {
             matches!(err, PeError::Malformed(_)),
             "expected Malformed, got {err:?}"
         );
+    }
+
+    /// Builds a minimal PE32+ with one named export `f` whose address table
+    /// slot is `target_rva`. The export directory (RVA `0x1000`, file
+    /// `0x200`) holds the name and ordinal tables, and `SizeOfImage` is
+    /// `0x2000`.
+    fn build_pe_with_export(target_rva: u32) -> Vec<u8> {
+        let mut data = vec![0u8; 0x400];
+        data[0] = b'M';
+        data[1] = b'Z';
+        data[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew
+
+        data[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // File header at 0x84.
+        data[0x84..0x86].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+        data[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        data[0x94..0x96].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+
+        // Optional header at 0x98.
+        let opt = 0x98;
+        data[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // Magic (PE32+)
+        data[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // entry point
+        data[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        data[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        data[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        data[opt + 56..opt + 60].copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
+        data[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        data[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem (CUI)
+        data[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Export data directory (index 0): RVA 0x1000, 0x40 bytes.
+        let export_dir = opt + 112;
+        data[export_dir..export_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[export_dir + 4..export_dir + 8].copy_from_slice(&0x40u32.to_le_bytes());
+
+        // Section header at 0x188: one ".edata" section, RVA 0x1000, file 0x200.
+        let sh = 0x188;
+        data[sh..sh + 6].copy_from_slice(b".edata");
+        data[sh + 8..sh + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        data[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        data[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        data[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+
+        // Export directory at file offset 0x200 (RVA 0x1000).
+        let ed = 0x200;
+        data[ed + 12..ed + 16].copy_from_slice(&0x1028u32.to_le_bytes()); // Name
+        data[ed + 16..ed + 20].copy_from_slice(&1u32.to_le_bytes()); // Base
+        data[ed + 20..ed + 24].copy_from_slice(&1u32.to_le_bytes()); // NumberOfFunctions
+        data[ed + 24..ed + 28].copy_from_slice(&1u32.to_le_bytes()); // NumberOfNames
+        data[ed + 28..ed + 32].copy_from_slice(&0x1030u32.to_le_bytes()); // AddressOfFunctions
+        data[ed + 32..ed + 36].copy_from_slice(&0x1034u32.to_le_bytes()); // AddressOfNames
+        data[ed + 36..ed + 40].copy_from_slice(&0x1038u32.to_le_bytes()); // AddressOfNameOrdinals
+
+        data[0x228..0x22A].copy_from_slice(b"f\0"); // export name at RVA 0x1028
+        data[0x230..0x234].copy_from_slice(&target_rva.to_le_bytes());
+        data[0x234..0x238].copy_from_slice(&0x1028u32.to_le_bytes());
+        data[0x238..0x23A].copy_from_slice(&0u16.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn export_address_at_size_of_image_is_rejected() {
+        let data = build_pe_with_export(SIZE_OF_IMAGE);
+        let err =
+            ImageInfo::parse(&data).expect_err("an export address at SizeOfImage must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(_)),
+            "expected Malformed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn export_address_past_size_of_image_is_rejected() {
+        let data = build_pe_with_export(SIZE_OF_IMAGE + 1);
+        let err = ImageInfo::parse(&data)
+            .expect_err("an export address past SizeOfImage must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(_)),
+            "expected Malformed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn export_address_inside_image_parses() {
+        let data = build_pe_with_export(0x1100);
+        let info = ImageInfo::parse(&data).expect("an in-image export address must parse");
+        assert_eq!(info.exports.len(), 1);
+        assert_eq!(info.exports[0].name.as_deref(), Some("f"));
+        assert_eq!(info.exports[0].rva, Some(0x1100));
+        assert!(info.exports[0].forward.is_none());
     }
 }
