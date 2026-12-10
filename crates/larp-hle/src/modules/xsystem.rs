@@ -243,6 +243,9 @@ mod device_type {
                 Key, *const u16, *mut u32, *mut u32, *mut u8, *mut u32,
             ) -> u32)(key, name, reserved, kind, data, size);
         }
+        if !reserved.is_null() {
+            return INVALID_PARAMETER;
+        }
         if !is(name, VALUE) {
             return FILE_NOT_FOUND;
         }
@@ -292,5 +295,26 @@ mod device_type {
         }
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn query_value_rejects_a_non_null_reserved_pointer() {
+            let name: Vec<u16> = VALUE.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut reserved = 0;
+            assert_eq!(
+                RegQueryValueExW(
+                    oem(),
+                    name.as_ptr(),
+                    &mut reserved,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                INVALID_PARAMETER
+            );
+        }
+    }
 }
 pub(crate) use device_type::module;

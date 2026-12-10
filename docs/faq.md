@@ -95,3 +95,7 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 - **Defaults:** a direct `larp.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Larp\cache` and `Larp\data`.
 - **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `larp.exe`, or launch `larp.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `larp.exe config` prints the paths actually in use.
 - **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the larp source tree, which refuses game-derived output inside it.
+---
+
+### 13. Can I change the title's recording-thread count?
+On builds with a supported recording-thread hook, `LARP_SUBRENDER_WORKERS` can request 6–8 recording threads. Leave it unset to use the highest supported count, or set it to `5` to keep the title's built-in count. Values outside the supported range are ignored; unsupported title builds stay at five threads.

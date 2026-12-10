@@ -1237,6 +1237,18 @@ mod tests {
     }
 
     #[test]
+    fn table_parser_rejects_a_model_that_does_not_tile_65536() {
+        let mut bytes = BUILTIN.to_vec();
+        let first = u16::from_le_bytes([bytes[0], bytes[1]]);
+        bytes[..2].copy_from_slice(&(first + 1).to_le_bytes());
+
+        assert!(matches!(
+            Tables::parse_with(&bytes, false),
+            Err(Error("a model does not tile 65536"))
+        ));
+    }
+
+    #[test]
     fn decode_reuses_thread_local_scratch() {
         let tables = Tables::parse_with(BUILTIN, false).unwrap();
         let src = [0u8; 4096];
