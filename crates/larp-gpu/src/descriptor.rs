@@ -309,6 +309,15 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+static HAS_DEFERRED_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any live shader-visible heap holds ended candidates deferred by
+/// `texevents::linger_over` that must be retried on the next safe sweep even
+/// without new `ENDED` activity.
+pub(crate) fn has_deferred_ended() -> bool {
+    HAS_DEFERRED_ENDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Unmakes any shader-visible descriptor slots across all live heaps whose
 /// view table entry has ended (`forget`, because its title `Resource` was
 /// released) since `after` up to `upto`, releasing both alias-pool and
@@ -316,11 +325,13 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 ///
 /// Uses the ordered `ENDED` log (`ended_in(after, upto)`) so each sweep is
 /// O(ended) instead of scanning all shader-visible slots. Only falls back to
-/// checking tracked table-entry keys if `ENDED` wrapped.
+/// checking tracked table-entry keys if `ENDED` wrapped. Also retries any
+/// candidates previously deferred by `texevents::linger_over`.
 pub(crate) fn unmake_ended_views(after: u64, upto: u64) -> usize {
-    let ended = ended_in(after, upto);
+    let ended = if upto > after { ended_in(after, upto) } else { Some(Vec::new()) };
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut total = 0;
+    let mut any_deferred = false;
     for &(start, _, h) in heaps.iter() {
         // SAFETY: registered heaps are live (removed in Drop under SHADER_HEAPS write lock).
         let heap = unsafe { &*(h as *const Heap) };
@@ -328,9 +339,12 @@ pub(crate) fn unmake_ended_views(after: u64, upto: u64) -> usize {
             continue;
         };
         if let Some(Some(host)) = heap.host.get() {
-            total += host.unmake_ended_views(start, u64::from(step), ended.as_deref());
+            let (unmade, still_deferred) = host.unmake_ended_views(start, u64::from(step), ended.as_deref());
+            total += unmade;
+            any_deferred |= still_deferred;
         }
     }
+    HAS_DEFERRED_ENDED.store(any_deferred, std::sync::atomic::Ordering::Relaxed);
     total
 }
 
