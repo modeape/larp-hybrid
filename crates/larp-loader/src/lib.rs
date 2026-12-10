@@ -23,7 +23,6 @@
 
 mod console_insn;
 mod crash;
-pub mod detail;
 mod detour;
 mod hooks;
 pub mod prepare;

@@ -312,12 +312,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // Hybrid PC culling / vehicle LOD (`LARP_SMALL_CULL`, `LARP_VEHICLE_LOD_BIAS`)
-    // and GI ray-tracing preset (`LARP_RT_PRESET`), before any title thread starts.
+    // Hybrid GI ray-tracing preset (`LARP_RT_PRESET`), before any title thread starts.
     // SAFETY: mapped title image of `size_of_image` bytes; no title thread runs yet.
     unsafe {
         let size = image.info().size_of_image as usize;
-        larp_loader::detail::apply_asked(image.base(), size, true);
         larp_loader::rt_preset::apply_asked(image.base(), size);
     }
     let late = LateDlls {
