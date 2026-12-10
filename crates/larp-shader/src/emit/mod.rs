@@ -229,23 +229,12 @@ pub fn loop_report() -> bool {
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
-///
-/// `LARP_SHADER_OPT_LICM` opts into the experimental optimizer passes
-/// (`OPT_IN`) separately so regressions can be isolated without disabling
-/// `LARP_SHADER_OPT`:
-/// - unset, `0`, `false`, `off`: disabled (default).
-/// - `1`, `true`, `on`, `all`: all opt-in passes (128 LICM, 256 barrier
-///   elimination, 512 handle hoisting).
-/// - a number (decimal or `0x` hex): those opt-in pass bits only.
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| {
-        parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref())
-            | parse_shader_opt_licm(std::env::var("LARP_SHADER_OPT_LICM").ok().as_deref())
-    })
+    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_SHADER_OPT`'s value; every default pass when it is unset or
+/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
@@ -255,33 +244,6 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
-}
-
-/// `LARP_SHADER_OPT_LICM`'s value; opt-in `LICM | BARRIERS | HOIST` passes
-/// (off by default when unset, `0`, `false`, `off`, or unreadable).
-fn parse_shader_opt_licm(value: Option<&str>) -> u32 {
-    let Some(raw) = value.map(str::trim) else {
-        return 0;
-    };
-    if raw.is_empty()
-        || raw.eq_ignore_ascii_case("0")
-        || raw.eq_ignore_ascii_case("false")
-        || raw.eq_ignore_ascii_case("off")
-    {
-        return 0;
-    }
-    if raw.eq_ignore_ascii_case("1")
-        || raw.eq_ignore_ascii_case("true")
-        || raw.eq_ignore_ascii_case("on")
-        || raw.eq_ignore_ascii_case("all")
-    {
-        return bitcode::opt::OPT_IN;
-    }
-    let parsed = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-        None => raw.parse().ok(),
-    };
-    parsed.map_or(0, |n| n & bitcode::opt::OPT_IN)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1332,27 +1294,5 @@ mod codegen_switch_tests {
         assert!(parse_native_fp16(Some("on")));
         assert!(parse_native_fp16(Some("TRUE")));
         assert!(parse_native_fp16(Some("yes")));
-    }
-
-    #[test]
-    fn shader_opt_licm_defaults_off_and_gates_opt_in_passes() {
-        use super::bitcode::opt::{ALL, BARRIERS, HOIST, LICM, OPT_IN};
-
-        assert_eq!(parse_shader_opt(None) & OPT_IN, 0);
-        assert_eq!(parse_shader_opt(Some("0x3ff")), ALL);
-        assert_eq!(parse_shader_opt_licm(None), 0);
-        assert_eq!(parse_shader_opt_licm(Some("")), 0);
-        assert_eq!(parse_shader_opt_licm(Some("0")), 0);
-        assert_eq!(parse_shader_opt_licm(Some("false")), 0);
-        assert_eq!(parse_shader_opt_licm(Some("off")), 0);
-        assert_eq!(parse_shader_opt_licm(Some("1")), OPT_IN);
-        assert_eq!(parse_shader_opt_licm(Some("true")), OPT_IN);
-        assert_eq!(parse_shader_opt_licm(Some("ON")), OPT_IN);
-        assert_eq!(parse_shader_opt_licm(Some("all")), OPT_IN);
-        assert_eq!(parse_shader_opt_licm(Some("128")), LICM);
-        assert_eq!(parse_shader_opt_licm(Some("0x100")), BARRIERS);
-        assert_eq!(parse_shader_opt_licm(Some("0x380")), LICM | BARRIERS | HOIST);
-        assert_eq!(parse_shader_opt_licm(Some("0x18f")), LICM | BARRIERS);
-        assert_eq!(parse_shader_opt_licm(Some("invalid")), 0);
     }
 }
