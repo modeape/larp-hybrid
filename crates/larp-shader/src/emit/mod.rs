@@ -636,6 +636,7 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
+    lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
     // A console wave64 compute program on a host of 32-lane waves that
@@ -1460,5 +1461,181 @@ mod codegen_switch_tests {
         assert_eq!(parse_shader_opt_licm(Some("0x380")), LICM | BARRIERS | HOIST);
         assert_eq!(parse_shader_opt_licm(Some("0x18f")), LICM | BARRIERS);
         assert_eq!(parse_shader_opt_licm(Some("invalid")), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+    /// Stale thread-local `NEEDS` left by an earlier lowering on the same worker thread must be
+    /// cleared before the un-seeded `emit_program` call in `emit_forms`, so they cannot
+    /// contaminate `original_needs` or trigger spurious widening on the next shader.
+    #[test]
+    fn stale_thread_local_needs_do_not_contaminate_next_shader() {
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        const VCC_LO: u32 = 106;
+        const EXEC_LO: u32 = 126;
+        let s_mov_b32 = |sdst: u32, ssrc: u32| 0xBE80_0000 | sdst << 16 | 0x03 << 8 | ssrc;
+        let s_load_dwordx4 =
+            |sdst: u32, sbase: u32| [0x3D << 26 | 0x02 << 18 | sdst << 6 | (sbase >> 1), 125 << 25];
+        let v_cmp_eq_v0 = |k: u32| 0x7C00_0000 | 0xC2 << 17 | (128 + k);
+        let s_and_saveexec_vcc = |sdst: u32| 0xBE80_0000 | sdst << 16 | 0x3C << 8 | VCC_LO;
+        let s_or_exec = |s: u32| 0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO;
+        let s_cbranch_execz = |skip: u32| 0xBF80_0000 | 8 << 16 | skip;
+        let buffer_store_dword = |vdata: u32, srsrc: u32, byte_off: u32| {
+            [
+                0x38 << 26 | 0x1C << 18 | (byte_off & 0xFFF),
+                0x80 << 24 | ((srsrc >> 2) & 0x1F) << 16 | vdata << 8,
+            ]
+        };
+
+        let make_cs = |words: &[u32]| {
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            (native, p, st, io, res)
+        };
+
+        let c = Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+
+        // 1. A 1-wave compute shader with TWO per-lane skips:
+        //    - Skip 1 (block `unrelated_skip`): does NOT touch the descriptor (only `v2 = 1`).
+        //    - Skip 2: loads the descriptor `s[8:11]`, so ONLY Skip 2 needs widening (`WIDENED == 1`).
+        //    Seeding stale thread-local `NEEDS` with `unrelated_skip` before `emit(...)` must NOT
+        //    contaminate `original_needs` (which would widen both skips and yield `WIDENED == 2`).
+        let mut two_skip_words = vec![s_mov_b32(5, 0x80)];
+        two_skip_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        two_skip_words.extend([
+            // Skip 1 (unrelated to descriptor): if (v0 == 1) v2 = 1
+            v_cmp_eq_v0(1),
+            s_and_saveexec_vcc(21),
+            s_cbranch_execz(1),
+            0x7E00_0000 | 2 << 17 | 0x01 << 9 | 129, // v_mov_b32 v2, 1
+            s_or_exec(21),
+            // Skip 2 (descriptor join): if (v0 == 0) reload s[8:11]
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(2),
+        ]);
+        two_skip_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        two_skip_words.push(s_or_exec(20));
+        two_skip_words.extend_from_slice(&buffer_store_dword(0, 8, 4));
+        two_skip_words.push(S_ENDPGM);
+
+        let (native, p, st, io, res) = make_cs(&two_skip_words);
+        let unrelated_skip = (0..p.blocks.len())
+            .find(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "v_mov_b32"))
+            .expect("unrelated skip block");
+        let desc_skip = (0..p.blocks.len())
+            .find(|&b| b != 0 && p.blocks[b].insts.iter().any(|i| i.name() == "s_load_dwordx4"))
+            .expect("descriptor skip block");
+        assert_ne!(unrelated_skip, desc_skip);
+
+        // Control: if stale `unrelated_skip` WERE present in `initial_needs`, `widen_seeded`
+        // widens BOTH branches (`WIDENED == 2`).
+        WIDENED.set(0);
+        let _ = widen_seeded(
+            &c,
+            &native,
+            &p,
+            &st,
+            &io,
+            &res,
+            Err(ShaderError::Unsupported { offset: 0, what: lower::LANE_MASK }),
+            &[unrelated_skip, desc_skip],
+        )
+        .expect("widen_seeded control");
+        assert_eq!(
+            WIDENED.get(),
+            2,
+            "control: contaminated needs should widen both skips"
+        );
+
+        // With `emit(...)`, stale thread-local `NEEDS` (`unrelated_skip` + out-of-bounds `9999`)
+        // are cleared before `emit_program`, so only `desc_skip` is widened (`WIDENED == 1`).
+        WIDENED.set(0);
+        WIDEN_PASSES.set(0);
+        lower::push_need_for_test(unrelated_skip);
+        lower::push_need_for_test(9999);
+        let _ = emit(&c, &native, &p, &st, &io, &res).expect("emit with stale NEEDS");
+        assert_eq!(
+            WIDENED.get(),
+            1,
+            "stale thread-local NEEDS must not contaminate original_needs and widen unrelated skip"
+        );
+        assert_eq!(WIDEN_PASSES.get(), 1);
+        assert!(lower::take_needs().is_empty(), "NEEDS must be drained");
+
+        // 2. Clean uniform-join shader after seeding stale NEEDS succeeds with zero widening.
+        let mut ok_words = vec![s_mov_b32(5, 0x80)];
+        ok_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        ok_words.extend([
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc(20),
+            s_cbranch_execz(6),
+            0xBF00_0000 | 0x06 << 16 | 128 << 8,
+            0xBF80_0000 | 4 << 16 | 2,
+        ]);
+        ok_words.extend_from_slice(&s_load_dwordx4(8, 4));
+        ok_words.extend_from_slice(&buffer_store_dword(0, 8, 4));
+        ok_words.push(s_or_exec(20));
+        ok_words.push(S_ENDPGM);
+        let (native, p, st, io, res) = make_cs(&ok_words);
+        WIDENED.set(0);
+        WIDEN_PASSES.set(0);
+        lower::push_need_for_test(unrelated_skip);
+        lower::push_need_for_test(9999);
+        let _ = emit(&c, &native, &p, &st, &io, &res).expect("clean shader must emit");
+        assert_eq!(WIDENED.get(), 0);
+        assert_eq!(WIDEN_PASSES.get(), 0);
+        assert!(lower::take_needs().is_empty());
     }
 }
