@@ -159,4 +159,11 @@ mod tests {
         assert_eq!(data_directory_offset(&buf, dir::IMPORT), None);
         assert_eq!(data_directory_offset(&buf, dir::BOUND_IMPORT), None);
     }
+
+    #[test]
+    fn rejects_read_offsets_that_overflow_usize() {
+        assert_eq!(read_u16(&[], usize::MAX), None);
+        assert_eq!(read_u32(&[], usize::MAX), None);
+        assert_eq!(read_u64(&[], usize::MAX), None);
+    }
 }

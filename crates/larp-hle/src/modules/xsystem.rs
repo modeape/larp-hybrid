@@ -103,6 +103,9 @@ fn text(s: &str) -> [u8; 64] {
 /// A struct this large comes back through the caller's buffer, whose
 /// address is also the return value.
 extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
     let info = AnalyticsInfo {
         os: OS,
         hosting_os: OS,
@@ -112,6 +115,16 @@ extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut Anal
     // SAFETY: the caller passes room for the struct.
     unsafe { out.write(info) };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::analytics_info;
+
+    #[test]
+    fn analytics_info_rejects_a_null_output_pointer() {
+        assert!(analytics_info(std::ptr::null(), std::ptr::null_mut()).is_null());
+    }
 }
 
 static VTABLE: Methods<6> = Methods([

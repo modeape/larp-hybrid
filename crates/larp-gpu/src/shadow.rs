@@ -2798,7 +2798,7 @@ impl Shadow {
     /// title bytes behind, and why: a range shaders may be writing holds a
     /// page the title wrote since the copy last took it. The answer comes
     /// from the write-watch journal alone, as the submission's one asking
-    /// left it (`crate::watch::asked`); where the journal cannot say it is
+    /// left it (`crate::watch::asked_any`); where the journal cannot say it is
     /// yes. A page the copy never took whole counts as written if the title
     /// ever wrote it. Why: 0 the memory
     /// is not write-watched, 1 the submission's asking did not cover the
@@ -5704,6 +5704,127 @@ mod card_dirty_tests {
         );
         assert_eq!(active_sent.load(Ordering::Acquire), 0);
         assert!(cards.iter().all(|c| !c.has_sent.load(Ordering::Acquire) && c.sent.lock().unwrap().is_empty()));
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_card_dirty_clean_and_sparse_sweep() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        struct BenchCard {
+            dirty: Mutex<Vec<(usize, usize)>>,
+            has_dirty: AtomicBool,
+            sent: Mutex<Vec<(usize, usize, u64)>>,
+            has_sent: AtomicBool,
+        }
+
+        const CARDS: usize = 128;
+        const CLEAN_ITERS: usize = 200_000;
+        const SPARSE_ITERS: usize = 50_000;
+
+        let any_dirty = AtomicBool::new(false);
+        let active_sent = AtomicUsize::new(0);
+        let cards: Vec<Arc<BenchCard>> = (0..CARDS)
+            .map(|_| {
+                Arc::new(BenchCard {
+                    dirty: Mutex::new(Vec::new()),
+                    has_dirty: AtomicBool::new(false),
+                    sent: Mutex::new(Vec::new()),
+                    has_sent: AtomicBool::new(false),
+                })
+            })
+            .collect();
+        let carded = Mutex::new(Vec::new());
+        for c in &cards {
+            note_carded_in(&carded, c);
+        }
+
+        // 1. Clean submission sweep (0 dirty, 0 active sent): old always locked CARDED + 2*N card mutexes.
+        let t0 = Instant::now();
+        let mut old_clean = 0usize;
+        for step in 0..CLEAN_ITERS {
+            let fetched = step as u64;
+            let sent_as = fetched + 1;
+            let res = card_dirty_from(&carded, |c: &BenchCard| {
+                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let ranges = std::mem::take(&mut *dirty);
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.retain(|s| s.2 > fetched);
+                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                ranges
+            });
+            old_clean += black_box(res.len());
+        }
+        let old_clean_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_clean = 0usize;
+        for step in 0..CLEAN_ITERS {
+            let fetched = step as u64;
+            let sent_as = fetched + 1;
+            let res = if !card_sweep_due(&any_dirty, &active_sent) {
+                Vec::new()
+            } else {
+                card_dirty_from(&carded, |c: &BenchCard| {
+                    take_card_dirty(&c.dirty, &c.has_dirty, &c.sent, &c.has_sent, &active_sent, fetched, sent_as)
+                })
+            };
+            new_clean += black_box(res.len());
+        }
+        let new_clean_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_clean, new_clean);
+
+        // 2. Sparse dirty sweep (2 of 128 cards marked dirty per submission): per-card hints skip 126 untouched cards.
+        let t2 = Instant::now();
+        let mut old_sparse = 0usize;
+        for step in 1..=SPARSE_ITERS as u64 {
+            for idx in [0usize, 64] {
+                let mut dirty = cards[idx].dirty.lock().unwrap();
+                dirty.push((0, 256));
+            }
+            let res = card_dirty_from(&carded, |c: &BenchCard| {
+                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let ranges = std::mem::take(&mut *dirty);
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.retain(|s| s.2 > step - 1);
+                sent.extend(ranges.iter().map(|&(a, b)| (a, b, step)));
+                ranges
+            });
+            old_sparse += black_box(res.len());
+        }
+        let old_sparse_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        for c in &cards {
+            c.sent.lock().unwrap().clear();
+        }
+
+        let t3 = Instant::now();
+        let mut new_sparse = 0usize;
+        for step in 1..=SPARSE_ITERS as u64 {
+            for idx in [0usize, 64] {
+                mark_card_dirty(&cards[idx].dirty, &cards[idx].has_dirty, &any_dirty, 0, 256);
+            }
+            let res = if !card_sweep_due(&any_dirty, &active_sent) {
+                Vec::new()
+            } else {
+                card_dirty_from(&carded, |c: &BenchCard| {
+                    take_card_dirty(&c.dirty, &c.has_dirty, &c.sent, &c.has_sent, &active_sent, step - 1, step)
+                })
+            };
+            new_sparse += black_box(res.len());
+        }
+        let new_sparse_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_sparse, new_sparse);
+
+        println!(
+            "shadow card_dirty clean sweep ({CARDS} cards x {CLEAN_ITERS}): old={old_clean_ms:.2} ms -> new={new_clean_ms:.2} ms ({:.2}x)",
+            old_clean_ms / new_clean_ms
+        );
+        println!(
+            "shadow card_dirty sparse sweep (2/{CARDS} dirty x {SPARSE_ITERS}): old={old_sparse_ms:.2} ms -> new={new_sparse_ms:.2} ms ({:.2}x)",
+            old_sparse_ms / new_sparse_ms
+        );
     }
 }
 

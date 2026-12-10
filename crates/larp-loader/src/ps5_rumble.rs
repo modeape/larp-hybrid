@@ -142,4 +142,22 @@ mod tests {
         assert!((l - 1.0).abs() < 1e-6);
         assert_eq!(s, 1.0);
     }
+
+    #[test]
+    fn ps5_split_keeps_the_curve_at_both_thresholds() {
+        let (large, small) = split(0.1);
+        assert!((large - 0.1675).abs() < 1e-6);
+        assert_eq!(small, 0.0);
+
+        let (large, small) = split(0.9);
+        assert!((large - 0.9075).abs() < 1e-6);
+        assert_eq!(small, 1.0);
+    }
+
+    #[test]
+    fn ps5_split_sanitizes_non_finite_strengths() {
+        assert_eq!(split(f32::NAN), (0.0, 0.0));
+        assert_eq!(split(f32::NEG_INFINITY), (0.0, 0.0));
+        assert_eq!(split(f32::INFINITY), (1.0, 1.0));
+    }
 }

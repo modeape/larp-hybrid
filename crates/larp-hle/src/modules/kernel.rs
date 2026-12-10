@@ -8,6 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
+use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
 
 use crate::modules::files::host;
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
@@ -64,10 +65,50 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
+    let path = wide_to_code_page(&path, CP_ACP);
     // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
+    copy_truncated(&path, unsafe {
         std::slice::from_raw_parts_mut(out, size as usize)
     })
+}
+
+/// Converts a Windows path for an `A` API using its specified code page.
+fn wide_to_code_page(text: &str, code_page: u32) -> Vec<u8> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let Ok(wide_len) = i32::try_from(wide.len()) else {
+        return Vec::new();
+    };
+    // SAFETY: `wide` is valid UTF-16 and the null output requests the required size.
+    let len = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            wide.as_ptr(),
+            wide_len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut bytes = vec![0; len as usize];
+    // SAFETY: `bytes` has the capacity returned by the sizing call above.
+    let written = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            wide.as_ptr(),
+            wide_len,
+            bytes.as_mut_ptr(),
+            len,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if written == len { bytes } else { Vec::new() }
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -637,5 +678,18 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wide_to_code_page;
+
+    #[test]
+    fn module_filename_a_uses_the_requested_ansi_code_page() {
+        assert_eq!(
+            wide_to_code_page("C:\\Larp\\café.exe", 1252),
+            b"C:\\Larp\\caf\xe9.exe"
+        );
     }
 }

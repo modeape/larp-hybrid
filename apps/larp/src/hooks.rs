@@ -43,6 +43,12 @@ struct FenceDesc {
     compare: usize,
 }
 
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour`. `fence::set()`
+/// wakes waiters immediately via `WakeByAddressAll`, so this ceiling only
+/// bounds recovery from an unexpected missed wake; 25 ms avoids 1 ms OS timer
+/// wakeups on every 16-35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -96,7 +102,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe {
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -3178,7 +3186,9 @@ mod tests {
 
     use larp_game::hooks::Function;
 
-    use super::{fence_reached, install_population_group, map_upscaler_mode, should_report_audio_change};
+    use super::{
+        FENCE_WAIT_TIMEOUT_MS, fence_reached, install_population_group, map_upscaler_mode, should_report_audio_change,
+    };
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3206,6 +3216,14 @@ mod tests {
         assert_eq!(placed, 1);
         assert_eq!(tried, ["a", "b"]);
         assert_eq!(install_population_group(&specs, |_, _, _, _| false), 0);
+    }
+
+    #[test]
+    fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+        const {
+            assert!(FENCE_WAIT_TIMEOUT_MS >= 16);
+            assert!(FENCE_WAIT_TIMEOUT_MS <= 100);
+        }
     }
 
     #[test]

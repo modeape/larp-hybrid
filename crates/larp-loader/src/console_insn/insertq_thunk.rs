@@ -175,16 +175,107 @@ pub(super) use host::{configure, patch, resumes};
 #[cfg(windows)]
 mod host {
     use super::{Layout, SITES, SLOT, SWITCH, layout, site_bytes, span};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{
+        AtomicBool, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::{
         FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
         RtlAddFunctionTable,
     };
     use windows_sys::Win32::System::Memory::{
-        MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+        MEM_IMAGE, MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, VirtualFree, VirtualProtect, VirtualQuery,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// Current thunk page and the bytes taken from it (mutated only while
+    /// `REPLACING` is held).
+    pub(super) struct Pool {
+        pub(super) page: AtomicU64,
+        pub(super) used: AtomicU64,
+    }
+
+    impl Pool {
+        pub(super) const fn new() -> Self {
+            Self {
+                page: AtomicU64::new(0),
+                used: AtomicU64::new(0),
+            }
+        }
+
+        /// Writes `slot` into a thunk page within `rel32` reach of `at`, and
+        /// registers its two functions' unwind data. Returns the thunk's address.
+        ///
+        /// # Safety
+        /// The caller serializes mutations to this pool (e.g. holds `REPLACING`).
+        pub(super) unsafe fn place(&self, at: u64, slot: &Layout) -> Result<u64, &'static str> {
+            let reach = |page: u64| page.abs_diff(at) < (1u64 << 31) - 4096;
+            let mut page = self.page.load(Relaxed);
+            let mut used = self.used.load(Relaxed) as usize;
+            let fresh_page = page == 0 || !reach(page) || used + SLOT > 4096;
+            if fresh_page {
+                let fresh = crate::tls::near_block(at as usize & !0xFFFF, 0x1_0000, 4096)
+                    .map_err(|_| "no free page near it")?;
+                page = fresh as u64;
+                used = 0;
+            }
+            let thunk = page + used as u64;
+            let rva = |offset: usize| (thunk - page) as u32 + offset as u32;
+            let entry = |begin: usize, end: usize, unwind: usize| IMAGE_RUNTIME_FUNCTION_ENTRY {
+                BeginAddress: rva(begin),
+                EndAddress: rva(end),
+                Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                    UnwindInfoAddress: rva(unwind),
+                },
+            };
+            let table = [
+                entry(0, slot.ret, slot.unwind),
+                entry(slot.ret, slot.ret + 1, slot.unwind_ret),
+            ];
+            // The entries live in the slot, as long as the code they describe
+            // (the page is never freed: the title calls into it to the end).
+            let functions = (thunk + slot.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
+            let mut was = 0;
+            // SAFETY: our page; the slot from `used` on is unused, and
+            // `functions` is 4-aligned within it. Existing pages already hold
+            // live thunks that other threads may be executing, so keep execute
+            // permission while writing (`PAGE_EXECUTE_READWRITE`); fresh pages
+            // from `near_block` are already `PAGE_READWRITE` and unreachable.
+            unsafe {
+                if !fresh_page
+                    && VirtualProtect(page as _, 4096, PAGE_EXECUTE_READWRITE, &mut was) == 0
+                {
+                    return Err("its thunk page cannot be written");
+                }
+                std::ptr::copy_nonoverlapping(
+                    slot.bytes.as_ptr(),
+                    thunk as *mut u8,
+                    slot.bytes.len(),
+                );
+                std::ptr::copy_nonoverlapping(table.as_ptr(), functions, 2);
+                if VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was) == 0 && fresh_page {
+                    VirtualFree(page as _, 0, MEM_RELEASE);
+                    return Err("its thunk page cannot be made executable");
+                }
+                FlushInstructionCache(GetCurrentProcess(), thunk as _, SLOT);
+            }
+            if fresh_page {
+                self.page.store(page, Relaxed);
+            }
+            self.used.store((used + SLOT) as u64, Relaxed);
+            // SAFETY: the entries stay in the page, which holds their code.
+            if !unsafe { RtlAddFunctionTable(functions, 2, page) } {
+                return Err("its unwind data was refused");
+            }
+            Ok(thunk)
+        }
+    }
+
+    pub(super) struct State<'a> {
+        pub(super) pool: &'a Pool,
+        pub(super) tried: &'a [AtomicU64],
+    }
 
     /// Whether sites are patched (read once, before the title runs).
     static ON: AtomicBool = AtomicBool::new(false);
@@ -193,8 +284,7 @@ mod host {
     static TRIED: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
     /// The thunk page in use, and the bytes of it taken (only the thread
     /// holding `REPLACING` touches them).
-    static PAGE: AtomicU64 = AtomicU64::new(0);
-    static USED: AtomicU64 = AtomicU64::new(0);
+    static POOL: Pool = Pool::new();
 
     /// Reads [`SWITCH`] once: on unless it says off.
     pub(in super::super) fn configure() {
@@ -202,24 +292,53 @@ mod host {
         ON.store(on, Relaxed);
     }
 
-    fn tried(at: u64) -> Option<bool> {
-        TRIED
+    pub(super) fn tried_in(table: &[AtomicU64], at: u64) -> Option<bool> {
+        if at == 0 {
+            return None;
+        }
+        table
             .iter()
-            .map(|s| s.load(Relaxed))
-            .find(|v| v >> 1 == at)
+            .map(|s| s.load(Acquire))
+            .find(|&v| v != 0 && v >> 1 == at)
             .map(|v| v & 1 == 1)
     }
 
-    fn remember(at: u64, patched: bool) -> bool {
-        let value = at << 1 | u64::from(patched);
-        TRIED
-            .iter()
-            .any(|s| s.compare_exchange(0, value, Relaxed, Relaxed).is_ok())
+    pub(super) fn has_free_slot_in(table: &[AtomicU64]) -> bool {
+        table.iter().any(|s| s.load(Acquire) == 0)
     }
 
-    fn forget_patch(at: u64) {
-        for s in &TRIED {
-            let _ = s.compare_exchange(at << 1 | 1, at << 1, Relaxed, Relaxed);
+    /// Records `at`'s outcome, updating an existing entry in place so a
+    /// rolled-back site never claims a second slot. Caller holds `REPLACING`.
+    pub(super) fn remember_in(table: &[AtomicU64], at: u64, patched: bool) -> bool {
+        if at == 0 {
+            return false;
+        }
+        let value = at << 1 | u64::from(patched);
+        let mut free: Option<&AtomicU64> = None;
+        for slot in table {
+            let cur = slot.load(Acquire);
+            if cur == 0 {
+                if free.is_none() {
+                    free = Some(slot);
+                }
+            } else if cur >> 1 == at {
+                slot.store(value, Release);
+                return true;
+            }
+        }
+        let Some(slot) = free else {
+            return false;
+        };
+        slot.store(value, Release);
+        true
+    }
+
+    pub(super) fn forget_patch_in(table: &[AtomicU64], at: u64) {
+        if at == 0 {
+            return;
+        }
+        for s in table {
+            let _ = s.compare_exchange(at << 1 | 1, at << 1, Release, Relaxed);
         }
     }
 
@@ -227,7 +346,7 @@ mod host {
     /// patched: a thread that faulted on its `insertq` and read the bytes
     /// after they changed runs the call by resuming there.
     pub(in super::super) fn resumes(at: u64) -> bool {
-        ON.load(Relaxed) && tried(at) == Some(true)
+        ON.load(Relaxed) && tried_in(&TRIED, at) == Some(true)
     }
 
     /// Replaces the `insertq xmm<dst>, xmm<src>, len, index` at `at`, ending
@@ -244,21 +363,25 @@ mod host {
         len: u8,
         index: u8,
     ) {
-        if !ON.load(Relaxed) || tried(at).is_some() {
+        if !ON.load(Relaxed) || tried_in(&TRIED, at).is_some() || !has_free_slot_in(&TRIED) {
             return;
         }
-        if super::super::REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+        if super::super::REPLACING.swap(true, Acquire) {
             return;
         }
-        if tried(at).is_none() {
+        if tried_in(&TRIED, at).is_none() && has_free_slot_in(&TRIED) {
+            let state = State {
+                pool: &POOL,
+                tried: &TRIED,
+            };
             // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
-            match unsafe { replace(at, next, dst, src, len, index) } {
+            match unsafe { replace_with(&state, at, next, dst, src, len, index) } {
                 Ok(()) => tracing::debug!(
                     at = format_args!("{at:#x}"),
                     "console instruction: insertq calls a native thunk"
                 ),
                 Err(why) => {
-                    remember(at, false);
+                    remember_in(&TRIED, at, false);
                     tracing::debug!(
                         at = format_args!("{at:#x}"),
                         "console instruction: insertq left to emulation: {why}"
@@ -266,11 +389,12 @@ mod host {
                 }
             }
         }
-        super::super::REPLACING.store(false, std::sync::atomic::Ordering::Release);
+        super::super::REPLACING.store(false, Release);
     }
 
-    /// [`patch`]'s work, `REPLACING` held.
-    unsafe fn replace(
+    /// [`patch`]'s work against explicit pool/table state, `REPLACING` held.
+    pub(super) unsafe fn replace_with(
+        state: &State<'_>,
         at: u64,
         next: u64,
         dst: usize,
@@ -279,6 +403,9 @@ mod host {
         index: u8,
     ) -> Result<(), &'static str> {
         let n = next.wrapping_sub(at) as usize;
+        if !matches!(n, 6 | 7) {
+            return Err("not 6 or 7 bytes");
+        }
         let (start, width) = span(at, n).ok_or("its bytes cross a 16-byte boundary")?;
         if width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
             return Err("no 16-byte compare-exchange");
@@ -287,8 +414,11 @@ mod host {
             return Err("not code of a mapped image");
         }
         let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
+        if !has_free_slot_in(state.tried) {
+            return Err("no slot left to remember it");
+        }
         // SAFETY: this thread holds `REPLACING`.
-        let thunk = unsafe { place(at, &slot) }?;
+        let thunk = unsafe { state.pool.place(at, &slot) }?;
         let rel =
             i32::try_from(thunk as i64 - (at as i64 + 5)).map_err(|_| "its thunk out of reach")?;
         let new = site_bytes(rel, n).ok_or("not 6 or 7 bytes")?;
@@ -297,14 +427,14 @@ mod host {
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, old.as_mut_ptr(), n) };
         // Remembered before the bytes change, so that a thread reading them
         // after resumes ([`resumes`]).
-        if !remember(at, true) {
+        if !remember_in(state.tried, at, true) {
             return Err("no slot left to remember it");
         }
         // SAFETY: `start..start + width` holds the site, in an image's code.
         let written =
             unsafe { exchange(start, width, (at - start) as usize, &old[..n], &new[..n]) };
         if written.is_err() {
-            forget_patch(at);
+            forget_patch_in(state.tried, at);
         }
         written
     }
@@ -326,58 +456,6 @@ mod host {
                 info.Protect & 0xFF,
                 PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
             )
-    }
-
-    /// Writes `slot` into a thunk page within `rel32` reach of `at`, and
-    /// registers its two functions' unwind data. Returns the thunk's address.
-    ///
-    /// # Safety
-    /// The caller holds `REPLACING`.
-    unsafe fn place(at: u64, slot: &Layout) -> Result<u64, &'static str> {
-        let reach = |page: u64| (page as i64 - at as i64).unsigned_abs() < (1 << 31) - 4096;
-        let mut page = PAGE.load(Relaxed);
-        let mut used = USED.load(Relaxed) as usize;
-        if page == 0 || !reach(page) || used + SLOT > 4096 {
-            let fresh = crate::tls::near_block(at as usize & !0xFFFF, 0x1_0000, 4096)
-                .map_err(|_| "no free page near it")?;
-            page = fresh as u64;
-            used = 0;
-            PAGE.store(page, Relaxed);
-        }
-        let thunk = page + used as u64;
-        let rva = |offset: usize| (thunk - page) as u32 + offset as u32;
-        let entry = |begin: usize, end: usize, unwind: usize| IMAGE_RUNTIME_FUNCTION_ENTRY {
-            BeginAddress: rva(begin),
-            EndAddress: rva(end),
-            Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
-                UnwindInfoAddress: rva(unwind),
-            },
-        };
-        let table = [
-            entry(0, slot.ret, slot.unwind),
-            entry(slot.ret, slot.ret + 1, slot.unwind_ret),
-        ];
-        // The entries live in the slot, as long as the code they describe
-        // (the page is never freed: the title calls into it to the end).
-        let functions = (thunk + slot.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
-        let mut was = 0;
-        // SAFETY: our page; the slot from `used` on is unused, and
-        // `functions` is 4-aligned within it.
-        unsafe {
-            if VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut was) == 0 {
-                return Err("its thunk page cannot be written");
-            }
-            std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), thunk as *mut u8, slot.bytes.len());
-            std::ptr::copy_nonoverlapping(table.as_ptr(), functions, 2);
-            VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was);
-            FlushInstructionCache(GetCurrentProcess(), thunk as _, SLOT);
-        }
-        USED.store((used + SLOT) as u64, Relaxed);
-        // SAFETY: the entries stay in the page, which holds their code.
-        if !unsafe { RtlAddFunctionTable(functions, 2, page) } {
-            return Err("its unwind data was refused");
-        }
-        Ok(thunk)
     }
 
     /// Replaces `old` with `new` at `offset` in the aligned `width` bytes at
@@ -597,6 +675,208 @@ mod tests {
         }
         // SAFETY: frees the test page.
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tried_table_updates_in_place_and_stops_at_capacity() {
+        use super::host::{forget_patch_in, has_free_slot_in, remember_in, tried_in};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let table = [const { AtomicU64::new(0) }; 4];
+        let count_used = || table.iter().filter(|s| s.load(Relaxed) != 0).count();
+
+        // Address 0 must never collide with the empty-slot sentinel.
+        assert_eq!(tried_in(&table, 0), None);
+        assert!(!remember_in(&table, 0, true));
+        assert_eq!(count_used(), 0);
+
+        // Simulate `replace_with` recording `patched = true`, rolling back on
+        // `exchange` error (`forget_patch_in`), and `patch` recording `false`:
+        // must reuse the same slot instead of consuming a second one.
+        let addr1 = 0x1_4000_1000u64;
+        assert!(remember_in(&table, addr1, true));
+        assert_eq!(tried_in(&table, addr1), Some(true));
+        assert_eq!(count_used(), 1);
+
+        forget_patch_in(&table, addr1);
+        assert_eq!(tried_in(&table, addr1), Some(false));
+        assert_eq!(count_used(), 1);
+
+        assert!(remember_in(&table, addr1, false));
+        assert_eq!(tried_in(&table, addr1), Some(false));
+        assert_eq!(count_used(), 1);
+
+        // Fill remaining slots to capacity; a fifth address is rejected cleanly.
+        for addr in [0x1_4000_2000u64, 0x1_4000_3000, 0x1_4000_4000] {
+            assert!(has_free_slot_in(&table));
+            assert!(remember_in(&table, addr, true));
+        }
+        assert!(!has_free_slot_in(&table));
+        assert_eq!(count_used(), 4);
+        assert!(!remember_in(&table, 0x1_4000_5000, true));
+        assert_eq!(tried_in(&table, 0x1_4000_5000), None);
+        // Existing entries remain intact and updatable in place.
+        assert!(remember_in(&table, 0x1_4000_2000, false));
+        assert_eq!(tried_in(&table, 0x1_4000_2000), Some(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_rejects_full_table_and_bad_length_before_placing() {
+        use super::host::{Pool, State, remember_in, replace_with};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        fn anchor() {}
+        // 16-byte aligned address inside this image's executable `.text` page.
+        let at = (anchor as *const () as usize as u64) & !0xF;
+
+        // An 8-byte span fits `span(at, 8)` and passes `in_image_code` + `layout`,
+        // but must fail length validation BEFORE allocating a thunk slot/page.
+        let pool = Pool::new();
+        let empty = [const { AtomicU64::new(0) }; 2];
+        let state = State {
+            pool: &pool,
+            tried: &empty,
+        };
+        // SAFETY: `at` is inside this image's `.text`; fails before reading or writing it.
+        let err = unsafe { replace_with(&state, at, at + 8, 1, 2, 8, 0) }.unwrap_err();
+        assert_eq!(err, "not 6 or 7 bytes");
+        assert_eq!(pool.page.load(Relaxed), 0);
+        assert_eq!(pool.used.load(Relaxed), 0);
+
+        // A full `tried` table must also bail BEFORE calling `place`, preventing
+        // unbounded page and `RtlAddFunctionTable` leaks on sites past `SITES`.
+        let full = [const { AtomicU64::new(0) }; 2];
+        assert!(remember_in(&full, 0x1_4000_1000, true));
+        assert!(remember_in(&full, 0x1_4000_2000, true));
+        let full_state = State {
+            pool: &pool,
+            tried: &full,
+        };
+        // SAFETY: `at` is inside this image's `.text`; fails before placing or patching.
+        let err = unsafe { replace_with(&full_state, at, at + 6, 1, 2, 8, 0) }.unwrap_err();
+        assert_eq!(err, "no slot left to remember it");
+        assert_eq!(pool.page.load(Relaxed), 0);
+        assert_eq!(pool.used.load(Relaxed), 0);
+    }
+
+    /// Placing additional thunks into a live thunk page must never drop execute
+    /// permission from earlier thunks that another thread is actively calling.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn placing_more_thunks_keeps_existing_thunks_executable_concurrently() {
+        use super::host::Pool;
+        use std::arch::x86_64::__m128i;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            IMAGE_RUNTIME_FUNCTION_ENTRY, RtlDeleteFunctionTable,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, VirtualFree, VirtualQuery,
+        };
+
+        let protect_of = |addr: u64| -> u32 {
+            // SAFETY: plain zeroed query struct.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: querying our live thunk page.
+            let got = unsafe {
+                VirtualQuery(
+                    addr as *const _,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            assert_ne!(got, 0);
+            info.Protect
+        };
+
+        let anchor = placing_more_thunks_keeps_existing_thunks_executable_concurrently
+            as *const () as usize as u64;
+        let pool = Pool::new();
+        let slot0 = layout(1, 2, 8, 0x18).expect("slot0");
+        // SAFETY: serialized access to `pool`.
+        let thunk0 = unsafe { pool.place(anchor, &slot0) }.expect("first thunk");
+        let page0 = pool.page.load(Ordering::Relaxed);
+        assert_eq!(thunk0, page0);
+        assert_eq!(protect_of(page0), PAGE_EXECUTE_READ);
+
+        let mut registered = vec![(thunk0 + slot0.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY];
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicU64::new(0));
+        let worker_stop = Arc::clone(&stop);
+        let worker_calls = Arc::clone(&calls);
+
+        let worker = std::thread::spawn(move || {
+            let d0 = 0x0123_4567_89AB_CDEFu64;
+            let s0 = 0xFEDC_BA98_7654_3210u64;
+            let want = super::super::insertq(d0, s0, 8, 0x18);
+            while !worker_stop.load(Ordering::Acquire) {
+                // SAFETY: plain 16-byte values.
+                let mut x1: __m128i = unsafe { std::mem::transmute([d0, 0x5555u64]) };
+                let x2: __m128i = unsafe { std::mem::transmute([s0, 0x7777u64]) };
+                // SAFETY: `thunk0` stays live and executable until `worker` joins.
+                unsafe {
+                    std::arch::asm!(
+                        "call {thunk}",
+                        thunk = in(reg) thunk0,
+                        inout("xmm1") x1,
+                        in("xmm2") x2,
+                    );
+                }
+                // SAFETY: plain 16-byte value.
+                let got: [u64; 2] = unsafe { std::mem::transmute(x1) };
+                assert_eq!(got, [want, 0]);
+                worker_calls.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        // Wait until the worker is actively hammering `thunk0` on `page0`.
+        while calls.load(Ordering::Relaxed) < 1_000 {
+            std::thread::yield_now();
+        }
+
+        // Fill the remaining 31 slots of `page0` while `worker` executes `thunk0`.
+        for i in 1..(4096 / SLOT) {
+            let before = calls.load(Ordering::Relaxed);
+            let slot = layout(1, 2, 8, ((i % 7) * 8) as u8).expect("slot");
+            // SAFETY: serialized access to `pool`.
+            let thunk = unsafe { pool.place(anchor, &slot) }.expect("reuse thunk page");
+            assert_eq!(thunk, page0 + (i * SLOT) as u64);
+            assert_eq!(pool.page.load(Ordering::Relaxed), page0);
+            assert_eq!(pool.used.load(Ordering::Relaxed), ((i + 1) * SLOT) as u64);
+            assert_eq!(protect_of(page0), PAGE_EXECUTE_READ);
+            registered.push((thunk + slot.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY);
+            while calls.load(Ordering::Relaxed) == before {
+                std::thread::yield_now();
+            }
+        }
+
+        // The 33rd thunk rolls over cleanly to a second executable page.
+        let slot_next = layout(1, 2, 16, 0).expect("rollover slot");
+        // SAFETY: serialized access to `pool`.
+        let thunk_next = unsafe { pool.place(anchor, &slot_next) }.expect("second thunk page");
+        let page1 = pool.page.load(Ordering::Relaxed);
+        assert_ne!(page1, page0);
+        assert_eq!(thunk_next, page1);
+        assert_eq!(pool.used.load(Ordering::Relaxed), SLOT as u64);
+        assert_eq!(protect_of(page1), PAGE_EXECUTE_READ);
+        registered.push((thunk_next + slot_next.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY);
+
+        stop.store(true, Ordering::Release);
+        worker.join().expect("worker executed thunk0 without fault");
+        assert!(calls.load(Ordering::Relaxed) >= 1_000);
+
+        // SAFETY: worker has joined; remove test function tables before freeing pages.
+        unsafe {
+            for table in registered {
+                RtlDeleteFunctionTable(table);
+            }
+            VirtualFree(page0 as _, 0, MEM_RELEASE);
+            VirtualFree(page1 as _, 0, MEM_RELEASE);
+        }
     }
 
     /// What one `insertq` costs emulated (its `#UD` through a vectored

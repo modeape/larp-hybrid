@@ -898,6 +898,7 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     #[test]
     fn blocked_name_space_queries_clear_the_handle() {
@@ -954,5 +955,40 @@ mod tests {
                 std::ptr::null_mut(),
             )
         });
+    }
+
+    #[test]
+    fn socket_address_helpers_reject_truncated_inputs() {
+        let mut v4 = [0u8; 16];
+        v4[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        v4[2..4].copy_from_slice(&443u16.to_be_bytes());
+        v4[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        for len in 0..16 {
+            assert_eq!(socket_addr(v4.as_ptr(), len), None, "IPv4 len {len}");
+        }
+        assert_eq!(
+            socket_addr(v4.as_ptr(), v4.len() as i32),
+            Some(SocketAddr::from(([127, 0, 0, 1], 443)))
+        );
+        let raw_v4 = [127, 0, 0, 1];
+        assert_eq!(raw_ip(raw_v4.as_ptr().cast(), 3, i32::from(AF_INET)), None);
+        assert!(raw_ip(raw_v4.as_ptr().cast(), 4, i32::from(AF_INET)).is_some());
+
+        let mut v6 = [0u8; 28];
+        v6[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        v6[2..4].copy_from_slice(&443u16.to_be_bytes());
+        v6[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        for len in 0..28 {
+            assert_eq!(socket_addr(v6.as_ptr(), len), None, "IPv6 len {len}");
+        }
+        assert_eq!(
+            socket_addr(v6.as_ptr(), v6.len() as i32),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443))
+        );
+        let raw_v6 = Ipv6Addr::LOCALHOST.octets();
+        assert_eq!(raw_ip(raw_v6.as_ptr().cast(), 15, i32::from(AF_INET6)), None);
+        assert!(raw_ip(raw_v6.as_ptr().cast(), 16, i32::from(AF_INET6)).is_some());
+        assert_eq!(socket_addr(v4.as_ptr(), -1), None);
+        assert_eq!(raw_ip(v4.as_ptr().cast(), -1, i32::from(AF_INET)), None);
     }
 }

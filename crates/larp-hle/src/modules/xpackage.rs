@@ -46,25 +46,34 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
-/// Bytes in the package folder, counted once.
-fn package_bytes() -> u64 {
+/// Bytes below a package folder. Directory links do not add external data
+/// to the installed package and can form cycles, so do not follow them.
+fn package_bytes_in(root: &Path) -> u64 {
     fn size(dir: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
         };
         entries
             .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
+            .map(|entry| match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => 0,
+                Ok(kind) if kind.is_dir() => size(&entry.path()),
+                Ok(_) => entry.metadata().map_or(0, |metadata| metadata.len()),
                 Err(_) => 0,
             })
             .sum()
     }
+    size(root)
+}
+
+/// Bytes in the package folder, counted once.
+fn package_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
         let exe = runtime::main_image().and_then(runtime::image_path);
-        exe.as_deref().and_then(Path::parent).map_or(0, size)
+        exe.as_deref()
+            .and_then(Path::parent)
+            .map_or(0, package_bytes_in)
     })
 }
 
@@ -310,3 +319,41 @@ static VTABLE: Methods<40> = Methods([
     mount_result as *const (),          // 0x130
     enumerate as *const (),             // 0x138
 ]);
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::package_bytes_in;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn package_size_ignores_a_directory_link_back_to_its_root() {
+        use std::process::Command;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-package-size-{nonce}"));
+        let nested = root.join("nested");
+        let link = nested.join("back-to-root");
+        std::fs::create_dir_all(&nested).expect("create package tree");
+        std::fs::write(nested.join("asset.bin"), [1, 2, 3, 4, 5]).expect("write asset");
+        let quoted = |path: &std::path::Path| {
+            format!("'{}'", path.display().to_string().replace('\'', "''"))
+        };
+        let command = format!(
+            "New-Item -ItemType Junction -Path {} -Target {} | Out-Null",
+            quoted(&link),
+            quoted(&root)
+        );
+        let linked = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", &command])
+            .status()
+            .expect("run mklink");
+        assert!(linked.success(), "create directory junction");
+
+        assert_eq!(package_bytes_in(&root), 5);
+
+        std::fs::remove_dir_all(root).expect("remove package tree");
+    }
+}

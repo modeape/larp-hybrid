@@ -112,4 +112,25 @@ mod tests {
         assert!(lib.imports.is_empty());
         assert_eq!(lib.other_members, 1);
     }
+
+    #[test]
+    fn truncated_trailing_archive_header_is_rejected() {
+        let mut data = junk_archive();
+        data.push(b'!');
+
+        assert!(ImportLibrary::parse(&data).is_err());
+    }
+
+    #[test]
+    fn odd_sized_member_padding_keeps_the_next_header_aligned() {
+        let mut data = b"!<arch>\n".to_vec();
+        data.extend_from_slice(&member_header(3));
+        data.extend_from_slice(b"abc\n");
+        data.extend_from_slice(&member_header(4));
+        data.extend_from_slice(b"junk");
+
+        let lib = ImportLibrary::parse(&data).expect("odd-sized member has one padding byte");
+        assert!(lib.imports.is_empty());
+        assert_eq!(lib.other_members, 2, "both archive members are visited");
+    }
 }

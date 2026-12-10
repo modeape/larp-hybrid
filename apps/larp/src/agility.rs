@@ -82,68 +82,86 @@ fn os_runtime() -> u32 {
 /// and a target inside the export directory is a forwarder name, not the
 /// export's address.
 fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
-    let u16_at = |at: usize| Some(u16::from_le_bytes(dll.get(at..at + 2)?.try_into().ok()?));
-    let u32_at = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
-    let pe = u32_at(0x3c)? as usize;
-    (dll.get(pe..pe + 4)? == b"PE\0\0").then_some(())?;
-    let sections = usize::from(u16_at(pe + 6)?);
-    let optional = pe + 24;
+    let u16_in = |bytes: &[u8], at: usize| Some(u16::from_le_bytes(bytes.get(at..at.checked_add(2)?)?.try_into().ok()?));
+    let u32_in = |bytes: &[u8], at: usize| Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let pe = u32_in(dll, 0x3c)? as usize;
+    (dll.get(pe..pe.checked_add(4)?)? == b"PE\0\0").then_some(())?;
+    let sections = usize::from(u16_in(dll, pe.checked_add(6)?)?);
+    let optional = pe.checked_add(24)?;
     // PE32+ only: the export directory is the first of its data directories.
-    (u16_at(optional)? == 0x20b).then_some(())?;
+    (u16_in(dll, optional)? == 0x20b).then_some(())?;
     // An optional header too short to hold the count of directories and the
     // first one (108 and 112) ends before them: the bytes after it are the
     // section table's, so nothing there names a directory.
-    let header = usize::from(u16_at(pe + 20)?);
+    let header = usize::from(u16_in(dll, pe.checked_add(20)?)?);
     let table = optional.checked_add(header)?;
     (header >= 120).then_some(())?;
     // No data directory is named (the field is padding, or holds none).
-    (u32_at(optional + 108)? >= 1).then_some(())?;
-    let (exports_rva, exports_size) = (u32_at(optional + 112)?, u32_at(optional + 116)?);
+    (u32_in(dll, optional.checked_add(108)?)? >= 1).then_some(())?;
+    let (exports_rva, exports_size) =
+        (u32_in(dll, optional.checked_add(112)?)?, u32_in(dll, optional.checked_add(116)?)?);
     // A zero (or empty) directory exports nothing.
     (exports_rva != 0 && exports_size != 0).then_some(())?;
-    let offset = |rva: u32| -> Option<usize> {
+    let sections = sections.min(dll.len().saturating_sub(table) / 40);
+    // Maps `rva` to the remaining file-backed bytes of its section.
+    // Raw padding beyond a nonzero VirtualSize is not mapped into memory, and
+    // virtual bytes past SizeOfRawData are zero-filled (absent from the file),
+    // so bounding each lookup to the section's backed span stops an RVA or
+    // multi-byte read from spilling into an adjacent section.
+    let slice_at = |rva: u32| -> Option<&[u8]> {
         (0..sections).find_map(|i| {
             let s = table + i * 40;
-            let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-            // A corrupt or hostile header can hold an `va` near `u32::MAX`
+            let (size, va, raw_size, raw) = (
+                u32_in(dll, s + 8)?,
+                u32_in(dll, s + 12)?,
+                u32_in(dll, s + 16)?,
+                u32_in(dll, s + 20)?,
+            );
+            // A corrupt or hostile header can hold a `va` near `u32::MAX`
             // whose end wraps; checked arithmetic treats that as no match.
-            // The offset `rva - va + raw` can overflow the same way.
-            let end = va.checked_add(size.max(raw_size))?;
-            if va <= rva && rva < end {
-                return (rva - va).checked_add(raw).map(|off| off as usize);
+            let _ = va.checked_add(size.max(raw_size))?;
+            let backed = if size != 0 { size.min(raw_size) } else { raw_size };
+            let delta = rva.checked_sub(va)?;
+            if delta >= backed {
+                return None;
             }
-            None
+            let start = usize::try_from(raw.checked_add(delta)?).ok()?;
+            let len = usize::try_from(backed - delta).ok()?;
+            dll.get(start..start.checked_add(len)?)
         })
     };
-    let exports = offset(exports_rva)?;
+    let exports = slice_at(exports_rva)?;
+    exports.get(..40)?;
     // NumberOfFunctions, NumberOfNames, AddressOfFunctions, AddressOfNames,
     // AddressOfNameOrdinals (at 20, 24, 28, 32 and 36).
-    let functions = u32_at(exports + 20)? as usize;
+    let functions = u32_in(exports, 20)? as usize;
     // Names may alias the same function, so NumberOfNames can exceed
-    // NumberOfFunctions. Each table read below is bounded by its mapped
-    // file range; the ordinal check bounds the selected function slot.
-    let count = u32_at(exports + 24)? as usize;
-    let functions_at = offset(u32_at(exports + 28)?)?;
-    let names_at = offset(u32_at(exports + 32)?)?;
-    let ordinals_at = offset(u32_at(exports + 36)?)?;
+    // NumberOfFunctions. Bound the walk by the mapped name and ordinal tables
+    // so a hostile count cannot spin past the table when the export is absent;
+    // the ordinal check bounds the selected function slot.
+    let raw_count = u32_in(exports, 24)? as usize;
+    let functions_table = slice_at(u32_in(exports, 28)?)?;
+    let names_table = slice_at(u32_in(exports, 32)?)?;
+    let ordinals_table = slice_at(u32_in(exports, 36)?)?;
+    let count = raw_count.min(names_table.len() / 4).min(ordinals_table.len() / 2);
     // The directory's own bytes hold forwarder names (`KERNEL32.Sleep`), so
     // a target that lands inside them is a forwarder, not the export.
     let forwarders = exports_rva.checked_add(exports_size)?;
     let forwarded = |rva: u32| (exports_rva..forwarders).contains(&rva);
     (0..count).find_map(|i| {
-        let name = offset(u32_at(names_at.checked_add(4 * i)?)?)?;
-        if dll.get(name..name + 16)? != b"D3D12SDKVersion\0" {
+        let name = slice_at(u32_in(names_table, 4 * i)?)?;
+        if name.get(..16)? != b"D3D12SDKVersion\0" {
             return None;
         }
-        let ordinal = usize::from(u16_at(ordinals_at.checked_add(2 * i)?)?);
+        let ordinal = usize::from(u16_in(ordinals_table, 2 * i)?);
         if ordinal >= functions {
             return None;
         }
-        let target = u32_at(functions_at.checked_add(4 * ordinal)?)?;
+        let target = u32_in(functions_table, ordinal.checked_mul(4)?)?;
         if forwarded(target) {
             return None;
         }
-        u32_at(offset(target)?)
+        u32_in(slice_at(target)?, 0)
     })
 }
 
@@ -333,5 +351,79 @@ mod tests {
         let dll = synthetic_pe(0x1000, 0x60);
         let inside = 0x1000u32 + 8; // the directory's TimeDateStamp field
         assert_eq!(exported_sdk_version(&with(&dll, 0x200 + 0x28, &inside.to_le_bytes())), None);
+    }
+
+    #[test]
+    fn an_inflated_name_count_without_the_export_stops_at_the_table_end() {
+        // Pre-fix, `(0..u32::MAX).find_map(...)` walked all 4,294,967,295
+        // iterations whenever `D3D12SDKVersion` was absent.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        dll[0x200 + 24..0x200 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        dll[0x200 + 0x32..0x200 + 0x42].copy_from_slice(b"OtherExportName\0");
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn a_target_in_a_sections_unbacked_virtual_tail_does_not_read_the_next_section() {
+        // Section 0 has VirtualSize (0x100) > SizeOfRawData (0x60), followed on
+        // disk by section 1 at file offset 0x260 holding `620u32`. An export
+        // target at `va + 0x60` lies in section 0's zero-filled BSS tail and
+        // must not map onto section 1's raw bytes.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        let table = 0x80 + 24 + 120;
+        dll[0x80 + 6..0x80 + 8].copy_from_slice(&2u16.to_le_bytes()); // NumberOfSections
+        dll[table + 8..table + 12].copy_from_slice(&0x100u32.to_le_bytes()); // sec 0 VirtualSize
+        // Second section header at `table + 40`: va=0x2000, size=0x40, raw_size=0x40, raw=0x260.
+        let sec1 = table + 40;
+        dll[sec1 + 8..sec1 + 12].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        dll[sec1 + 16..sec1 + 20].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 20..sec1 + 24].copy_from_slice(&0x260u32.to_le_bytes());
+        let mut sec1_bytes = vec![0u8; 0x40];
+        sec1_bytes[0..4].copy_from_slice(&620u32.to_le_bytes());
+        dll.extend_from_slice(&sec1_bytes);
+        // Point function 0 into section 0's unbacked virtual tail (0x1060).
+        dll[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x1060u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn a_target_straddling_section_end_does_not_read_the_next_section() {
+        // A 4-byte value starting 2 bytes before the end of section 0 must not
+        // combine its trailing 2 bytes with the first 2 bytes of section 1.
+        let mut dll = synthetic_pe(0x1000, 0x60);
+        let table = 0x80 + 24 + 120;
+        dll[0x80 + 6..0x80 + 8].copy_from_slice(&2u16.to_le_bytes());
+        let sec1 = table + 40;
+        dll[sec1 + 8..sec1 + 12].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 12..sec1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        dll[sec1 + 16..sec1 + 20].copy_from_slice(&0x40u32.to_le_bytes());
+        dll[sec1 + 20..sec1 + 24].copy_from_slice(&0x260u32.to_le_bytes());
+        let val = 620u32.to_le_bytes();
+        dll[0x25e..0x260].copy_from_slice(&val[0..2]);
+        let mut sec1_bytes = vec![0u8; 0x40];
+        sec1_bytes[0..2].copy_from_slice(&val[2..4]);
+        dll.extend_from_slice(&sec1_bytes);
+        dll[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x105eu32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), None);
+    }
+
+    #[test]
+    fn raw_padding_and_zero_virtual_size_sections_follow_pe_bounds() {
+        let table = 0x80 + 24 + 120;
+        // VirtualSize == 0 falls back to SizeOfRawData.
+        let zero_vsize = with(&synthetic_pe(0x1000, 0x60), table + 8, &0u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&zero_vsize), Some(620));
+
+        // SizeOfRawData > VirtualSize (file alignment padding, as in real
+        // Windows DLLs): exports inside VirtualSize work, while targets in the
+        // raw padding past VirtualSize are refused.
+        let mut padded = synthetic_pe(0x1000, 0x60);
+        padded.resize(0x200 + 0x200, 0);
+        padded[table + 16..table + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&padded), Some(620));
+        padded[0x260..0x264].copy_from_slice(&620u32.to_le_bytes());
+        padded[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x1060u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&padded), None);
     }
 }

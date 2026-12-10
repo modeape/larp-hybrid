@@ -17,6 +17,14 @@ Thank you for helping improve `larp`! Because this project moves fast across Win
 6. **Pure LF on Linux scripts.** All files under `linux/` must use LF line endings and pass `bash -n`.
 7. **Zero copyrighted or binary files.** Never commit `.exe`, `.dll`, `.pdb`, game files, dumps, keys, or piracy/repack links. All contributions are licensed under **GPL-3.0-or-later**.
 
+## Windows Toolchain Checks
+
+For faster iteration on a code change, first run its focused test and the touched crate's library tests, for example `cargo test -p larp-hle --lib <test-filter>` and `cargo test -p larp-hle --lib`. Run the workspace checks in Rule 4 before opening the PR.
+
+On Windows, verify with both the GNU and MSVC 1.100 toolchains. Run MSVC tests from a Visual Studio developer environment with `rustup run 1.100.0-x86_64-pc-windows-msvc cargo test -p <crate> --lib`. For GNU commands, put the matching MinGW runtime DLL directory before other MinGW directories on `PATH`; in PowerShell, set `$env:RUSTFLAGS = '-C link-arg=-luuid'` when testing `larp-gpu`. For GNU clippy, use a separate target directory such as `$env:CARGO_TARGET_DIR = 'target\gnu-lint'`.
+
+If a change touches GPU cache paths, also run `cargo test -p larp-gpu legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` to preserve the adapter, driver, and PIX scoping required by PR #376.
+
 ## Becoming a Triage or Subsystem Maintainer
 Active contributors with a track record of clean, well-tested PRs or accurate log triage may be invited to:
 1. **Triage role:** label issues, request missing `zip-logs`, close verified duplicates.

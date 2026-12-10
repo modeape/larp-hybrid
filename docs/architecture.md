@@ -10,12 +10,12 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 | --- | --- |
 | [`apps/larp`](../apps/larp/src/main.rs) | Command-line front end: dispatch, inspection, translation, runtime startup and diagnostic reports. |
 | [`larp-core`](../crates/larp-core/src/lib.rs) | Shared configuration, filesystem policy, logging, localization and switches. |
-| [`larp-pe`](../crates/larp-pe/src/lib.rs) | Read-only PE32+ and COFF import-library analysis; not the place for executable patching. |
+| [`larp-pe`](../crates/larp-pe/src/lib.rs) | Read-only PE32+ analysis in [`image.rs`](../crates/larp-pe/src/image.rs) and COFF import-library analysis in [`implib.rs`](../crates/larp-pe/src/implib.rs); not the place for executable patching. |
 | [`larp-loader`](../crates/larp-loader/src/lib.rs) | Image preparation, native module loading, import resolution and TLS/thread lifecycle. |
 | [`larp-hle`](../crates/larp-hle/src/lib.rs) | Console system API implementations, import registry and host pass-through policy. |
 | [`larp-gpu`](../crates/larp-gpu/src/lib.rs) | Console graphics API implementation on host D3D12: resources, descriptors, queues, pipeline states and frame pacing. |
 | [`larp-shader`](../crates/larp-shader/src/lib.rs) | Shader container parsing, GFX10 translation and host shader emission. |
-| [`larp-formats`](../crates/larp-formats/src/lib.rs) | Pure platform data-format transformations, including texture layouts, BCPack and XMA. |
+| [`larp-formats`](../crates/larp-formats/src/lib.rs) | Pure platform data-format transformations: texture layouts in [`texture.rs`](../crates/larp-formats/src/texture.rs), BCPack in [`bcpack.rs`](../crates/larp-formats/src/bcpack.rs), and XMA in [`xma.rs`](../crates/larp-formats/src/xma.rs). |
 | [`larp-pipeline`](../crates/larp-pipeline/src/lib.rs) | Deterministic offline converters and content-addressed caching of their outputs. |
 | [`larp-game`](../crates/larp-game/src/lib.rs) | Title-specific build identification, container formats, settings and hook definitions. |
 | [`larp-tracy`](../crates/larp-tracy/src/lib.rs) | Optional profiling instrumentation shared across subsystems. |
@@ -25,6 +25,7 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 - The CLI coordinates commands and runtime startup. Shared configuration and logging live in `larp-core`, rather than in individual commands.
 - `larp-pe` reads image metadata. `larp-loader` handles native loading and import binding; `larp-hle` supplies console API implementations and decides which host imports are allowed. Keep parsing separate from runtime side effects.
 - Graphics calls cross into `larp-gpu`. Shader translation is a separate concern in `larp-shader`; pure format transformations belong in `larp-formats`. Do not assume the offline conversion cache in `larp-pipeline` is the same as the GPU's runtime pipeline or shader caches.
+- The `larp-hle` DirectStorage submit-capacity benchmark and the limits of its measurements are described in [the benchmark guide](dstorage-submit-benchmark.md).
 - Title-specific behavior belongs in `larp-game` where appropriate. Profiling instrumentation is exposed through `larp-tracy` and the corresponding build feature.
 
 ## Choosing a first change

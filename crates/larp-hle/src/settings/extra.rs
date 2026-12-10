@@ -283,7 +283,9 @@ fn current_controls_index(o: &Start) -> usize {
     }
 }
 
-/// The index of a start option's value as kept (0, the default, when not kept).
+/// The index of a start option's active value: what goes first (environment
+/// or command line) when it fixes the option and matches a known choice,
+/// otherwise the value kept in its file (or the default when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
         return usize::from(performance_backup_available(s));
@@ -293,11 +295,102 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
     }
+    if fixed(i)
+        && let Some(raw) = o.first.and_then(first_raw)
+        && let Some(idx) = match_first_value(o, &raw)
+    {
+        return idx;
+    }
     match o.store {
         Store::Menu => menu::value(s, o.key)
             .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
             .unwrap_or_else(|| default_of(o)),
         Store::Controls => current_controls_index(o),
+    }
+}
+
+/// The raw value supplied by the command line or environment for `first`, if any.
+fn first_raw(first: &str) -> Option<String> {
+    if first.starts_with("--") {
+        cli_arg_value(std::env::args(), first)
+    } else {
+        std::env::var(first).ok().filter(|v| !v.trim().is_empty())
+    }
+}
+
+/// Extracts the value of `--flag=VALUE` or `--flag VALUE` from an argument list.
+fn cli_arg_value<I: IntoIterator<Item = String>>(args: I, flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest.to_owned());
+        }
+        if arg == flag {
+            return it.next();
+        }
+    }
+    None
+}
+
+/// Maps a raw environment-variable or command-line value for `o` onto its index
+/// in `o.values`, handling the aliases accepted by the option's runtime reader.
+fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let find = |needle: &str| o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(needle));
+
+    // `LARP_NO_ADVISOR` is inverted relative to the `advisor` on/off row.
+    if o.key == "advisor" {
+        return match lower.as_str() {
+            "1" | "true" | "on" | "yes" => find("0"),
+            "0" | "false" | "off" | "no" => find("1"),
+            _ => None,
+        };
+    }
+
+    if let Some(idx) = find(&lower) {
+        return Some(idx);
+    }
+
+    match o.key {
+        "fg_backend" => match lower.as_str() {
+            "sl" => find("streamline"),
+            "larp" => find("ngx"),
+            _ => None,
+        },
+        "perf_overlay" => match lower.as_str() {
+            "medium" | "on" | "true" | "yes" => find("1"),
+            "small" => find("mini"),
+            "off" | "false" | "no" => find("0"),
+            _ => None,
+        },
+        "controls" => match lower.as_str() {
+            "kbm" | "mouse" | "keyboard" => find("mnk"),
+            "gamepad" | "controller" => find("pad"),
+            _ => None,
+        },
+        "prompts" => match lower.as_str() {
+            "ps" | "ps5" | "dualsense" => find("playstation"),
+            "mnk" | "kbm" | "keyboard" => find("keys"),
+            _ => None,
+        },
+        "panel_scale" | "panel_opacity" => find(lower.trim_end_matches('%').trim()),
+        "panel_corner" => find(&lower.replace('_', "-")),
+        "sensitivity" => {
+            let parsed = lower.parse::<f32>().ok()?;
+            o.values
+                .iter()
+                .position(|(v, _)| v.parse::<f32>().ok().is_some_and(|cand| (cand - parsed).abs() < 1e-4))
+        }
+        _ => match lower.as_str() {
+            "true" | "on" | "yes" => find("1"),
+            "false" | "off" | "no" => find("0"),
+            _ => None,
+        },
     }
 }
 
@@ -869,5 +962,75 @@ mod tests {
         set(&mut s, ac_idx, pick_auto);
         assert_eq!(mouse::vehicle_auto_center_mode(), mouse::AutoCenterMode::Auto);
         assert_eq!(current(&s, ac_idx), pick_auto);
+    }
+
+    #[test]
+    fn env_and_cli_values_map_to_start_option_choices() {
+        let by_key = |k: &str| &STARTS[start(k).unwrap_or_else(|| panic!("missing start {k}"))];
+        let val = |k: &str, raw: &str| {
+            let o = by_key(k);
+            match_first_value(o, raw).map(|idx| o.values[idx].0)
+        };
+
+        assert_eq!(val("fg_backend", "streamline"), Some("streamline"));
+        assert_eq!(val("fg_backend", " STREAMLINE "), Some("streamline"));
+        assert_eq!(val("fg_backend", "sl"), Some("streamline"));
+        assert_eq!(val("fg_backend", "ngx"), Some("ngx"));
+        assert_eq!(val("fg_backend", "larp"), Some("ngx"));
+        assert_eq!(val("fg_backend", "unknown"), None);
+
+        assert_eq!(val("advisor", "1"), Some("0"));
+        assert_eq!(val("advisor", "true"), Some("0"));
+        assert_eq!(val("advisor", "0"), Some("1"));
+        assert_eq!(val("advisor", "off"), Some("1"));
+
+        assert_eq!(val("mfg_unlocker", "1"), Some("1"));
+        assert_eq!(val("mfg_unlocker", "true"), Some("1"));
+        assert_eq!(val("perf_overlay", "medium"), Some("1"));
+        assert_eq!(val("perf_overlay", "small"), Some("mini"));
+        assert_eq!(val("panel_scale", "120%"), Some("120"));
+        assert_eq!(val("panel_corner", "top_right"), Some("top-right"));
+        assert_eq!(val("sensitivity", "1.0"), Some("1"));
+        assert_eq!(val("stream_budget", "4000"), Some("4000"));
+
+        let args = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            cli_arg_value(args(&["larp", "run", "--stream-budget=4000"]), "--stream-budget").as_deref(),
+            Some("4000")
+        );
+        assert_eq!(
+            cli_arg_value(args(&["larp", "run", "--card-budget", "8192"]), "--card-budget").as_deref(),
+            Some("8192")
+        );
+    }
+
+    #[test]
+    fn current_shows_env_override_when_fixed_by_environment() {
+        let fg_idx = start("fg_backend").expect("fg_backend");
+        let dir = std::env::temp_dir().join(format!("larp-extra-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let prev = std::env::var_os("LARP_FG_BACKEND");
+        // SAFETY: isolated single-var test, restored before returning.
+        unsafe { std::env::set_var("LARP_FG_BACKEND", "streamline") };
+        let shown = STARTS[fg_idx].values[current(&s, fg_idx)].0;
+        let is_fixed = fixed(fg_idx);
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LARP_FG_BACKEND", v) },
+            None => unsafe { std::env::remove_var("LARP_FG_BACKEND") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(is_fixed);
+        assert_eq!(shown, "streamline");
     }
 }

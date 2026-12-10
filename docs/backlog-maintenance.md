@@ -35,6 +35,8 @@ Nobody edits either description except the backlog maintainers who apply the upd
 Claiming F<n>: <one line on what you'll change>. PR: #<n> (add when open)
 ```
 
+Before claiming an issue 2714 row, verify its `Claimed by` cell is empty, every issue in the row is still open, and no open PR already changes the listed files. For issue 2704, check the PR's current state and verify nobody has claimed the row.
+
 For issue 2704, claim a row the same way: `Claiming #<n> (rebase or review): <one line>. New PR: #<n> (add when open)`. Don't claim a row that already has a name. Post one claim per row and edit that comment to add the PR; don't post a second one.
 
 ### List fixes

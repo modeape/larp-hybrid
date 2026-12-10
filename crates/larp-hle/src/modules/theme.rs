@@ -109,3 +109,24 @@ mod imp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, wants_dark};
+
+    #[test]
+    fn title_theme_preferences_map_to_dark_light_or_unchanged() {
+        assert_eq!(Mode::parse(None), Mode::Auto);
+        assert_eq!(Mode::parse(Some("auto")), Mode::Auto);
+        assert_eq!(Mode::parse(Some("1")), Mode::Dark);
+        assert_eq!(Mode::parse(Some(" 1 ")), Mode::Dark);
+        assert_eq!(Mode::parse(Some("0")), Mode::Off);
+        assert_eq!(Mode::parse(Some("invalid")), Mode::Auto);
+
+        assert_eq!(wants_dark(Mode::Auto, Some(0)), Some(true));
+        assert_eq!(wants_dark(Mode::Auto, Some(1)), Some(false));
+        assert_eq!(wants_dark(Mode::Auto, None), Some(false));
+        assert_eq!(wants_dark(Mode::Dark, Some(1)), Some(true));
+        assert_eq!(wants_dark(Mode::Off, Some(0)), None);
+    }
+}

@@ -304,6 +304,19 @@ mod tests {
     }
 
     #[test]
+    fn throttle_window_excludes_both_exact_tolerance_boundaries() {
+        let mut recorded = 0.4;
+        assert!(decide(0, true, false, 0.499, &mut recorded));
+        assert!(!decide(0, true, false, 0.5, &mut recorded));
+        assert_eq!(recorded, -1.0);
+
+        recorded = 0.4;
+        assert!(decide(0, true, false, 0.301, &mut recorded));
+        assert!(!decide(0, true, false, 0.3, &mut recorded));
+        assert_eq!(recorded, -1.0);
+    }
+
+    #[test]
     fn expected_call_targets_producer() {
         assert_eq!(EXPECTED_CALL[0], 0xE8);
         let rel = i32::from_le_bytes(EXPECTED_CALL[1..5].try_into().unwrap());
