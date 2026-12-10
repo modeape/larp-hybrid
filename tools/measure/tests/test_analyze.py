@@ -78,7 +78,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(len(times), 11)
 
     def test_metrics_computed_from_csv_when_summary_lacks_them(self):
-        summary = support.make_summary()
+        summary = support.make_summary(measure_sec=2, seconds=2.2533)
         for key in ("fps", "median_ms", "p95_ms", "p99_ms", "max_ms",
                     "frames_over_250ms", "frames_over_500ms", "frames_over_1000ms"):
             del summary[key]
@@ -281,6 +281,35 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertIn("device_removed", report["flags"])
 
+    def test_shader_heap_advice_is_not_a_device_removal(self):
+        locales = Path(__file__).resolve().parents[3] / "locales"
+        for path in locales.glob("*.json"):
+            warning = json.loads(path.read_text(encoding="utf-8"))["messages"].get("advisor.nv_heap_warn")
+            if warning is None:  # Untranslated messages use the English catalog.
+                continue
+            for prefix in ("", "larp.exe : ", ".\\larp.exe : "):
+                with self.subTest(locale=path.stem, prefix=prefix):
+                    code, report, _, _ = self.run_case(log_text=prefix + warning + "\n" + support.GOOD_LOG)
+                    self.assertEqual(code, 0)
+                    self.assertNotIn("device_removed", report["flags"])
+
+    def test_real_removal_after_shader_heap_advice(self):
+        log = "larp.exe : [advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).\n"
+        code, report, _, _ = self.run_case(log_text=log + support.GOOD_LOG + "ERROR Present failed: 0x887A0005\n")
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+
+    def test_powershell_wrapped_advice_with_repeated_hresult(self):
+        lines = [r".\larp.exe : [advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut",
+                 "(risque de plantage Device Lost 0x887A0005).", "At launch.ps1:3 char:1",
+                 r"+ .\larp.exe 2>&1 | Tee-Object", "+ ~~~~~~~~~",
+                 "    + CategoryInfo          : NotSpecified: ([advisor] Le ta...st 0x887A0005).:String) [], RemoteException",
+                 "    + FullyQualifiedErrorId : NativeCommandError", ""]
+        for sep in ("\n", "\r\n"):
+            log = sep.join(lines)
+            self.assertFalse(analyze.parse_log_text(log)["device_removed"])
+            self.assertTrue(analyze.parse_log_text(log + "Present failed: 0x887A0005")["device_removed"])
+
     def test_device_removal_in_larp_gpu_wording(self):
         for line in (
             "2026-12-06T12:00:30.000000Z ERROR larp_gpu::draw: host device: removed while buffer views of the heap "
@@ -303,9 +332,36 @@ class AnalyzeTests(unittest.TestCase):
         for line in (
             "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: aborts from=title+0x1234\n",
             "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: calls terminate from=title+0x1234\n",
+            (
+                "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: passed an invalid parameter "
+                "from=title+0x1234\n"
+            ),
+            # An abort inside a host DLL is logged only by the SIGABRT handler, as plain stderr text.
+            "host abort (the process exits with code 3) on thread ThreadId(7) (unnamed): ucrtbase.dll+0x7a3e\n",
+            (
+                "host abort (the process ends with exit code 3, or 0xC0000409 if the C runtime reports the fault) "
+                "on thread ThreadId(7) (unnamed): ucrtbase.dll+0x7a3e\n"
+            ),
         ):
             with self.subTest(line=line):
                 log = support.GOOD_LOG.replace("title exited with 0", "title exited with 3") + line
+                code, report, _, _ = self.run_case(log_text=log)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+
+    def test_larp_ending_the_process_itself_is_crash(self):
+        # The process ends with no title exit line: a host GPU failure's TerminateProcess, and the `abort` of a
+        # trapped unimplemented import or a lost hook return address. Their stderr lines are all the log keeps.
+        for line in (
+            "larp: host GPU failure: no thread to land submissions sent ahead: Access is denied. (os error 5)\n",
+            "larp: unimplemented import xapi.dll!XFoo called\n",
+            (
+                "larp: the map mouse hook returned on thread title-7 with no call of it pending "
+                "(its return address is lost); ending\n"
+            ),
+        ):
+            with self.subTest(line=line):
+                log = support.GOOD_LOG.replace("2026-12-06T12:05:00Z INFO title exited with 0\n", line)
                 code, report, _, _ = self.run_case(log_text=log)
                 self.assertEqual(code, 1)
                 self.assertIn("crash", report["flags"])
@@ -334,6 +390,22 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("crash", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
+
+    def test_every_fatal_exception_exit_code_is_crash(self):
+        # The exceptions larp-loader's crash handler treats as fatal (crash.rs `FATAL`) end the process with
+        # their NTSTATUS. A stack overflow often leaves no "unhandled exception" line (the handler has no stack
+        # left to run on), so the exit code is the only sign of the crash.
+        for status in (0xC0000005, 0xC000001D, 0xC0000096, 0xC0000094, 0xC00000FD, 0x80000003):
+            signed = status - 2**32
+            with self.subTest(status=hex(status)):
+                code, report, _, _ = self.run_case(summary=support.make_summary(title_exit_code=signed))
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+                line = f"2026-12-06T12:00:30.000000Z  INFO larp_hle::modules::kernel: title: terminates the process code={status} from=title+0x1234\n"
+                code, report, _, _ = self.run_case(log_text=support.GOOD_LOG.replace("title exited with 0\n", "") + line)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+                self.assertEqual(report["capture"]["title_exit_code"], signed)
 
     def test_device_hung_exit_code_is_device_removal(self):
         # 0x887A0006 DXGI_ERROR_DEVICE_HUNG, the code docs/troubleshooting-and-crashes.md lists for a hang.
@@ -450,6 +522,22 @@ class AnalyzeTests(unittest.TestCase):
         code, report, _, _ = self.run_case(summary=summary, args=["--measure-sec", "300"])
         self.assertEqual(code, 2)
         self.assertIn("incomplete_timing", report["flags"])
+
+    def test_short_csv_cannot_validate_full_length_summary(self):
+        for csv_text in (
+            support.make_csv([500.0] * 20),
+            support.make_csv([500.0] * 20, header=support.CSV_HEADER_NO_TIME, with_time=False),
+        ):
+            with self.subTest(header=csv_text.splitlines()[0]):
+                code, report, _, _ = self.run_case(summary=support.make_summary(seconds=300), csv_text=csv_text)
+                self.assertEqual(code, 2)
+                self.assertIn("incomplete_timing", report["flags"])
+                self.assertEqual(report["capture"]["seconds"], 10.0)
+
+    def test_csv_endpoint_within_timing_tolerance(self):
+        code, report, _, _ = self.run_case(csv_text=support.make_csv([500.0] * 596))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["capture"]["seconds"], 298.0)
 
     def test_missing_measure_sec_is_inconclusive(self):
         summary = support.make_summary()

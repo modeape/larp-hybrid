@@ -756,12 +756,16 @@ pub fn unlocking(lock: Lock) {
         crate::copyback::readbacks::closing(&rb);
         return;
     }
+    // Read locks never open an entry in `OPEN` (`locked` returns early for
+    // `mode == 1`), so unlocking one must not decrement or remove an active
+    // write lock at the same pointer.
+    if lock.mode == 1 {
+        return;
+    }
     // A buffer object of `crate::bufobj`: the whole object goes up from
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
-    if lock.mode != 1
-        && let Some(object) = lock_object(&lock)
-    {
+    if let Some(object) = lock_object(&lock) {
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
         crate::bufobj::closed(&object, how);
@@ -787,7 +791,7 @@ pub fn unlocking(lock: Lock) {
     };
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
-    if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
+    if seen.is_some() && is_taken(&resource) {
         let now = crate::shadow::taken_written(resource.memory as u64);
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
@@ -1561,5 +1565,65 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_unlock_preserves_open_write_lock_and_finalization() {
+        const BASE: usize = 0x7000_1000_0000;
+        const LEN: usize = 0x1000;
+        // Register a synthetic WC-heap reservation matching `regions::WC_HEAP`.
+        crate::regions::reserved(BASE, LEN, 0x2000_3000, 0x283, 0x2404, false);
+
+        let resource = Resource {
+            mem_flags: 4, // owned in write-combined heap, not a texture
+            bind: 0,
+            memory: BASE,
+            len: LEN,
+        };
+        let write_lock = Lock { ptr: BASE, size: 256, mode: 2, resource: Some(resource) };
+        let read_lock = Lock { ptr: BASE, size: 256, mode: 1, resource: Some(resource) };
+
+        // A standalone read lock/unlock leaves `OPEN` and `finals` untouched.
+        locked(read_lock);
+        assert!(!open().contains_key(&BASE));
+        unlocking(read_lock);
+        assert!(!open().contains_key(&BASE));
+        assert!(!crate::finals::touches(BASE, BASE + 256));
+
+        // An overlapping read lock/unlock while a write lock is open must not
+        // decrement or remove the write lock's `OPEN` entry.
+        locked(write_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+
+        locked(read_lock);
+        unlocking(read_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert!(!crate::finals::touches(BASE, BASE + 256));
+
+        // Closing the real write lock now observes its open entry and marks the
+        // written range final.
+        unlocking(write_lock);
+        assert!(!open().contains_key(&BASE));
+        assert!(crate::finals::touches(BASE, BASE + 256));
+
+        // Nested write locks stay balanced across an interleaved read unlock.
+        locked(write_lock);
+        locked(write_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
+        unlocking(read_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
+        unlocking(write_lock);
+        assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
+        assert!(!crate::finals::touches(BASE, BASE + 256));
+        unlocking(write_lock);
+        assert!(!open().contains_key(&BASE));
+        assert!(crate::finals::touches(BASE, BASE + 256));
+
+        crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
     }
 }

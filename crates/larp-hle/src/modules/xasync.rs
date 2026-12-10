@@ -64,25 +64,40 @@ impl Mode {
     }
 }
 
+/// A queued callback (either a task-queue callback or an async completion routine).
+#[derive(Clone, Copy)]
+enum TaskCallback {
+    Queue(Callback),
+    Completion(CompletionRoutine),
+}
+
 /// A title callback and its context (addresses, so tasks can cross threads).
 #[derive(Clone, Copy)]
 struct Task {
     context: usize,
-    callback: usize,
+    callback: TaskCallback,
 }
 
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
             context: context as usize,
-            callback: callback as usize,
+            callback: TaskCallback::Queue(callback),
+        }
+    }
+
+    fn completion(block: *mut AsyncBlock, routine: CompletionRoutine) -> Task {
+        Task {
+            context: block as usize,
+            callback: TaskCallback::Completion(routine),
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        match self.callback {
+            TaskCallback::Queue(callback) => callback(self.context as *mut c_void, canceled),
+            TaskCallback::Completion(routine) => routine(self.context as *mut AsyncBlock),
+        }
     }
 }
 
@@ -919,13 +934,6 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
     if result == E_PENDING {
         return;
     }
@@ -936,11 +944,15 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         }
         state.completing = true;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
+    // runs), the title may free or reuse the block and close its queue handle.
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
     // published below.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
+    let (completion_queue, routine) = unsafe {
+        let routine = (*block).callback;
+        let q = routine.and_then(|_| queue((*block).queue));
+        (q, routine)
+    };
     let (status, size) = words(block);
     let release_now = result < 0 || required_size == 0;
     if release_now {
@@ -970,9 +982,9 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         state.done = true;
         call.finished.notify_all();
     }
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
-        match queue(handle) {
+    if let Some(routine) = routine {
+        let task = Task::completion(block, routine);
+        match completion_queue {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
@@ -1212,9 +1224,32 @@ pub fn result<T>(block: *mut AsyncBlock, identity: *const c_void, out: *mut T) -
     )
 }
 
+/// Plain data with no uninitialized padding bytes, safe to view as `&[u8]`
+/// for [`bytes`].
+///
+/// # Safety
+/// Every byte within `size_of::<Self>()` must always be initialized for every
+/// valid value of `Self` (no implicit struct/enum padding).
+pub unsafe trait FlatBytes: Copy {}
+
+macro_rules! impl_flat_bytes {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            // SAFETY: primitive integer types have no padding bytes.
+            unsafe impl FlatBytes for $t {}
+        )+
+    };
+}
+impl_flat_bytes!(u8, i8, u16, i16, u32, i32, u64, i64, usize, isize);
+
+// SAFETY: thin raw pointers have no padding bytes.
+unsafe impl<T> FlatBytes for *const T {}
+// SAFETY: thin raw pointers have no padding bytes.
+unsafe impl<T> FlatBytes for *mut T {}
+
 /// The bytes of a value, for [`finished_with`].
-pub fn bytes<T: Copy>(value: T) -> Vec<u8> {
-    // SAFETY: a `Copy` value is plain data; padding bytes are never read.
+pub fn bytes<T: FlatBytes>(value: T) -> Vec<u8> {
+    // SAFETY: `FlatBytes` guarantees every byte in `0..size_of::<T>()` is initialized.
     unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) }.to_vec()
 }
 
@@ -2324,5 +2359,87 @@ mod tests {
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn complete_call_uses_captured_callback_after_block_callback_is_cleared() {
+        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+        extern "system" fn on_complete(block: *mut AsyncBlock) {
+            // SAFETY: `context` points to `hits` for the duration of this test.
+            let hits = unsafe { &*(*block).context.cast::<AtomicUsize>() };
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let hits = AtomicUsize::new(0);
+        let q = manual_queue();
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: (&raw const hits).cast_mut().cast(),
+            callback: Some(on_complete),
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(noop_provider)),
+            S_OK
+        );
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
+
+        // Clearing `block.callback` after terminal status is published must not
+        // suppress or race with the already-queued completion routine.
+        block.callback = None;
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn complete_call_retains_queue_reference_across_status_publish() {
+        extern "system" fn close_queue_on_cleanup(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: `data` and `block` are live during `OP_CLEANUP`.
+                let block = unsafe { (*data).block };
+                let q = unsafe { (*block).queue };
+                // Closing the caller's only handle before `status.store` and
+                // `queue.submit` must not free `Queue` because `complete_call`
+                // already retained its own `Arc<Queue>` reference.
+                XTaskQueueCloseHandle(q);
+                unsafe { (*block).callback = None };
+            }
+            S_OK
+        }
+        extern "system" fn on_complete(block: *mut AsyncBlock) {
+            // SAFETY: `context` points to `hits` for the duration of this test.
+            let hits = unsafe { &*(*block).context.cast::<AtomicUsize>() };
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut q: *const Queue = std::ptr::null();
+        // Immediate work and completion ports (mode 3).
+        assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
+
+        let hits = AtomicUsize::new(0);
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: (&raw const hits).cast_mut().cast(),
+            callback: Some(on_complete),
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(
+                &mut *block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(close_queue_on_cleanup),
+            ),
+            S_OK
+        );
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

@@ -2,7 +2,7 @@
 import argparse
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -22,15 +22,27 @@ def bins(text):
     return sum(values), values[47] if len(values) == 48 else 0
 
 
+# A bound typed as a prefix of an instant ("2026", "2026-12-10T07:00:00") is compared as it is written; anything
+# else compared as text selects the wrong lines and still reports a number.
+_PREFIX = re.compile(r"\d{4}(?:-\d\d(?:-\d\d(?:T\d\d(?::\d\d(?::\d\d(?:\.\d{1,7})?)?)?)?)?)?")
+
+
 def utc_bound(text):
-    """A bound as the log's UTC text. One with Z or ±HH:MM, as frame_report takes, is moved to UTC; any other
-    (a bare UTC time, or a prefix such as "2026") is compared as it is written."""
-    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,6})?(Z|[+-]\d\d:\d\d)", text)
+    """A bound as the log's UTC text. One with Z or ±HH:MM, as frame_report takes, is moved to UTC; a prefix of
+    one such as "2026" or "2026-12-10T07:00:00" is compared as it is written. Anything else is refused."""
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,7})?(Z|[+-]\d\d:\d\d)", text)
     if not match:
+        if not _PREFIX.fullmatch(text):
+            raise ValueError(f"not a UTC time or a prefix of one: {text!r}")
         return text
     clock, fraction, zone = match.groups()
     # Python 3.9 takes a numeric offset only.
     instant = datetime.fromisoformat(clock + zone.replace("Z", "+00:00")).astimezone(timezone.utc)
+    if fraction and len(fraction) == 8:
+        # PowerShell's ToString('o') writes 100 ns ticks and the log whole microseconds: a bound a tick or more
+        # past a microsecond selects from the next one, as frame_report's comparison does.
+        instant += timedelta(microseconds=int(fraction[1:7]) + (fraction[7] != "0"))
+        return instant.strftime("%Y-%m-%dT%H:%M:%S.%f")
     return instant.strftime("%Y-%m-%dT%H:%M:%S") + (fraction or "")
 
 
@@ -87,4 +99,8 @@ if __name__ == "__main__":
     parser.add_argument("end", help="exclusive: UTC, or ISO with Z or a numeric offset")
     args = parser.parse_args()
     with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
-        print(json.dumps(summarize(src, args.start, args.end), indent=2))
+        try:
+            result = summarize(src, args.start, args.end)
+        except ValueError as exc:
+            parser.error(str(exc))
+    print(json.dumps(result, indent=2))

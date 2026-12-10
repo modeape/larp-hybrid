@@ -785,10 +785,16 @@ fn format_float(
         _ => {
             // %g / %G: significant digits = prec.max(1).
             let sig = prec.max(1);
+            // C takes the style from the exponent the value has once rounded
+            // to `sig` digits: 999999.5 is 1e+06 and 9.9999996e-05 is 0.0001.
             let exp = if mag == 0.0 {
                 0
             } else {
-                mag.log10().floor() as i32
+                let rounded = format!("{mag:.0$e}", sig - 1);
+                rounded
+                    .rsplit_once('e')
+                    .and_then(|(_, e)| e.parse().ok())
+                    .unwrap_or(0)
             };
             if exp < -4 || exp >= sig as i32 {
                 let mut s = format_sci(mag, sig - 1, upper, alt);
@@ -870,6 +876,29 @@ fn trim_sci_zeros(s: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one_float(fmt: &str, value: f64) -> String {
+        let data = value.to_bits().to_le_bytes();
+        format_pix_string(fmt, &data, 0, 1, data.len())
+    }
+
+    /// `%g` picks fixed or exponent style by the exponent after rounding to
+    /// the precision, as C's printf does.
+    #[test]
+    fn g_takes_its_style_from_the_rounded_exponent() {
+        for (fmt, value, want) in [
+            ("%g", 999_999.5, "1e+06"),
+            ("%g", 0.000_099_999_996, "0.0001"),
+            ("%.3g", 999.6, "1e+03"),
+            ("%g", 9.999_999_6, "10"),
+            ("%g", 123_456.0, "123456"),
+            ("%g", 1_234_567.0, "1.23457e+06"),
+            ("%g", 0.000_01, "1e-05"),
+            ("%g", 0.0, "0"),
+        ] {
+            assert_eq!(one_float(fmt, value), want, "{fmt} of {value}");
+        }
+    }
 
     #[test]
     fn bounded_output_counts_multibyte_chars_accurately_across_items() {

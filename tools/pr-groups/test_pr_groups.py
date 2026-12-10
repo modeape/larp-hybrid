@@ -55,6 +55,27 @@ class LinkTests(unittest.TestCase):
         fork = [pr(1, body="Fixes me/fork#12"), pr(2, body="Fixes #12")]
         self.assertEqual(pr_groups.find_links(fork, repo="me/fork")[(1, 2)]["refs"], {12})
 
+    def test_number_written_as_code_or_a_markdown_link_links(self):
+        # Wordings of open PRs: "Depends on: `#1663`", "Based on [#2421](...)", "close `#3582` as superseded".
+        prs = [
+            pr(1663),
+            pr(771, body="- [x] Depends on: `#1663` (and sequential coordination)"),
+            pr(2421),
+            pr(4235, body="Based on [#2421](https://github.com/larpcity/larp/pull/2421)."),
+            pr(3582),
+            pr(4079, body="merge `#4079` first and close `#3582` as superseded"),
+            pr(2776),
+            pr(4212, body="can cleanly complement or supersede `#2776`."),
+        ]
+        links = pr_groups.find_links(prs)
+        self.assertEqual(links[(771, 1663)]["refs"], {1663})
+        self.assertEqual(links[(2421, 4235)]["refs"], {2421})
+        self.assertEqual(links[(3582, 4079)]["refs"], {3582})
+        self.assertTrue(links[(2776, 4212)]["supersedes"])
+        # Without a keyword a number in code is still only a mention.
+        plain = [pr(1, body="Preserves blob scoping (`#376`)"), pr(2, body="Keeps [#376](https://example.com) intact")]
+        self.assertEqual(pr_groups.find_links(plain), {})
+
     def test_issue_referenced_by_too_many_prs_is_ignored(self):
         prs = [pr(n, body="Fixes #7") for n in range(10, 10 + pr_groups.REF_LIMIT + 1)]
         self.assertEqual(pr_groups.find_links(prs), {})

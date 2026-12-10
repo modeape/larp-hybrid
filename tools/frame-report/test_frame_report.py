@@ -71,6 +71,30 @@ class FrameTests(unittest.TestCase):
             with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "line 1"):
                 list(frame_report.windows([line]))
 
+    def test_cli_selects_windows_between_powershell_ticks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            lines = []
+            for stamp in ["2026-01-01T23:59:59.999999Z", "2026-01-02T00:00:00Z", "2026-01-02T00:00:00.000001Z"]:
+                lines.extend([
+                    stamp + " times between presents over 2 frames: median 1, 95th percentile 2, longest 2",
+                    "20 fps, 50 ms/frame, 12 draws/frame; dropped per frame: 0",
+                ])
+            log.write_text("\n".join(lines), encoding="utf-8")
+            args = [sys.executable, frame_report.__file__, log]
+            for index, (start, end, expected) in enumerate([
+                ("2026-01-02T07:59:59.9999999+08:00", "2026-01-02T00:00:00.0000010Z", "2026-01-02T00:00:00Z"),
+                ("2026-01-02T00:00:00.0000000Z", "2026-01-02T00:00:00.0000001Z", "2026-01-02T00:00:00Z"),
+                ("2026-01-02T00:00:00.0000001Z", "2026-01-02T00:00:00.0000011Z", "2026-01-02T00:00:00.000001Z"),
+            ]):
+                with self.subTest(start=start, end=end):
+                    result = subprocess.run([*args, start, end, Path(folder) / str(index)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    summary = json.loads(result.stdout)
+                    self.assertEqual(summary["frames"], 2)
+                    self.assertEqual(summary["start"], expected)
+
     def test_cli_preserves_dotted_output_stems(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

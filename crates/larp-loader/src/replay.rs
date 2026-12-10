@@ -304,12 +304,26 @@ unsafe extern "C" {
 /// # Safety
 /// `[target, end)` is mapped code that starts at an instruction.
 unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> {
-    // SAFETY: by contract.
-    let code = unsafe { std::slice::from_raw_parts(target as *const u8, end - target) };
-    let mut decoder = Decoder::with_ip(64, code, target as u64, DecoderOptions::NONE);
+    let code_len = end.checked_sub(target)?;
+    if target == 0 || code_len < 5 {
+        return None;
+    }
+    // SAFETY: by contract, `[target, end)` is mapped code.
+    let code = unsafe { std::slice::from_raw_parts(target as *const u8, code_len) };
+    displaced_in(code, target as u64)
+}
+
+fn displaced_in(code: &[u8], target: u64) -> Option<(Vec<u8>, Vec<usize>)> {
+    if code.len() < 5 {
+        return None;
+    }
+    let mut decoder = Decoder::with_ip(64, code, target, DecoderOptions::NONE);
     let mut len = 0;
     let mut relative = Vec::new();
     while len < 5 {
+        if !decoder.can_decode() {
+            return None;
+        }
         let ins = decoder.decode();
         if ins.is_invalid() {
             return None;
@@ -330,14 +344,15 @@ unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> 
         }
         len += ins.len();
     }
+    let displaced_end = target.checked_add(len as u64)?;
     while decoder.can_decode() {
         let ins = decoder.decode();
         if ins.is_invalid() {
             break;
         }
         if matches!(ins.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
-            let to = ins.near_branch_target() as usize;
-            if to > target && to < target + len {
+            let to = ins.near_branch_target();
+            if to >= target && to < displaced_end {
                 return None;
             }
         }
@@ -466,5 +481,59 @@ mod tests {
 
         assert_eq!(captured, 2);
         assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
+    }
+
+    #[test]
+    fn displaced_rejects_inverted_null_and_too_short_ranges() {
+        // SAFETY: invalid/short ranges return `None` before creating any slice.
+        unsafe {
+            assert_eq!(displaced(0, 16), None);
+            assert_eq!(displaced(0x1000, 0x0ff0), None);
+            assert_eq!(displaced(0x1000, 0x1004), None);
+        }
+        assert_eq!(displaced_in(&[0x90; 4], 0x1000), None);
+    }
+
+    #[test]
+    fn displaced_rejects_internal_branches_into_entry_and_interior_only() {
+        let target = 0x1_4000_1000u64;
+        // Prologue: `sub rsp, 0x28` (4 B) + `test rcx, rcx` (3 B) -> 7 displaced bytes.
+        let prologue = [0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9];
+
+        // Conditional branch back to `target` itself (`jne -9`).
+        let mut cond_to_entry = prologue.to_vec();
+        cond_to_entry.extend_from_slice(&[0x75, 0xF7, 0xC3]);
+        assert_eq!(displaced_in(&cond_to_entry, target), None);
+
+        // Unconditional loop back to `target` (`jmp -9`).
+        let mut jmp_to_entry = prologue.to_vec();
+        jmp_to_entry.extend_from_slice(&[0xEB, 0xF7, 0xC3]);
+        assert_eq!(displaced_in(&jmp_to_entry, target), None);
+
+        // Conditional branch into displaced interior `target + 4` (`jne -5`).
+        let mut cond_to_interior = prologue.to_vec();
+        cond_to_interior.extend_from_slice(&[0x75, 0xFB, 0xC3]);
+        assert_eq!(displaced_in(&cond_to_interior, target), None);
+
+        // Branch right after the displaced prefix (`target + 7`) is safe to detour.
+        let mut branch_after_prefix = prologue.to_vec();
+        branch_after_prefix.extend_from_slice(&[0x90, 0x75, 0xFD, 0xC3]);
+        assert_eq!(displaced_in(&branch_after_prefix, target), Some((prologue.to_vec(), Vec::new())));
+    }
+
+    #[test]
+    fn displaced_tracks_rip_relative_and_direct_call_offsets_and_guards_overflow() {
+        let target = 0x1_4000_2000u64;
+
+        // `mov rax, [rip + 0x10]; ret` -> 7 bytes, disp32 at offset 3.
+        let rip_rel = [0x48, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0xC3];
+        assert_eq!(displaced_in(&rip_rel, target), Some((rip_rel[..7].to_vec(), vec![3])));
+
+        // `call rel32; ret` -> 5 bytes, rel32 at offset 1.
+        let direct_call = [0xE8, 0x20, 0x00, 0x00, 0x00, 0xC3];
+        assert_eq!(displaced_in(&direct_call, target), Some((direct_call[..5].to_vec(), vec![1])));
+
+        // `target + len` overflowing u64 must be refused rather than wrapping.
+        assert_eq!(displaced_in(&rip_rel, u64::MAX - 4), None);
     }
 }

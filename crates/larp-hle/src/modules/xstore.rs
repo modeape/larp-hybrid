@@ -161,7 +161,9 @@ extern "system" fn is_license_valid(_: This, license: Handle) -> bool {
     license == handle(&VALID)
 }
 
-/// The game licence, as the public API lays it out.
+/// The game licence, as the public API lays it out (`XStoreGameLicense`).
+/// Padding between fields is explicit so every byte in the struct is
+/// initialized before `xasync::bytes` reads it as `&[u8]`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GameLicense {
@@ -170,10 +172,42 @@ pub struct GameLicense {
     pub is_trial_owned_by_this_user: bool,
     pub is_disc_license: bool,
     pub is_trial: bool,
+    _pad0: [u8; 2],
     pub trial_seconds_remaining: u32,
     pub trial_unique_id: [u8; 64],
+    _pad1: [u8; 4],
     pub expiration: i64,
 }
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<GameLicense>() == 104);
+    assert!(offset_of!(GameLicense, sku_store_id) == 0);
+    assert!(offset_of!(GameLicense, is_active) == 18);
+    assert!(offset_of!(GameLicense, is_trial_owned_by_this_user) == 19);
+    assert!(offset_of!(GameLicense, is_disc_license) == 20);
+    assert!(offset_of!(GameLicense, is_trial) == 21);
+    assert!(offset_of!(GameLicense, _pad0) == 22);
+    assert!(offset_of!(GameLicense, trial_seconds_remaining) == 24);
+    assert!(offset_of!(GameLicense, trial_unique_id) == 28);
+    assert!(offset_of!(GameLicense, _pad1) == 92);
+    assert!(offset_of!(GameLicense, expiration) == 96);
+    assert!(
+        size_of::<[u8; 18]>()
+            + 4 * size_of::<bool>()
+            + size_of::<[u8; 2]>()
+            + size_of::<u32>()
+            + size_of::<[u8; 64]>()
+            + size_of::<[u8; 4]>()
+            + size_of::<i64>()
+            == size_of::<GameLicense>()
+    );
+};
+
+// SAFETY: `GameLicense` is `#[repr(C)]` and the assertions above verify that
+// its fields (including `_pad0` and `_pad1`) cover all 104 bytes with no
+// implicit padding.
+unsafe impl xasync::FlatBytes for GameLicense {}
 
 /// A full, active licence for the game's SKU (`<store id>/0010`, the
 /// store's first SKU), not a trial, without expiry.
@@ -188,8 +222,10 @@ fn game_license() -> GameLicense {
         is_trial_owned_by_this_user: false,
         is_disc_license: false,
         is_trial: false,
+        _pad0: [0; 2],
         trial_seconds_remaining: 0,
         trial_unique_id: [0; 64],
+        _pad1: [0; 4],
         expiration: 0,
     }
 }
@@ -410,3 +446,38 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_license_bytes_have_zeroed_padding_and_round_trip() {
+        let raw = xasync::bytes(game_license());
+        assert_eq!(raw.len(), size_of::<GameLicense>());
+        assert_eq!(raw[18], 1); // is_active
+        assert_eq!(&raw[19..22], &[0, 0, 0]);
+        assert_eq!(&raw[22..24], &[0, 0]); // _pad0
+        assert_eq!(&raw[92..96], &[0, 0, 0, 0]); // _pad1
+
+        // Verify the async/result round-trip writes a valid active GameLicense.
+        let mut block = xasync::AsyncBlock {
+            queue: std::ptr::null_mut(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(game_license_async(std::ptr::null(), std::ptr::null_mut(), &mut block), 0);
+        let mut out = std::mem::MaybeUninit::<GameLicense>::zeroed();
+        assert_eq!(
+            game_license_result(std::ptr::null(), &mut block, out.as_mut_ptr()),
+            0
+        );
+        // SAFETY: `game_license_result` returned `S_OK` and initialized `out`.
+        let out = unsafe { out.assume_init() };
+        assert!(out.is_active);
+        assert!(!out.is_trial);
+        assert_eq!(out._pad0, [0; 2]);
+        assert_eq!(out._pad1, [0; 4]);
+    }
+}

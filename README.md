@@ -122,6 +122,21 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 
 ---
 
+### Quick-Reference Controls & Hotkeys
+
+| Key | Action |
+|---|---|
+| `F10` | Open in-game Settings, Language & live Controls editor |
+| `F7` | Toggle First-Person camera view |
+| `Backspace` | Open MFG Unlocker multiplier menu (when `LARP_MFG_UNLOCKER=1`) |
+
+### Common Issues & Quick Fixes
+
+- **Game fails to launch (`MSVCP140.dll` / `VCRUNTIME140.dll` missing):** Install the [Visual C++ 2015–2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+- **Black 3D screen on NVIDIA (`series-s`):** Ensure the `dlss\` folder is present next to `larp.exe` (or set `LARP_UPSCALER=dlss` with `LARP_DLSS_PATH`).
+- **Slow cold shader compilation / stutter:** Add a Windows Defender exclusion for your pipeline cache directory (`LARP_PIPELINE_CACHE_DIR`), or use the optional Defender cache exclusion `.bat` included in the release.
+
+
 ## Building from Source
 
 Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).

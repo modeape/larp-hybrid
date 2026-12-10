@@ -51,6 +51,14 @@ def timestamp(text):
         raise ValueError(f"invalid timestamp {text!r}") from exc
 
 
+def time_bound(text):
+    """Keep the seventh fractional digit emitted by .NET's round-trip format."""
+    match = re.fullmatch(r"(.+\.\d{6})(\d)(Z|[+-]\d\d:\d\d)", text)
+    if match:
+        return timestamp(match[1] + match[3]), int(match[2])
+    return timestamp(text), 0
+
+
 def log_encoding(path):
     """UTF-16 for a log that starts with its byte order mark, as Windows PowerShell writes it; else UTF-8."""
     with path.open("rb") as src:
@@ -59,7 +67,7 @@ def log_encoding(path):
     return "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
 
 
-def windows(lines, start=None, end=None):
+def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
     row = None
     for lineno, raw in enumerate(lines, 1):
         line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
@@ -71,7 +79,9 @@ def windows(lines, start=None, end=None):
                 instant = timestamp(line.split(maxsplit=1)[0])
             except ValueError as exc:
                 raise ValueError(f"line {lineno}: {exc}") from exc
-            if (start is not None and instant < start) or (end is not None and instant >= end):
+            # Log instants are whole microseconds. Truncating a bound can move a window across it.
+            if ((start is not None and (instant, 0) < (start, start_tick)) or
+                    (end is not None and (instant, 0) >= (end, end_tick))):
                 continue
             count = number(line, r"presents over (\d+)")
             if not count or any(number(line, key + r" ([\d.]+)") is None
@@ -151,11 +161,11 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     try:
-        start, end = timestamp(args.start), timestamp(args.end)
+        start, end = time_bound(args.start), time_bound(args.end)
         if start >= end:
             parser.error("start must be earlier than end")
         with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
-            rows = list(windows(src, start, end))
+            rows = list(windows(src, start[0], end[0], start_tick=start[1], end_tick=end[1]))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     if not rows:

@@ -103,12 +103,28 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
 
 /// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
+    let base = default_base(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
     Ok(base.join("larp").join(name))
+}
+
+/// The folder [`default_dir`] is under: `LOCALAPPDATA`, else
+/// `XDG_CACHE_HOME`, else `.cache` in `HOME`. A value that is empty or not
+/// absolute is as unset (the XDG base directory rule), so the folders are
+/// never made relative to whatever folder larp was started in.
+fn default_base(
+    local: Option<&OsStr>,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(local)
+        .or_else(|| absolute(xdg))
+        .or_else(|| absolute(home).map(|h| h.join(".cache")))
 }
 
 #[cfg(test)]
@@ -232,6 +248,30 @@ mod tests {
         std::fs::write(&file, b"").expect("the scratch file");
         assert!(cache_dir_at(&file.join("pipelines")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An empty `XDG_CACHE_HOME` (exported blank by some session scripts)
+    /// or `LOCALAPPDATA` is as unset, and a relative one is ignored, as the
+    /// XDG base directory rule asks: the folders must not land relative to
+    /// the current folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_or_relative_base_folder_is_as_unset() {
+        let home = env("/home/u");
+        let cache = Some(PathBuf::from("/home/u/.cache"));
+        assert_eq!(default_base(None, env(""), home), cache);
+        assert_eq!(default_base(env(""), None, home), cache);
+        assert_eq!(default_base(env(""), env(""), home), cache);
+        assert_eq!(default_base(None, env("cache"), home), cache);
+        assert_eq!(default_base(None, None, env("")), None);
+        assert_eq!(
+            default_base(None, env("/xdg"), home),
+            Some(PathBuf::from("/xdg"))
+        );
+        assert_eq!(
+            default_base(env("/local"), env("/xdg"), home),
+            Some(PathBuf::from("/local"))
+        );
     }
 
     #[test]

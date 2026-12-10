@@ -40,9 +40,10 @@ HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 def number_re(words, repo=REPO):
-    """`<word> #N`, and the forms GitHub links the same way: `owner/repo#N` and the PR's or issue's URL."""
+    """`<word> #N`, and the forms GitHub links the same way: `owner/repo#N` and the PR's or issue's URL. The
+    number may be written as code (`` `#N` ``) or as a Markdown link (`[#N](...)`), as in "Depends on: `#1663`"."""
     target = rf"(?:#|(?:https?://github\.com/)?{re.escape(repo)}(?:#|/(?:pull|issues)/))"
-    return re.compile(rf"\b(?:{words})\s*:?\s*(?:PR\s*)?{target}(\d+)\b", re.IGNORECASE)
+    return re.compile(rf"\b(?:{words})\s*:?\s*(?:PR\s*)?[`\[]?{target}(\d+)\b", re.IGNORECASE)
 
 
 REF_RE = number_re(REF_WORDS)

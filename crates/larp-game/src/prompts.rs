@@ -27,6 +27,7 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod mouse_icons;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -248,18 +249,33 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// when keys were given already. Right Stick directions explicitly left empty
+/// render as directional mouse-movement vector icons; any other control that
+/// none of its keys can name keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+#[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
     labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
 
-/// [`input_labels`] with the bound keys given: with them, a control shows
+/// The first virtual key bound to `control` that has a label; without custom
+/// bindings, the stand-in pad's key.
+fn control_key(bound: Option<&[(PadControl, Vec<u8>)]>, control: PadControl) -> Option<u8> {
+    match bound {
+        Some(bound) => bound
+            .iter()
+            .filter(|(bound_to, _)| *bound_to == control)
+            .flat_map(|(_, keys)| keys)
+            .copied()
+            .find(|&key| key_label(key).is_some()),
+        None => Some(fallback_key(control)).filter(|&key| key_label(key).is_some()),
+    }
+}
+
+/// Labels for `controls` with the bound keys given: with them, a control shows
 /// the first of its keys that has a label; without, the stand-in pad's key.
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
@@ -267,15 +283,439 @@ fn labels_for(
 ) -> Option<Vec<&'static str>> {
     controls
         .iter()
-        .map(|&control| match bound {
-            Some(bound) => bound
-                .iter()
-                .filter(|(bound_to, _)| *bound_to == control)
-                .flat_map(|(_, keys)| keys)
-                .find_map(|&key| key_label(key)),
-            None => key_label(fallback_key(control)),
-        })
+        .map(|&control| control_key(bound, control).and_then(key_label))
         .collect()
+}
+
+/// What one slot of a multi-control prompt renders as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotInput {
+    Mouse(mouse_icons::MouseButton),
+    Key(&'static str),
+}
+
+/// Split layout for a multi-control prompt icon so controls render as separate
+/// keycaps or vector mouse icons instead of concatenating into a single label
+/// (such as `XM4` or `TAlt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MultiLayout {
+    /// Two separated items side by side: left, then right.
+    Horizontal2([SlotInput; 2]),
+    /// Two separated items stacked vertically: top, then bottom.
+    Vertical2([SlotInput; 2]),
+    /// Inverted-T 4-way cluster: `up` centred above `left`, `down`, `right`.
+    FourWay {
+        up: SlotInput,
+        left: SlotInput,
+        down: SlotInput,
+        right: SlotInput,
+    },
+}
+
+impl MultiLayout {
+    fn slots(&self) -> Vec<(SlotInput, [f64; 4])> {
+        match *self {
+            Self::Horizontal2([left, right]) => {
+                // Spans -110..=1390 (narrower than PlayStation Touchpad's -128..=1408)
+                // with a 100-twip centre gap (590..=690).
+                let slot_box = |input: SlotInput, x0: f64, x1: f64| match input {
+                    SlotInput::Mouse(_) => [x0, 140.0, x1, 1140.0],
+                    SlotInput::Key(_) => [x0, 210.0, x1, 1070.0],
+                };
+                vec![
+                    (left, slot_box(left, -110.0, 590.0)),
+                    (right, slot_box(right, 690.0, 1390.0)),
+                ]
+            }
+            Self::Vertical2([top, bottom]) => {
+                // Stacked cleanly inside 20..=1260 with a 96-twip vertical gap (592..=688).
+                let slot_box = |input: SlotInput, y0: f64, y1: f64| match input {
+                    SlotInput::Mouse(_) => [260.0, y0 - 8.0, 1020.0, y1 + 8.0],
+                    SlotInput::Key(text) => {
+                        let width = match text.chars().count() {
+                            0..=1 => 640.0,
+                            2 => 860.0,
+                            3 => 1020.0,
+                            _ => 1180.0,
+                        };
+                        [640.0 - width / 2.0, y0, 640.0 + width / 2.0, y1]
+                    }
+                };
+                vec![
+                    (top, slot_box(top, 20.0, 592.0)),
+                    (bottom, slot_box(bottom, 688.0, 1260.0)),
+                ]
+            }
+            Self::FourWay {
+                up,
+                left,
+                down,
+                right,
+            } => {
+                // Inverted-T cluster across -140..=1420 (width 1560), vertical 20..=1260.
+                const LEFT_EDGE: f64 = -140.0;
+                const RIGHT_EDGE: f64 = 1420.0;
+                const GAP_X: f64 = 64.0;
+                let weight = |input: SlotInput| match input {
+                    SlotInput::Mouse(_) => 1.04,
+                    SlotInput::Key(text) => match text.chars().count() {
+                        0..=1 => 1.0,
+                        2 => 1.16,
+                        _ => 1.30,
+                    },
+                };
+                let (wl, wd, wr) = (weight(left), weight(down), weight(right));
+                let avail = (RIGHT_EDGE - LEFT_EDGE) - 2.0 * GAP_X;
+                let unit = avail / (wl + wd + wr);
+                let (bw_l, bw_d, bw_r) = (wl * unit, wd * unit, wr * unit);
+                let x_l0 = LEFT_EDGE;
+                let x_l1 = x_l0 + bw_l;
+                let x_d0 = x_l1 + GAP_X;
+                let x_d1 = x_d0 + bw_d;
+                let x_r0 = x_d1 + GAP_X;
+                let x_r1 = x_r0 + bw_r;
+                let up_cx = 0.5 * (x_d0 + x_d1);
+                let bw_u = match up {
+                    SlotInput::Mouse(_) => 500.0,
+                    SlotInput::Key(text) => match text.chars().count() {
+                        0..=1 => 500.0,
+                        2 => 600.0,
+                        _ => 720.0,
+                    },
+                };
+                let row1_box = |input: SlotInput, x0: f64, x1: f64| match input {
+                    SlotInput::Mouse(_) => [x0, 10.0, x1, 606.0],
+                    SlotInput::Key(_) => [x0, 20.0, x1, 596.0],
+                };
+                let row2_box = |input: SlotInput, x0: f64, x1: f64| match input {
+                    SlotInput::Mouse(_) => [x0, 670.0, x1, 1274.0],
+                    SlotInput::Key(_) => [x0, 684.0, x1, 1260.0],
+                };
+                vec![
+                    (up, row1_box(up, up_cx - bw_u / 2.0, up_cx + bw_u / 2.0)),
+                    (left, row2_box(left, x_l0, x_l1)),
+                    (down, row2_box(down, x_d0, x_d1)),
+                    (right, row2_box(right, x_r0, x_r1)),
+                ]
+            }
+        }
+    }
+
+    fn key_labels(&self) -> impl Iterator<Item = &'static str> {
+        let items: [Option<SlotInput>; 4] = match *self {
+            Self::Horizontal2([a, b]) | Self::Vertical2([a, b]) => [Some(a), Some(b), None, None],
+            Self::FourWay {
+                up,
+                left,
+                down,
+                right,
+            } => [Some(up), Some(left), Some(down), Some(right)],
+        };
+        items.into_iter().flatten().filter_map(|slot| match slot {
+            SlotInput::Key(text) => Some(text),
+            SlotInput::Mouse(_) => None,
+        })
+    }
+}
+
+fn resolve_slot(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    control: PadControl,
+) -> Option<SlotInput> {
+    let vk = control_key(bound, control)?;
+    if let Some(button) = mouse_icons::MouseButton::from_virtual_key(vk) {
+        Some(SlotInput::Mouse(button))
+    } else {
+        Some(SlotInput::Key(key_label(vk)?))
+    }
+}
+
+/// Resolves a multi-control prompt (`controls.len() >= 2`) into its split
+/// directional layout, mapping both `PAD` (`[Up, Down, Left, Right]`) and
+/// stick groups (`[Up, Left, Down, Right]`) onto physical directions.
+fn multi_layout_for(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+) -> Option<MultiLayout> {
+    use PadControl as C;
+    match controls {
+        [a, b] => {
+            let sa = resolve_slot(bound, *a)?;
+            let sb = resolve_slot(bound, *b)?;
+            let vertical = matches!(
+                (a, b),
+                (C::Up, C::Down)
+                    | (C::LeftStickUp, C::LeftStickDown)
+                    | (C::RightStickUp, C::RightStickDown)
+            );
+            Some(if vertical {
+                MultiLayout::Vertical2([sa, sb])
+            } else {
+                MultiLayout::Horizontal2([sa, sb])
+            })
+        }
+        [_, _, _, _] => {
+            let (mut up, mut left, mut down, mut right) = (None, None, None, None);
+            for &control in controls {
+                let slot = resolve_slot(bound, control)?;
+                match control {
+                    C::Up | C::LeftStickUp | C::RightStickUp => up = Some(slot),
+                    C::Left | C::LeftStickLeft | C::RightStickLeft => left = Some(slot),
+                    C::Down | C::LeftStickDown | C::RightStickDown => down = Some(slot),
+                    C::Right | C::LeftStickRight | C::RightStickRight => right = Some(slot),
+                    _ => return None,
+                }
+            }
+            Some(MultiLayout::FourWay {
+                up: up?,
+                left: left?,
+                down: down?,
+                right: right?,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// When an icon pictures a single control bound to a mouse button (`0x01`,
+/// `0x02`, `0x04`, `0x05`, `0x06`), returns that button for vector mouse icon
+/// rendering instead of a text keycap.
+fn mouse_button_for(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+) -> Option<mouse_icons::MouseButton> {
+    let &[control] = controls else {
+        return None;
+    };
+    control_key(bound, control).and_then(mouse_icons::MouseButton::from_virtual_key)
+}
+
+/// When KB/M bindings explicitly leave directional Right Stick entries empty
+/// (e.g. `right_stick_up..right = none`), returns the matching directional
+/// vector mouse-movement icon so no gamepad `(R)` glyph leaks through.
+fn mouse_move_for(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+) -> Option<mouse_icons::MouseMove> {
+    use PadControl as C;
+    use mouse_icons::MouseMove;
+
+    let bound = bound?;
+    let explicitly_unbound = controls.iter().all(|&c| {
+        bound
+            .iter()
+            .find(|(ctrl, _)| *ctrl == c)
+            .is_some_and(|(_, keys)| keys.is_empty())
+    });
+    if !explicitly_unbound {
+        return None;
+    }
+    Some(match controls {
+        [C::RightStickUp] => MouseMove::Up,
+        [C::RightStickDown] => MouseMove::Down,
+        [C::RightStickLeft] => MouseMove::Left,
+        [C::RightStickRight] => MouseMove::Right,
+        [C::RightStickUp, C::RightStickDown] => MouseMove::Vertical,
+        [C::RightStickLeft, C::RightStickRight] => MouseMove::Horizontal,
+        [
+            C::RightStickUp,
+            C::RightStickLeft,
+            C::RightStickDown,
+            C::RightStickRight,
+        ] => MouseMove::All,
+        _ => return None,
+    })
+}
+
+/// A rounded key cap filling `box_twips = [left, top, right, bottom]`, clockwise.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "keycap bounds stay within GFx icon coordinates"
+)]
+fn cap_in_box([left, top, right, bottom]: [f64; 4]) -> Contour {
+    let (low_x, high_x) = (left.round() as i32, right.round() as i32);
+    let (low_y, high_y) = (top.round() as i32, bottom.round() as i32);
+    let radius = (((high_x - low_x).min(high_y - low_y) as f64) * 0.21)
+        .round()
+        .max(1.0) as i32;
+    let radius = radius.min((high_x - low_x) / 2 - 1).min((high_y - low_y) / 2 - 1);
+    let point = |x, y| Point { x, y };
+    let corner = |cx, cy, x, y| Edge::Curve {
+        control: point(cx, cy),
+        to: point(x, y),
+    };
+    Contour {
+        start: point(low_x + radius, low_y),
+        edges: vec![
+            Edge::Line(point(high_x - radius, low_y)),
+            corner(high_x, low_y, high_x, low_y + radius),
+            Edge::Line(point(high_x, high_y - radius)),
+            corner(high_x, high_y, high_x - radius, high_y),
+            Edge::Line(point(low_x + radius, high_y)),
+            corner(low_x, high_y, low_x, high_y - radius),
+            Edge::Line(point(low_x, low_y + radius)),
+            corner(low_x, low_y, low_x + radius, low_y),
+        ],
+    }
+}
+
+/// One key's text label fitted and centred inside `box_twips = [left, top, right, bottom]`.
+fn label_in_box(
+    text: &str,
+    glyphs: &HashMap<char, Glyph>,
+    [left, top, right, bottom]: [f64; 4],
+) -> Option<Vec<Contour>> {
+    let mut contours: Vec<Contour<EmPoint>> = Vec::new();
+    let mut pen = 0.0;
+    for character in text.chars() {
+        let glyph = glyphs.get(&character)?;
+        let place = |[x, y]: EmPoint| [x + pen, -y];
+        contours.extend(glyph.contours.iter().map(|contour| contour.map(place)));
+        pen += glyph.advance_ems;
+    }
+    let (min_x, max_x, min_y, max_y) = contours.iter().flat_map(Contour::points).fold(
+        (f64::MAX, f64::MIN, f64::MAX, f64::MIN),
+        |(lx, hx, ly, hy), [x, y]| (lx.min(x), hx.max(x), ly.min(y), hy.max(y)),
+    );
+    let (width, height) = (max_x - min_x, max_y - min_y);
+    if !(width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let (bw, bh) = (right - left, bottom - top);
+    let pad_x = (bw * 0.14).min(bh * 0.18);
+    let pad_y = bh * 0.16;
+    let room_w = (bw - 2.0 * pad_x).max(1.0);
+    let room_h = (bh - 2.0 * pad_y).max(1.0);
+    let scale = (room_w / width).min(room_h / height);
+    let (cx, cy) = (0.5 * (left + right), 0.5 * (top + bottom));
+    let (mx, my) = (0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "label coordinates stay within GFx icon coordinates"
+    )]
+    let twips = |[x, y]: EmPoint| Point {
+        x: (cx + (x - mx) * scale).round() as i32,
+        y: (cy + (y - my) * scale).round() as i32,
+    };
+    Some(
+        contours
+            .iter()
+            .map(|contour| {
+                let mut mapped = contour.map(twips);
+                if let Some(last) = mapped.edges.last_mut() {
+                    match last {
+                        Edge::Line(to) => *to = mapped.start,
+                        Edge::Curve { to, .. } => *to = mapped.start,
+                    }
+                }
+                mapped
+            })
+            .collect(),
+    )
+}
+
+/// Renders a split multi-control prompt (`Horizontal2`, `Vertical2`, or `FourWay`)
+/// into `shapes` (back to front). Returns `None` if fewer than 2 shapes are
+/// available or any keyboard glyph is missing.
+fn render_multi_icon(
+    layout: MultiLayout,
+    shapes: &[u16],
+    glyphs: &HashMap<char, Glyph>,
+) -> Option<Vec<ShapeBody>> {
+    let slots = layout.slots();
+    // Resolve every keyboard label up front so a missing glyph leaves the icon untouched.
+    let mut key_labels_out: Vec<Option<Vec<Contour>>> = Vec::with_capacity(slots.len());
+    let mut has_mouse = false;
+    for &(slot, rect) in &slots {
+        match slot {
+            SlotInput::Key(text) => key_labels_out.push(Some(label_in_box(text, glyphs, rect)?)),
+            SlotInput::Mouse(_) => {
+                has_mouse = true;
+                key_labels_out.push(None);
+            }
+        }
+    }
+
+    if !has_mouse {
+        let [back, front, ref rest @ ..] = *shapes else {
+            return None;
+        };
+        let mut caps = Vec::with_capacity(slots.len());
+        let mut labels = Vec::new();
+        for ((_, rect), label_contours) in slots.iter().zip(key_labels_out) {
+            caps.push(cap_in_box(*rect));
+            if let Some(contours) = label_contours {
+                labels.extend(contours);
+            }
+        }
+        let mut bodies = Vec::with_capacity(shapes.len());
+        bodies.push(gfx::shape(back, WHITE, &caps)?);
+        bodies.push(gfx::shape(front, BLACK, &labels)?);
+        for &extra in rest {
+            bodies.push(gfx::shape(extra, BLACK, &[])?);
+        }
+        return Some(bodies);
+    }
+
+    // Mixed keycap + mouse (or multi-mouse) icon.
+    match *shapes {
+        [white_id, black_id, pink_id, ref rest @ ..] => {
+            let mut white_contours = Vec::new();
+            let mut black_contours = Vec::new();
+            let mut pink_contours = Vec::new();
+            for (&(slot, rect), label_contours) in slots.iter().zip(key_labels_out) {
+                match slot {
+                    SlotInput::Key(_) => {
+                        white_contours.push(cap_in_box(rect));
+                        if let Some(contours) = label_contours {
+                            black_contours.extend(contours);
+                        }
+                    }
+                    SlotInput::Mouse(button) => {
+                        let comp = mouse_icons::composite_in_box(button, rect);
+                        white_contours.extend(comp.white_underlay);
+                        black_contours.extend(comp.black_frame);
+                        pink_contours.extend(comp.active_pink);
+                    }
+                }
+            }
+            let mut bodies = Vec::with_capacity(shapes.len());
+            bodies.push(gfx::shape(white_id, WHITE, &white_contours)?);
+            bodies.push(gfx::shape(black_id, BLACK, &black_contours)?);
+            bodies.push(gfx::shape(pink_id, mouse_icons::ACCENT_PINK, &pink_contours)?);
+            for &extra in rest {
+                bodies.push(gfx::shape(extra, BLACK, &[])?);
+            }
+            Some(bodies)
+        }
+        [white_id, pink_id] => {
+            // 2-shape fallback: punch keyboard letters as CCW cutouts out of their
+            // white keycaps and draw disjoint white mouse panels + accent active button.
+            let mut white_contours = Vec::new();
+            let mut pink_contours = Vec::new();
+            for (&(slot, rect), label_contours) in slots.iter().zip(key_labels_out) {
+                match slot {
+                    SlotInput::Key(_) => {
+                        white_contours.push(cap_in_box(rect));
+                        if let Some(contours) = label_contours {
+                            white_contours
+                                .extend(contours.iter().map(mouse_icons::reverse_point_contour));
+                        }
+                    }
+                    SlotInput::Mouse(button) => {
+                        let comp = mouse_icons::composite_in_box(button, rect);
+                        white_contours.extend(comp.white_inactive);
+                        pink_contours.extend(comp.active_pink);
+                    }
+                }
+            }
+            Some(vec![
+                gfx::shape(white_id, WHITE, &white_contours)?,
+                gfx::shape(pink_id, mouse_icons::ACCENT_PINK, &pink_contours)?,
+            ])
+        }
+        _ => None,
+    }
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -509,30 +949,80 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    key_caps_with_bound(movie, BOUND_KEYS.get().map(Vec::as_slice), glyph)
+}
+
+fn key_caps_with_bound(
+    movie: &[u8],
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
-    // The font is asked for each character once.
+    // The font is asked for each character once; vector mouse icons need no glyphs.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
-    for character in icons
-        .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
-        .flatten()
-        .flat_map(str::chars)
-    {
-        if asked.insert(character)
-            && let Some(found) = glyph(character)
-        {
-            glyphs.insert(character, found);
+    for &(number, _) in &icons {
+        let Some(icon_controls) = controls(number) else {
+            continue;
+        };
+        if icon_controls.len() == 1 {
+            if mouse_button_for(bound, icon_controls).is_some() {
+                continue;
+            }
+            let Some(keys) = labels_for(bound, icon_controls) else {
+                continue;
+            };
+            for character in keys.into_iter().flat_map(str::chars) {
+                if asked.insert(character)
+                    && let Some(found) = glyph(character)
+                {
+                    glyphs.insert(character, found);
+                }
+            }
+        } else if let Some(layout) = multi_layout_for(bound, icon_controls) {
+            for character in layout.key_labels().flat_map(str::chars) {
+                if asked.insert(character)
+                    && let Some(found) = glyph(character)
+                {
+                    glyphs.insert(character, found);
+                }
+            }
         }
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in &icons {
+        let Some(icon_controls) = controls(*number) else {
+            continue;
+        };
+        if icon_controls.len() >= 2 {
+            if let Some(layout) = multi_layout_for(bound, icon_controls) {
+                if let Some(multi_bodies) = render_multi_icon(layout, shapes, &glyphs) {
+                    bodies.extend(multi_bodies);
+                }
+            } else if let Some(dir) = mouse_move_for(bound, icon_controls)
+                && let Some(move_bodies) = mouse_icons::render_mouse_move_icon(dir, shapes)
+            {
+                bodies.extend(move_bodies);
+            }
+            continue;
+        }
+        if let Some(button) = mouse_button_for(bound, icon_controls) {
+            if let Some(mouse_bodies) = mouse_icons::render_mouse_icon(button, shapes) {
+                bodies.extend(mouse_bodies);
+            }
+            continue;
+        }
         // The back shape becomes the cap, the next one the label, and any
         // further ones nothing.
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(keys) = labels_for(bound, icon_controls) else {
+            if let Some(dir) = mouse_move_for(bound, icon_controls)
+                && let Some(move_bodies) = mouse_icons::render_mouse_move_icon(dir, shapes)
+            {
+                bodies.extend(move_bodies);
+            }
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -605,7 +1095,11 @@ pub(crate) struct Exported {
 /// of that icon in each look (`classes`: the class of each look of
 /// [`LOOKS`]) and show the one whose marker the probe answers with, frame
 /// by frame.
-fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
+fn live_classes(
+    abc: &mut Abc,
+    numbers: &[(u32, [Vec<u8>; 3])],
+    aliases: &[(u32, Vec<u8>)],
+) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
     let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
     let markers: Vec<u32> = LOOK_MARKERS
@@ -625,6 +1119,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     let slots = [abc.qname(b"", b"larpLook0"), abc.qname(b"", b"larpLook1"), abc.qname(b"", b"larpLook2")];
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
+    let remove_children = abc.qname(b"", b"removeChildren");
     let add_listener = abc.qname(b"", b"addEventListener");
     let enter_frame = abc.string(b"enterFrame");
     let domain = abc.qname(b"flash.system", b"ApplicationDomain");
@@ -636,7 +1131,16 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     // constructor(xbox, keys, playstation): an instance of each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
-    let mut code = Code::new().getlocal(0).pushscope().getlocal(0).constructsuper(0);
+    let mut code = Code::new()
+        .getlocal(0)
+        .pushscope()
+        .getlocal(0)
+        .constructsuper(0)
+        // Asset-linkage instances start with the original timeline's
+        // pictures. Keep those pictures as a fallback for consumers that
+        // do not execute AS3, but replace them before adding live children.
+        .getlocal(0)
+        .callpropvoid(remove_children, 0);
     for (index, &slot) in slots.iter().enumerate() {
         code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
     }
@@ -708,20 +1212,28 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     let mut live_ancestry = sprite;
     live_ancestry.push(base);
     for (number, classes) in numbers {
-        let name = abc.class_name(&icon_class(LIVE_PLATFORM, *number))?;
-        let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
-        for class in classes {
-            let class = abc.class_name(class)?;
-            code = code.getlex(class);
+        let live_name = icon_class(LIVE_PLATFORM, *number);
+        for full in std::iter::once(live_name.as_slice()).chain(
+            aliases
+                .iter()
+                .filter(|(n, _)| n == number)
+                .map(|(_, name)| name.as_slice()),
+        ) {
+            let name = abc.class_name(full)?;
+            let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
+            for class in classes {
+                let class = abc.class_name(class)?;
+                code = code.getlex(class);
+            }
+            code = code.constructsuper(3).returnvoid();
+            let constructor = Body {
+                parameters: 0,
+                max_stack: 4,
+                locals: 1,
+                code,
+            };
+            abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
         }
-        code = code.constructsuper(3).returnvoid();
-        let constructor = Body {
-            parameters: 0,
-            max_stack: 4,
-            locals: 1,
-            code,
-        };
-        abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
     }
     Some(())
 }
@@ -739,6 +1251,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
 pub(crate) fn with_alternates(
     base: &[u8],
     looks: &[(Option<Style>, &[u8])],
+    link_originals: bool,
 ) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
     let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
     let read: Vec<(Option<Style>, Icons)> = looks
@@ -794,9 +1307,28 @@ pub(crate) fn with_alternates(
             (number, LOOKS.map(class))
         })
         .collect();
-    live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
+    let aliases: Vec<(u32, Vec<u8>)> = if link_originals {
+        movie
+            .classes()
+            .ok_or(Refusal::Unreadable)?
+            .into_iter()
+            .filter_map(|(_, name)| {
+                name.strip_prefix(ICON_CLASS)?;
+                let number = icon_number(name).filter(|&n| n < u64::BITS && any & (1 << n) != 0)?;
+                Some((number, name.to_vec()))
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    live_classes(&mut abc, &live, &aliases).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
-    let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
+    let names: Vec<&[u8]> = aliases.iter().map(|(_, name)| name.as_slice()).collect();
+    let combined = movie
+        .with_sprite_copies(&copies, &abc, &names)
+        .ok_or(Refusal::Unreadable)?;
     Ok((combined, exported))
 }
 
@@ -1312,12 +1844,38 @@ mod tests {
             (PadControl::RightTrigger, vec![0x01]),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
+            (PadControl::RightStickUp, vec![b'I']),
+            (PadControl::RightStickDown, vec![b'K']),
+            (PadControl::RightStickLeft, vec![b'J']),
+            (PadControl::RightStickRight, vec![b'L']),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
-        // Not bound (the right stick is the mouse): the gamepad picture stays.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::A]),
+            Some(vec!["Shift"])
+        );
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::RightTrigger]),
+            Some(vec!["LMB"])
+        );
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::X, PadControl::Y]),
+            Some(vec!["Space", "5"])
+        );
+
+        assert_eq!(
+            labels_for(
+                Some(&bound),
+                &[
+                    PadControl::RightStickUp,
+                    PadControl::RightStickDown,
+                    PadControl::RightStickLeft,
+                    PadControl::RightStickRight,
+                ],
+            ),
+            Some(vec!["I", "K", "J", "L"]),
+        );
+        // The stick itself has no keyboard key; keep its gamepad picture.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStick]), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
     }
@@ -1400,6 +1958,84 @@ mod tests {
     }
 
     #[test]
+    fn original_asset_linkage_gets_live_classes_and_stock_fallback_geometry() {
+        use super::fixtures::tag;
+        use super::{Abc, ICON_CLASS, Style, icon_class, live_classes, with_alternates};
+        use larp_formats::gfx::Movie;
+        let mut own = super::playstation::tests::title_like();
+        let mut original_abc = Abc::new();
+        original_abc
+            .sprite_asset(&icon_class(b"platform_xbsx", 30))
+            .unwrap();
+        // Put a real original class definition into the fixture.
+        own.truncate(own.len() - tag(0, &[]).len());
+        own.extend(tag(82, &original_abc.do_abc().unwrap()));
+        own.extend(tag(0, &[]));
+        let len = own.len() as u32;
+        own[4..8].copy_from_slice(&len.to_le_bytes());
+        let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
+        let ps = Style::PlayStation.redraw(&own, &square).unwrap();
+        let looks = [
+            (None, own.as_slice()),
+            (Some(Style::KeyCaps), &keys),
+            (Some(Style::PlayStation), &ps),
+        ];
+        let (combined, exported) = with_alternates(&own, &looks, true).unwrap();
+        let movie = Movie::parse(&combined).unwrap();
+        let original = Movie::parse(&own).unwrap();
+        assert!(exported.iter().all(|look| look.numbers & (1 << 30) != 0));
+        assert!(
+            combined
+                .windows(b"LarpStored_Main_Button_30".len())
+                .any(|s| s == b"LarpStored_Main_Button_30"),
+            "old AS3 definition moved aside"
+        );
+        for (id, class) in original.classes().unwrap() {
+            assert!(
+                movie.classes().unwrap().contains(&(id, class)),
+                "existing linkage and character ids retained"
+            );
+        }
+        for id in [3000, 3001, 3002] {
+            assert_eq!(
+                movie.shape_look(id),
+                original.shape_look(id),
+                "non-AS3 consumers retain Xbox, not keyboard shapes"
+            );
+        }
+        assert_ne!(
+            movie.shape_look(3000),
+            Movie::parse(&keys).unwrap().shape_look(3000)
+        );
+
+        // The replacement definitions include both dynamic-lookup and
+        // original-linkage classes, sharing the same three-style base.
+        let classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 30));
+        let mut abc = Abc::new();
+        live_classes(
+            &mut abc,
+            &[(30, classes)],
+            &[(30, [ICON_CLASS, b"30"].concat())],
+        )
+        .unwrap();
+        let body = abc.do_abc().unwrap();
+        for word in [
+            b"platform_xbsx.input_icons".as_slice(),
+            b"platform_live.input_icons",
+            b"removeChildren",
+            b"enterFrame",
+            b"larp_look.Current",
+            b"larpLook2",
+        ] {
+            assert!(
+                body.windows(word.len()).any(|s| s == word),
+                "missing {}",
+                String::from_utf8_lossy(word)
+            );
+        }
+    }
+
+    #[test]
     fn the_served_icon_movie_exports_every_look_under_its_own_classes() {
         use larp_formats::gfx::{Change, Movie};
 
@@ -1410,7 +2046,7 @@ mod tests {
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
 
-        let (combined, exported) = with_alternates(&keys, &looks).unwrap();
+        let (combined, exported) = with_alternates(&keys, &looks, false).unwrap();
 
         let movie = Movie::parse(&combined).expect("a whole movie, its length in its header");
         let classes = movie.classes().unwrap();
@@ -1440,4 +2076,384 @@ mod tests {
         assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
     }
 
+    #[test]
+    fn all_five_mouse_buttons_render_as_pink_vector_icons_without_affecting_keycaps() {
+        use larp_formats::gfx::Movie;
+
+        use super::mouse_icons::{ACCENT_PINK, CASING_BLACK, INACTIVE_WHITE};
+        use super::{CELL_TWIPS, key_caps_with_bound};
+
+        let mut icons = known_icons();
+        // Give RT (37) 4 shapes (matching real trigger sprites) and LB (34) 2 shapes
+        // to test 4-shape, 3-shape, and 2-shape mouse icon rendering together.
+        for (number, shapes) in &mut icons {
+            if *number == 37 {
+                shapes.push(3703);
+            } else if *number == 34 {
+                shapes.truncate(2);
+            }
+        }
+        let original = icon_movie(&icons);
+        let bound = vec![
+            (PadControl::RightTrigger, vec![0x01]),  // icon 37 (4 shapes) -> LMB
+            (PadControl::LeftTrigger, vec![0x02]),   // icon 35 (3 shapes) -> RMB
+            (PadControl::RightStick, vec![0x04]),    // icon 25 (3 shapes) -> MMB
+            (PadControl::LeftShoulder, vec![0x05]),  // icon 34 (2 shapes) -> M4
+            (PadControl::RightShoulder, vec![0x06]), // icon 36 (3 shapes) -> M5
+            (PadControl::A, vec![b'E']),             // icon 30 (3 shapes) -> keyboard keycap
+            (PadControl::X, vec![0x20]),             // icon 32 (3 shapes) -> Space keycap
+            (PadControl::Up, vec![0x01]),            // icon 4 (single) + icon 10 (2-control)
+            (PadControl::Down, vec![b'S']),
+        ];
+
+        let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
+        let parsed = Movie::parse(&redrawn).unwrap();
+
+        let assert_in_cell = |id: u16, expected_rgba: [u8; 4]| {
+            let look = parsed.shape_look(id).unwrap_or_else(|| panic!("shape {id}"));
+            assert_eq!(look.rgba, Some(expected_rgba), "shape {id} color");
+            assert!(look.low.x >= 0 && look.low.y >= 0, "shape {id} low {look:?}");
+            assert!(
+                look.high.x <= CELL_TWIPS && look.high.y <= CELL_TWIPS,
+                "shape {id} high {look:?}"
+            );
+            assert!(
+                look.high.x > look.low.x && look.high.y > look.low.y,
+                "shape {id} non-empty {look:?}"
+            );
+            look
+        };
+
+        // 4-shape LMB (icon 37): black casing, white inactive, pink active, empty 4th shape.
+        assert_in_cell(3700, CASING_BLACK);
+        assert_in_cell(3701, INACTIVE_WHITE);
+        let lmb = assert_in_cell(3702, ACCENT_PINK);
+        let empty = parsed.shape_look(3703).unwrap();
+        assert_eq!(empty.low, Point { x: 0, y: 0 });
+        assert_eq!(empty.high, Point { x: 0, y: 0 });
+
+        // 3-shape RMB (icon 35), MMB (icon 25), M5 (icon 36).
+        assert_in_cell(3500, CASING_BLACK);
+        assert_in_cell(3501, INACTIVE_WHITE);
+        let rmb = assert_in_cell(3502, ACCENT_PINK);
+
+        assert_in_cell(2500, CASING_BLACK);
+        assert_in_cell(2501, INACTIVE_WHITE);
+        let mmb = assert_in_cell(2502, ACCENT_PINK);
+
+        assert_in_cell(3600, CASING_BLACK);
+        assert_in_cell(3601, INACTIVE_WHITE);
+        let m5 = assert_in_cell(3602, ACCENT_PINK);
+
+        // 2-shape M4 (icon 34): white inactive + pink active fallback.
+        assert_in_cell(3400, INACTIVE_WHITE);
+        let m4 = assert_in_cell(3401, ACCENT_PINK);
+
+        // Distinct spatial regions in the decoded GFx shapes.
+        assert!(lmb.high.x < rmb.low.x);
+        assert!(mmb.low.x > lmb.low.x && mmb.high.x < rmb.high.x);
+        assert!(m5.high.y < m4.low.y);
+
+        // Single keyboard keycaps (icons 30, 32) stay standard white keycaps with black labels.
+        for keycap_icon in [30u16, 32] {
+            let base = 100 * keycap_icon;
+            assert_in_cell(base, INACTIVE_WHITE);
+            assert_in_cell(base + 1, CASING_BLACK);
+            let third = parsed.shape_look(base + 2).unwrap();
+            assert_eq!(third.low, Point { x: 0, y: 0 });
+            assert_eq!(third.high, Point { x: 0, y: 0 });
+        }
+
+        // Mixed vertical pair (icon 10 = [Up (LMB), Down (S)]) composites into
+        // s0=WHITE (mouse underlay + S keycap), s1=BLACK (hollow mouse frame + S glyph),
+        // s2=ACCENT_PINK (LMB active button in the upper half above S).
+        let mix_white = parsed.shape_look(1000).unwrap();
+        let mix_black = parsed.shape_look(1001).unwrap();
+        let mix_pink = parsed.shape_look(1002).unwrap();
+        assert_eq!(mix_white.rgba, Some(INACTIVE_WHITE));
+        assert_eq!(mix_black.rgba, Some(CASING_BLACK));
+        assert_eq!(mix_pink.rgba, Some(ACCENT_PINK));
+        assert!(mix_pink.high.y < 600, "top mouse active button stays in upper half: {mix_pink:?}");
+        assert!(mix_white.high.y > 1100, "bottom keycap fills lower half: {mix_white:?}");
+    }
+
+    #[test]
+    fn split_multi_control_prompts_separate_horizontal_vertical_and_four_way_keycaps() {
+        use larp_formats::gfx::Movie;
+
+        use super::mouse_icons::{ACCENT_PINK, CASING_BLACK, INACTIVE_WHITE, MouseButton};
+        use super::{MultiLayout, SlotInput, key_caps_with_bound, multi_layout_for, render_multi_icon};
+
+        let mut icons = known_icons();
+        // Make icon 19 ([LeftStickLeft, LeftStickRight]) a 2-shape sprite to cover 2-shape icons.
+        for (number, shapes) in &mut icons {
+            if *number == 19 {
+                shapes.truncate(2);
+            }
+        }
+        let original = icon_movie(&icons);
+        // Bind D-Pad to mixed keyboard + mouse slots (`T`, `X`, `Alt`, `M4`),
+        // left stick with `A` + `LMB` on 2-shape icon 19, and right stick to `WASD`.
+        let bound = vec![
+            (PadControl::Up, vec![b'T']),
+            (PadControl::Down, vec![0x12]), // Alt
+            (PadControl::Left, vec![b'X']),
+            (PadControl::Right, vec![0x05]), // M4
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickLeft, vec![b'A']),
+            (PadControl::LeftStickDown, vec![b'S']),
+            (PadControl::LeftStickRight, vec![0x01]), // LMB on 2-shape icon 19
+            (PadControl::RightStickUp, vec![b'W']),
+            (PadControl::RightStickLeft, vec![b'A']),
+            (PadControl::RightStickDown, vec![b'S']),
+            (PadControl::RightStickRight, vec![b'D']),
+        ];
+
+        // PAD (`[Up, Down, Left, Right]`) maps onto physical inverted-T directions.
+        assert_eq!(
+            multi_layout_for(Some(&bound), controls(8).unwrap()),
+            Some(MultiLayout::FourWay {
+                up: SlotInput::Key("T"),
+                left: SlotInput::Key("X"),
+                down: SlotInput::Key("Alt"),
+                right: SlotInput::Mouse(MouseButton::Back),
+            })
+        );
+        // Vertical pair (`[Up, Down]`) and horizontal pair (`[Left, Right]`).
+        assert_eq!(
+            multi_layout_for(Some(&bound), controls(10).unwrap()),
+            Some(MultiLayout::Vertical2([SlotInput::Key("T"), SlotInput::Key("Alt")]))
+        );
+        assert_eq!(
+            multi_layout_for(Some(&bound), controls(11).unwrap()),
+            Some(MultiLayout::Horizontal2([
+                SlotInput::Key("X"),
+                SlotInput::Mouse(MouseButton::Back),
+            ]))
+        );
+        // Stick group (`[Up, Left, Down, Right]`) also maps to physical directions.
+        assert_eq!(
+            multi_layout_for(Some(&bound), controls(26).unwrap()),
+            Some(MultiLayout::FourWay {
+                up: SlotInput::Key("W"),
+                left: SlotInput::Key("A"),
+                down: SlotInput::Key("S"),
+                right: SlotInput::Key("D"),
+            })
+        );
+
+        let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
+        let parsed = Movie::parse(&redrawn).unwrap();
+
+        // Icon 11 ([Left=X, Right=M4]): horizontal mixed 3-shape icon.
+        let lr_w = parsed.shape_look(1100).unwrap();
+        let lr_b = parsed.shape_look(1101).unwrap();
+        let lr_p = parsed.shape_look(1102).unwrap();
+        assert_eq!(lr_w.rgba, Some(INACTIVE_WHITE));
+        assert_eq!(lr_b.rgba, Some(CASING_BLACK));
+        assert_eq!(lr_p.rgba, Some(ACCENT_PINK));
+        assert!(
+            lr_w.low.x < 0 && lr_w.high.x > 1280,
+            "horizontal pair spans left & right: {lr_w:?}"
+        );
+        assert!(lr_p.low.x > 640, "M4 pink active button sits on right half: {lr_p:?}");
+
+        // Icon 10 ([Up=T, Down=Alt]): vertical monochrome keycaps (WHITE + BLACK + empty).
+        let ud_w = parsed.shape_look(1000).unwrap();
+        let ud_b = parsed.shape_look(1001).unwrap();
+        let ud_e = parsed.shape_look(1002).unwrap();
+        assert_eq!(ud_w.rgba, Some(INACTIVE_WHITE));
+        assert_eq!(ud_b.rgba, Some(CASING_BLACK));
+        assert!(
+            ud_w.low.y < 100 && ud_w.high.y > 1200,
+            "vertical pair spans top & bottom: {ud_w:?}"
+        );
+        assert_eq!((ud_e.low, ud_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+
+        // Icon 8 (4-way D-Pad: T / X Alt M4): inverted-T mixed 3-shape icon.
+        let pad_w = parsed.shape_look(800).unwrap();
+        let pad_b = parsed.shape_look(801).unwrap();
+        let pad_p = parsed.shape_look(802).unwrap();
+        assert_eq!(pad_w.rgba, Some(INACTIVE_WHITE));
+        assert_eq!(pad_b.rgba, Some(CASING_BLACK));
+        assert_eq!(pad_p.rgba, Some(ACCENT_PINK));
+        assert!(pad_p.low.x > 900 && pad_p.low.y > 680, "M4 in lower-right slot: {pad_p:?}");
+
+        // Icon 26 (4-way Stick: W / A S D): keyboard-only inverted-T (s2 empty).
+        assert_eq!(parsed.shape_look(2600).unwrap().rgba, Some(INACTIVE_WHITE));
+        assert_eq!(parsed.shape_look(2601).unwrap().rgba, Some(CASING_BLACK));
+        let stick_e = parsed.shape_look(2602).unwrap();
+        assert_eq!((stick_e.low, stick_e.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+
+        // Icon 19 (2-shape mixed horizontal A + LMB fallback): white cutout + pink active.
+        assert_eq!(parsed.shape_look(1900).unwrap().rgba, Some(INACTIVE_WHITE));
+        let h2_p = parsed.shape_look(1901).unwrap();
+        assert_eq!(h2_p.rgba, Some(ACCENT_PINK));
+        assert!(h2_p.low.x > 640);
+
+        // Direct check: dual-mouse pair (RMB + LMB), keyboard pair (Q + E), and missing-glyph handling.
+        let dual_mouse = MultiLayout::Horizontal2([
+            SlotInput::Mouse(MouseButton::Right),
+            SlotInput::Mouse(MouseButton::Left),
+        ]);
+        let glyphs = squares("QE");
+        assert_eq!(render_multi_icon(dual_mouse, &[1, 2, 3], &glyphs).unwrap().len(), 3);
+        let qe = MultiLayout::Horizontal2([SlotInput::Key("Q"), SlotInput::Key("E")]);
+        assert_eq!(render_multi_icon(qe, &[1, 2, 3], &glyphs).unwrap().len(), 3);
+        assert!(render_multi_icon(qe, &[1, 2], &squares("Q")).is_none());
+        assert!(render_multi_icon(qe, &[1], &glyphs).is_none());
+    }
+
+    #[test]
+    fn mixed_multi_control_icons_only_query_keyboard_glyphs() {
+        use std::cell::RefCell;
+
+        use super::key_caps_with_bound;
+
+        let queried = RefCell::new(Vec::new());
+        let tracking = |ch: char| {
+            queried.borrow_mut().push(ch);
+            square(ch)
+        };
+        let bound = vec![
+            (PadControl::Left, vec![b'X']),
+            (PadControl::Right, vec![0x05]), // M4 -> vector mouse, must NOT query 'M' or '4'
+        ];
+        key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &tracking).unwrap();
+        let queried = queried.borrow();
+        assert!(queried.contains(&'X'));
+        assert!(!queried.contains(&'M'), "should not query 'M' for M4: {queried:?}");
+        assert!(!queried.contains(&'4'), "should not query '4' for M4: {queried:?}");
+    }
+
+    #[test]
+    fn mouse_icons_do_not_query_font_glyphs() {
+        use super::key_caps_with_bound;
+
+        let asked = Cell::new(0);
+        let counting = |_: char| {
+            asked.set(asked.get() + 1);
+            None
+        };
+        let bound = vec![
+            (PadControl::RightTrigger, vec![0x01]),
+            (PadControl::LeftTrigger, vec![0x02]),
+            (PadControl::RightStick, vec![0x04]),
+            (PadControl::LeftShoulder, vec![0x05]),
+            (PadControl::RightShoulder, vec![0x06]),
+            (PadControl::RightStickUp, Vec::new()),
+            (PadControl::RightStickDown, Vec::new()),
+            (PadControl::RightStickLeft, Vec::new()),
+            (PadControl::RightStickRight, Vec::new()),
+        ];
+
+        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &counting)
+            .expect("mouse icons render without font glyphs");
+        assert_eq!(asked.get(), 0);
+        // Mouse buttons (25, 34..=37) plus all 9 explicitly unbound Right Stick
+        // directional icons (21..=24, 26..=29, 59) render purely as vector mouse icons.
+        redrawn_only(&redrawn, |id| {
+            matches!(id / 100, 21..=29 | 34..=37 | 59)
+        });
+    }
+
+    #[test]
+    fn unbound_right_stick_icons_render_as_directional_mouse_icons_for_all_nine_ids() {
+        use larp_formats::gfx::Movie;
+
+        use super::mouse_icons::{ACCENT_PINK, CASING_BLACK, INACTIVE_WHITE};
+        use super::{CELL_TWIPS, key_caps_with_bound};
+
+        let mut icons = known_icons();
+        // Exercise 2-shape fallback on icon 23 (RightStickLeft) and icon 26 (4-way RIGHT),
+        // keeping 3 shapes on the remaining Right Stick directional icons.
+        for (number, shapes) in &mut icons {
+            if matches!(*number, 23 | 26) {
+                shapes.truncate(2);
+            }
+        }
+        let original = icon_movie(&icons);
+        // KB/M bindings with Right Stick directions explicitly unbound (`none`).
+        let bound = vec![
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickDown, vec![b'S']),
+            (PadControl::LeftStickLeft, vec![b'A']),
+            (PadControl::LeftStickRight, vec![b'D']),
+            (PadControl::RightStick, vec![b'C', 0x04]),
+            (PadControl::RightStickUp, Vec::new()),
+            (PadControl::RightStickDown, Vec::new()),
+            (PadControl::RightStickLeft, Vec::new()),
+            (PadControl::RightStickRight, Vec::new()),
+        ];
+
+        let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
+        let parsed = Movie::parse(&redrawn).unwrap();
+
+        // All 9 directional Right Stick icons (21..=24, 26..=29, 59) are rewritten.
+        for icon_id in [21u16, 22, 24, 27, 28, 29, 59] {
+            let base = 100 * icon_id;
+            let casing = parsed.shape_look(base).unwrap();
+            let body = parsed.shape_look(base + 1).unwrap();
+            let arrows = parsed.shape_look(base + 2).unwrap();
+            assert_eq!(casing.rgba, Some(CASING_BLACK), "icon {icon_id} casing");
+            assert_eq!(body.rgba, Some(INACTIVE_WHITE), "icon {icon_id} body");
+            assert_eq!(arrows.rgba, Some(ACCENT_PINK), "icon {icon_id} arrows");
+            assert!(casing.low.x >= 0 && casing.high.x <= CELL_TWIPS);
+            assert!(casing.low.y >= 0 && casing.high.y <= CELL_TWIPS);
+        }
+        for icon_id in [23u16, 26] {
+            let base = 100 * icon_id;
+            let body = parsed.shape_look(base).unwrap();
+            let arrows = parsed.shape_look(base + 1).unwrap();
+            assert_eq!(body.rgba, Some(INACTIVE_WHITE), "2-shape icon {icon_id} body");
+            assert_eq!(arrows.rgba, Some(ACCENT_PINK), "2-shape icon {icon_id} arrows");
+        }
+        // Directional arrow placement matches each icon's direction.
+        assert!(parsed.shape_look(2102).unwrap().high.y < 640, "icon 21 Up arrow in top half");
+        assert!(parsed.shape_look(2202).unwrap().low.y > 640, "icon 22 Down arrow in bottom half");
+        assert!(parsed.shape_look(2301).unwrap().high.x < 640, "icon 23 Left arrow in left half");
+        assert!(parsed.shape_look(2402).unwrap().low.x > 640, "icon 24 Right arrow in right half");
+        let vert = parsed.shape_look(2702).unwrap();
+        assert!(vert.low.y < 300 && vert.high.y > 980, "icon 27 Vertical arrows top+bottom");
+        let horiz = parsed.shape_look(2802).unwrap();
+        assert!(horiz.low.x < 300 && horiz.high.x > 980, "icon 28 Horizontal arrows left+right");
+        let all = parsed.shape_look(2902).unwrap();
+        assert!(
+            all.low.x < 300 && all.high.x > 980 && all.low.y < 300 && all.high.y > 980,
+            "icon 29 All-direction arrows surround mouse: {all:?}"
+        );
+
+        // Explicit Right Stick bindings (including default I/K/J/L) keep keycaps.
+        let custom = vec![
+            (PadControl::RightStickUp, vec![b'I']),
+            (PadControl::RightStickDown, vec![b'K']),
+            (PadControl::RightStickLeft, vec![b'J']),
+            (PadControl::RightStickRight, vec![b'L']),
+        ];
+        let redrawn_custom = key_caps_with_bound(&original, Some(&custom), &square).unwrap();
+        let parsed_custom = Movie::parse(&redrawn_custom).unwrap();
+        for icon_id in [21u16, 22, 24, 27, 28, 29, 59] {
+            let base = 100 * icon_id;
+            assert_eq!(parsed_custom.shape_look(base).unwrap().rgba, Some(INACTIVE_WHITE));
+            assert_eq!(parsed_custom.shape_look(base + 1).unwrap().rgba, Some(CASING_BLACK));
+            let third = parsed_custom.shape_look(base + 2).unwrap();
+            assert_eq!((third.low, third.high), (Point { x: 0, y: 0 }, Point { x: 0, y: 0 }));
+        }
+    }
+
+    #[test]
+    fn multi_control_with_unbound_member_keeps_original_picture() {
+        use super::key_caps_with_bound;
+
+        // Bind LeftStickUp/Left/Down, leave LeftStickRight unbound: icons 17/19/20/58 keep
+        // their original pictures while bound icons (12, 13, 14, 18) still redraw.
+        let bound = vec![
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickLeft, vec![b'A']),
+            (PadControl::LeftStickDown, vec![b'S']),
+        ];
+        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &square)
+            .unwrap();
+        redrawn_only(&redrawn, |id| matches!(id / 100, 12 | 13 | 14 | 18));
+    }
 }

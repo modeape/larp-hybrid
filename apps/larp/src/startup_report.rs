@@ -153,6 +153,13 @@ fn count(message: &str, key: &str) -> Option<u64> {
     })
 }
 
+/// Whether a word of `text` holds an `@` (an address such as `name@host`).
+/// A lone `@` is not one: Intel brand strings say `CPU @ 2.20GHz`.
+fn has_address(text: &str) -> bool {
+    text.split_whitespace()
+        .any(|word| word != "@" && word.contains('@'))
+}
+
 const SYSTEM_FIELDS: [(&str, &str); 6] = [
     ("larp           ", "Build"),
     ("os             ", "Runtime"),
@@ -222,7 +229,8 @@ fn summarize(log: &str) -> Result<String> {
             for ((prefix, _), value) in SYSTEM_FIELDS.into_iter().zip(&mut system) {
                 if let Some(text) = line.strip_prefix(prefix).map(str::trim) {
                     if !text.is_empty()
-                        && !text.contains(['/', '\\', '@'])
+                        && !text.contains(['/', '\\'])
+                        && !has_address(text)
                         && !text.chars().any(char::is_control)
                     {
                         value.get_or_insert_with(|| text.to_owned());
@@ -232,7 +240,14 @@ fn summarize(log: &str) -> Result<String> {
             }
             if let Some(code) = line
                 .strip_prefix("title exited with ")
-                .and_then(|code| code.trim().parse::<i32>().ok())
+                .map(str::trim)
+                // `run` prints the `u32` code; older logs may hold it signed.
+                .and_then(|code| {
+                    code.parse::<u32>()
+                        .map(|code| code as i32)
+                        .or_else(|_| code.parse::<i32>())
+                        .ok()
+                })
             {
                 exit = Some(code);
             }
@@ -419,6 +434,24 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_unsigned_exit_code_run_prints() {
+        // `run` prints the title's `u32` exit code, so crash and DXGI codes
+        // are above `i32::MAX` in the log.
+        for (printed, shown) in [
+            ("2289696773", "-2005270523"),
+            ("3221225477", "-1073741819"),
+            ("0", "0"),
+            ("-2005270523", "-2005270523"),
+        ] {
+            let report = summarize(&format!("{LOG}title exited with {printed}\n")).unwrap();
+            assert!(
+                report.contains(&format!("Title exit code: {shown}.")),
+                "{printed}: {report}"
+            );
+        }
+    }
+
+    #[test]
     fn takes_a_3d_sample_after_render_setup_and_shows_observed_outcome() {
         let log = format!(
             "cpu            Intel Core i9-14900K\ngpu            Test GPU, 16376 MB of its own memory\nmemory         /home/private\nlaunch         --execute; LARP_CACHE_DIR=/tmp/secret\n{LOG}{}",
@@ -465,6 +498,21 @@ mod tests {
         let partial = summarize(&no_render).unwrap();
         assert!(partial.contains("first 3D activity not determined"));
         assert!(!partial.contains("First 3D sample"));
+    }
+
+    #[test]
+    fn keeps_an_intel_brand_string_and_drops_an_address() {
+        let header = concat!(
+            "cpu            Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz, 12 logical processors\n",
+            "gpu            name@example.com\n",
+        );
+        let report = summarize(&format!("{header}{LOG}")).unwrap();
+        assert!(
+            report.contains(
+                "CPU      Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz, 12 logical processors"
+            )
+        );
+        assert!(!report.contains("example.com"));
     }
 
     #[test]

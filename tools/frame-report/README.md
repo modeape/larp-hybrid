@@ -8,7 +8,9 @@ Run with Python 3.9 or newer. Give the log, a start (inclusive), an end
 
 This example selects two minutes starting at noon UTC. Both boundaries and
 the presentation summary timestamps must include `Z` or a numeric offset
-such as `+05:30`. Fractions of a second may contain up to six digits. The
+such as `+05:30`. Log timestamps may have up to six fractional digits. The
+start and end also accept the seven fractional digits that PowerShell writes
+with `[DateTime]::UtcNow.ToString('o')`, preserving the exact boundaries. The
 tool compares instants in UTC and writes UTC timestamps ending in `Z`.
 It rejects missing offsets, invalid timestamps and empty or reversed intervals.
 

@@ -245,8 +245,10 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
-/// The title's quality levels (its enum table 0x146D70D18 also has
-/// Custom 4 and Special 5, which are not offered).
+/// The title's quality levels offered in the file and menu. Its enum table
+/// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
+/// [`QUALITY_EXTRA`] so they are named when read from the title without
+/// being offered as selectable choices.
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 const DRAW_SCALE: &[Choice] = &[
     c("20%", 0.20),
@@ -291,6 +293,23 @@ const FOV: &[Choice] = &[
 
 const fn fov(key: &'static str, label: &'static str, about: &'static str, view: FovView) -> Setting {
     Setting { key, page: Page::Picture, label, about, target: Target::Fov(view), choices: FOV, when: When::Now, env: None }
+}
+
+const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
+
+impl Setting {
+    /// Text of a value this setting's field can carry in the title's own
+    /// settings block even though it is not offered in [`Self::choices`].
+    pub fn title_only_choice(&self, value: f64) -> Option<&'static str> {
+        if self.choices == QUALITY {
+            QUALITY_EXTRA
+                .iter()
+                .find(|c| (c.value - value).abs() < 1e-4)
+                .map(|c| c.text)
+        } else {
+            None
+        }
+    }
 }
 
 const fn field(at: usize, kind: Kind) -> Target {
@@ -978,6 +997,24 @@ mod renamed_tests {
                 .collect();
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
+        }
+    }
+
+    #[test]
+    fn quality_settings_name_title_only_custom_and_special() {
+        let volumetrics = SETTINGS.iter().find(|s| s.key == "volumetrics_quality").unwrap();
+        let water = SETTINGS.iter().find(|s| s.key == "water_quality").unwrap();
+        for s in [volumetrics, water] {
+            assert_eq!(s.title_only_choice(3.0), None);
+            assert_eq!(s.title_only_choice(4.0), Some("custom"));
+            assert_eq!(s.title_only_choice(5.0), Some("special"));
+            assert_eq!(s.title_only_choice(6.0), None);
+        }
+        // Numeric settings that also take 4 or 5 must not be mislabelled.
+        for key in ["ssro_sample_count", "gamma", "motion_blur_limit", "sync_interval", "vehicle_hd_count"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(s.title_only_choice(4.0), None, "{key}");
+            assert_eq!(s.title_only_choice(5.0), None, "{key}");
         }
     }
 }

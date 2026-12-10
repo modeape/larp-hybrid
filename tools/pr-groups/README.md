@@ -13,9 +13,11 @@ Two open PRs on the same base branch are related when they:
 
 - share a commit (one is stacked on the other);
 - name the same issue or PR after a keyword such as `Fixes`, `Closes`,
-  `Supersedes`, `Replaces`, `Duplicate of`, `Follow-up to` or `Depends on`.
-  A bare `#376` does not count, because the PR template mentions it. An issue
-  named by more than 8 open PRs is an umbrella and is ignored;
+  `Supersedes`, `Replaces`, `Duplicate of`, `Follow-up to` or `Depends on`,
+  also when the number is written as code or as a link (`` `#12` ``,
+  `[#12](...)`). A bare `#376` does not count, because the PR template
+  mentions it. An issue named by more than 8 open PRs is an umbrella and is
+  ignored;
 - change the same source file. Docs, locales, `Cargo.toml`, `Cargo.lock` and
   `.gitignore` do not count. Neither do hub files changed by more than 8 open
   PRs, such as `crates/larp-gpu/src/host.rs`, nor any file of a PR that changes

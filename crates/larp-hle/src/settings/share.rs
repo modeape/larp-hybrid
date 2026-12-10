@@ -505,14 +505,23 @@ fn strip_verbatim(text: &str) -> String {
 }
 
 /// `text` in at most `width` columns, its end kept (`...` before it).
+/// Columns as the panel counts them: a CJK character takes two, so a path
+/// under a Chinese or Japanese user name still fits its line.
 fn shorten_tail(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n <= width {
+    use larp_core::i18n::{char_width, display_width};
+    if display_width(text) <= width {
         return text.to_owned();
     }
-    let keep = width.saturating_sub(3);
-    let tail: String = text.chars().skip(n - keep).collect();
-    format!("...{tail}")
+    let room = width.saturating_sub(3);
+    let (mut used, mut start) = (0, text.len());
+    for (at, c) in text.char_indices().rev() {
+        used += char_width(c);
+        if used > room {
+            break;
+        }
+        start = at;
+    }
+    format!("...{}", &text[start..])
 }
 
 /// Where the export is written: beside `settings.ini`.
@@ -984,5 +993,29 @@ mod tests {
         let s = shorten_tail(r"C:\Users\someone\AppData\Local\Game\larp-settings-export.ini", 30);
         assert_eq!(s.chars().count(), 30);
         assert!(s.starts_with("...") && s.ends_with("larp-settings-export.ini"), "{s}");
+    }
+
+    #[test]
+    fn a_path_with_cjk_names_fits_its_columns() {
+        use larp_core::i18n::display_width;
+        let path = r"C:\Users\张伟\文档\我的游戏\存档\larp-settings-export.ini";
+        for width in [28, 30, 31, 34, 40] {
+            let s = shorten_tail(path, width);
+            assert!(
+                display_width(&s) <= width,
+                "{s} is {} columns, not {width}",
+                display_width(&s)
+            );
+            assert!(
+                display_width(&s) >= width - 1,
+                "{s} wastes room in {width} columns"
+            );
+            assert!(
+                s.starts_with("...") && s.ends_with("larp-settings-export.ini"),
+                "{s}"
+            );
+        }
+        // A path that fits in columns is left whole.
+        assert_eq!(shorten_tail(r"C:\张伟\a.ini", 13), r"C:\张伟\a.ini");
     }
 }

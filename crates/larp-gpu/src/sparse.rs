@@ -291,13 +291,48 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
     Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
 }
 
+/// Dedicated VRAM threshold for committing streamed geometry buffers whole:
+/// 14 GiB.
+///
+/// Using 14 GiB instead of an exact `16 << 30` includes 16 GB GPUs whose
+/// driver/OS reserves a few dozen MiB (for example, cards reporting ~16,064 to
+/// 16,338 MiB instead of 16,384 MiB), while keeping 8–12 GB GPUs on sparse
+/// tile-mapped buffers.
+const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+
+/// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
+/// commit streamed geometry buffers whole instead of tile-mapping them.
+#[inline]
+fn geometry_whole_fits(dedicated_vram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
-    /// whole.
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM, or
+    /// where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
+        // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
+        // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
+        // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
+        // whole when `None` is returned (zero system RAM commit).
+        if class == Class::Geometry {
+            let vram = host.adapter_memory();
+            if geometry_whole_fits(vram) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
+                         (dedicated VRAM >= 14 GiB)"
+                    );
+                });
+                return None;
+            }
+        }
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
@@ -628,7 +663,21 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{round_up_to_chunk, span_chunks};
+    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks};
+
+    #[test]
+    fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
+        // Unknown (0), 8 GB, and 12 GB cards stay sparse/tiled.
+        assert!(!geometry_whole_fits(0));
+        assert!(!geometry_whole_fits(8 << 30));
+        assert!(!geometry_whole_fits(12 << 30));
+        assert!(!geometry_whole_fits((14 << 30) - 1));
+        // 14 GiB boundary and 16 GB cards with slightly < 16,384 MiB reported VRAM.
+        assert!(geometry_whole_fits(14 << 30));
+        assert!(geometry_whole_fits(16_064 << 20));
+        assert!(geometry_whole_fits(16_338 << 20));
+        assert!(geometry_whole_fits(24 << 30));
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {

@@ -8,23 +8,38 @@
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
 
     // 1. NVIDIA shader heap check
-    if let Some(heap_mb) = heap {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", nv_heap_fix(std::env::current_exe().ok().as_deref()));
-        }
+    if let Some(heap_mb) = heap
+        && heap_mb.is_none_or(|mb| mb < 1024)
+    {
+        eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
+        eprintln!("{}", heap_fix_for(own_exe));
     }
 
     // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
+}
+
+/// Resolves the executable path for [`nv_heap_fix`], preferring `own_exe`
+/// captured before `LARP_HOST_NAME` masks `std::env::current_exe()`.
+#[cfg(any(windows, test))]
+pub(crate) fn heap_fix_for(own_exe: Option<&std::path::Path>) -> String {
+    let fallback;
+    let exe = match own_exe {
+        Some(path) => Some(path),
+        None => {
+            fallback = std::env::current_exe().ok();
+            fallback.as_deref()
+        }
+    };
+    nv_heap_fix(exe)
 }
 
 /// The shader heap fix with this `larp.exe` named in full. An administrator
@@ -59,7 +74,7 @@ fn nv_heap_command(exe: &str) -> String {
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_heap: Option<Option<u32>>, _own_exe: Option<&std::path::Path>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -176,6 +191,13 @@ mod tests {
     #[test]
     fn heap_fix_without_a_path_still_gives_a_command() {
         assert!(super::nv_heap_fix(None).ends_with("larp.exe nv-profile --mb 2048"));
+    }
+
+    #[test]
+    fn heap_fix_for_prefers_pre_alias_path() {
+        let own = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
+        let cmd = super::heap_fix_for(Some(own));
+        assert!(cmd.ends_with(r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"), "{cmd}");
     }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {

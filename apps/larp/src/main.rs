@@ -289,6 +289,14 @@ fn main() -> Result<()> {
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_path();
+            #[cfg(windows)]
+            let own_exe = own
+                .as_ref()
+                .ok()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_exe().ok());
+            #[cfg(not(windows))]
+            let own_exe: Option<std::path::PathBuf> = None;
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
@@ -299,7 +307,10 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
+                advisor::check(
+                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
+                    own_exe.as_deref(),
+                );
                 mods::load_all(host);
             }
             run::run(

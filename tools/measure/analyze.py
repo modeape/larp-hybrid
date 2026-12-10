@@ -51,6 +51,15 @@ CRASH_MARKERS = (
     # larp-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
     "title: aborts",
     "title: calls terminate",
+    "title: passed an invalid parameter",
+    # larp-hle's SIGABRT handler: the only line an abort inside a host DLL leaves, as stderr text.
+    "host abort (",
+    # larp ending the process itself, with no exit line: larp-hle's host_gpu_failed (TerminateProcess), and the
+    # `abort` (a fail-fast, no SIGABRT) of larp-loader's trapped unimplemented import and larp-hle's
+    # hook_return_lost. Each writes this line to stderr.
+    "larp: host gpu failure:",
+    "larp: unimplemented import ",
+    "(its return address is lost); ending",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
@@ -65,7 +74,20 @@ DEVICE_REMOVED_MARKERS = (
     "-2005270523",
     "-2005270522",
 )
-CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
+# NTSTATUS codes a process ends with when an exception kills it, as signed exit codes: the fatal exceptions
+# larp-loader's crash handler reports (crash.rs `FATAL`): access violation 0xC0000005, illegal instruction
+# 0xC000001D, privileged instruction 0xC0000096, integer divide by zero 0xC0000094, stack overflow 0xC00000FD,
+# breakpoint 0x80000003; and the fail-fast 0xC0000409 and heap corruption 0xC0000374.
+CRASH_EXIT_CODES = frozenset((
+    -1073741819,
+    -1073741795,
+    -1073741674,
+    -1073741676,
+    -1073741571,
+    -2147483645,
+    -1073740791,
+    -1073740940,
+))
 DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 
@@ -350,8 +372,14 @@ def parse_csv_text(text: str):
 
 
 def parse_log_text(text: str) -> dict:
-    lower = text.lower()
-    recognized = bool(_LEVEL_RE.search(text)) or any(line in lower for line in _KNOWN_LINES)
+    # The startup advisor prints a possible GPU error code in the user's language before the title runs.
+    tag = r"\[(?:advisor|asesor|советник)\] "
+    # Windows PowerShell 5.1 wraps the first stderr message and repeats an excerpt in CategoryInfo.
+    native = r"\S+\.exe[ \t]+:[ \t]+"
+    record = (rf"(?:\r?\n(?:(?!{native})[^\r\n]+\r?\n)*?"
+              r"[ \t]+\+ fullyqualifiederrorid[ \t]*:[ \t]*nativecommanderror\b[^\n]*)?")
+    lower = re.sub(rf"(?m)^(?:{native}{tag}[^\n]*{record}|{tag}[^\n]*)", "", text.lower())
+    recognized = bool(_LEVEL_RE.search(lower)) or any(line in lower for line in _KNOWN_LINES)
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
     exit_code = None
@@ -388,7 +416,7 @@ def _percentile(ordered: list[float], p: float) -> float:
 
 
 def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float | None, bool]:
-    """Use the summary's duration when it is usable, else the CSV span.
+    """Use the duration covered by both the summary and the available CSV.
 
     Measurement scripts before the PresentMon v2 column fix can write
     ``seconds: 0`` even when the capture is complete.  The CSV is the
@@ -396,6 +424,8 @@ def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float 
     """
     seconds = _finite_float(summary.get("seconds"))
     if seconds is not None and seconds > 0:
+        if csv_seconds is not None and csv_seconds > 0:
+            return min(seconds, csv_seconds), False
         return seconds, False
     if csv_seconds is not None and csv_seconds > 0:
         return csv_seconds, True

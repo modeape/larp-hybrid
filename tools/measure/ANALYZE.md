@@ -10,6 +10,13 @@ that is safe to review before attaching. It never starts the title and never par
 identity hashes (`--game`, `--save`, ...) read the whole files you name, locally; only their SHA-256 digests go into
 the report.
 
+If you plan to share a Windows capture, run `analyze.py` on the PC that recorded it.
+`host.cpu` and `host.ram_bytes` describe the PC running the analyzer. Copying the same
+three input files to another PC can therefore change those fields while the captured frame
+times stay the same. For a log you received from someone else, its startup `cpu` line
+names the original processor. The first number on its `memory` line gives physical RAM
+in whole MiB. The later commit-limit number includes the page file.
+
 ```powershell
 python tools\measure\analyze.py --summary measure-out\main-1.summary.json `
   --scene-id town --measure-sec 300 --presentmon-exit 0 `
@@ -19,7 +26,8 @@ python tools\measure\analyze.py --summary measure-out\main-1.summary.json `
 
 The CSV and log are inferred beside the summary (`--csv` / `--log` override). PresentMon v2 (`TimeInMs` /
 `CPUStartTimeInMs` / `CPUStartTime`), v1 (`TimeInSeconds`) and older CSVs are all read; without a usable time
-column the duration is the sum of the frame gaps. Exit code and `status`:
+column the duration is the sum of the frame gaps. When both the summary and the CSV give a duration,
+the report uses the shorter one to check how much of the requested window was captured. Exit code and `status`:
 
 - **pass (0)** — summary `valid`, usable PresentMon capture, recognized log, no crash or device removal,
   log not stale, full timing versus `--measure-sec`.

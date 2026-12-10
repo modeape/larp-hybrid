@@ -310,6 +310,11 @@ mod tests {
             assert_eq!(module_file_name(), format!("{folder}larp-host-test.exe"));
             assert_eq!(profile, &before[folder.len()..]);
             assert_ne!(profile, crate::nvprofile::own_name());
+            let unmasked = crate::advisor::heap_fix_for(Some(std::path::Path::new(&before)));
+            let masked = crate::advisor::heap_fix_for(None);
+            assert!(unmasked.contains(&before), "{unmasked}");
+            assert!(!unmasked.contains("larp-host-test.exe"), "{unmasked}");
+            assert!(masked.contains("larp-host-test.exe"), "{masked}");
         }
         assert_eq!(module_file_name(), before);
     }

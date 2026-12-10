@@ -21,7 +21,7 @@ fn benchmark_submit_capacity_with_real_commands() {
                 let capacity = lane.unsubmitted.capacity();
                 let mut request = test_req(64 << 10, 0);
                 request.tag = black_box((round * batch + n) as u64);
-                lane.unsubmitted.push(Command::Read(request, None));
+                lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), None));
                 if round >= 10 && lane.unsubmitted.capacity() != capacity {
                     growth += 1;
                 }
