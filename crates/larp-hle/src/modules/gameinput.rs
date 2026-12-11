@@ -492,9 +492,6 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
-    }
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -1183,8 +1180,13 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
-        let live_triggers = mapped && mouse::analog_triggers_active();
+        let (typed, live_triggers) = if !mapped {
+            (PadState::default(), false)
+        } else if mouse::mnk_enabled() {
+            mouse::mnk_pad(&mut keys)
+        } else {
+            (fallback(&keys), false)
+        };
         let capture = mapped && mouse::mouse_captured();
         let map_active = hybrid && !blocked && crate::mapmouse::is_map_active();
         let map_pad = map_active.then(crate::mapmouse::pad);
@@ -1239,10 +1241,6 @@ impl State {
                 }
             });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
-        }
-        let toggle_vk = mouse::analog_trigger_toggle_vk();
-        if toggle_vk != 0 {
-            keys.retain(|k| k.virtual_key != toggle_vk);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events

@@ -350,8 +350,8 @@ pub(crate) struct ControlMeta {
 impl ControlMeta {
     /// Names in the order shared by input configuration and F10.
     fn binding_names(&self) -> impl Iterator<Item = &'static str> {
-        let canonical_first =
-            matches!(self.key, "menu" | "view") || self.key.starts_with("flight_");
+        let canonical_first = matches!(self.key, "menu" | "view" | "analog_trigger_toggle")
+            || self.key.starts_with("flight_");
         let first = canonical_first.then_some(self.key);
         let last = (!canonical_first).then_some(self.key);
         first
@@ -750,6 +750,7 @@ struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    analog_toggle_vk: u8,
     /// Keyboard fallback for the right stick (default I/K/J/L).
     right_stick_up: Vec<u8>,
     right_stick_down: Vec<u8>,
@@ -967,13 +968,17 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
+    keys.iter().any(|k| key_matches(k.virtual_key, vk))
+}
+
+fn key_matches(key: u8, vk: u8) -> bool {
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
     match vk {
-        0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
-        0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
-        0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
-        _ => keys.iter().any(|k| k.virtual_key == vk),
+        0x10 => matches!(key, 0x10 | 0xA0 | 0xA1),
+        0x11 => matches!(key, 0x11 | 0xA2 | 0xA3),
+        0x12 => matches!(key, 0x12 | 0xA4 | 0xA5),
+        _ => key == vk,
     }
 }
 
@@ -1080,7 +1085,10 @@ fn configured_keys<'a>(
     for name in names {
         if let Some(raw) = custom.get(name) {
             let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+            let analog = matches!(name, "analog_trigger_toggle" | "analogtriggertoggle");
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound")
+                || (analog && trimmed.eq_ignore_ascii_case("off"))
+            {
                 return Some(Vec::new());
             }
             // A key named twice counts once.
@@ -1088,6 +1096,9 @@ fn configured_keys<'a>(
             for vk in trimmed.split(',').filter_map(|part| parse_vk(part.trim())) {
                 if !parsed.contains(&vk) {
                     parsed.push(vk);
+                    if analog {
+                        break; // One toggle key, also for F10 display and export.
+                    }
                 }
             }
             if !parsed.is_empty() {
@@ -1174,6 +1185,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: key_for("move_right", b'D'),
         handbrake_vk: single_key("handbrake", 0x20),
         right_stick_mouse_vk: single_key("right_stick_mouse", 0x12),
+        analog_toggle_vk: single_key("analog_trigger_toggle", DEFAULT_ANALOG_TRIGGER_TOGGLE_VK),
         right_stick_up: key_for("right_stick_up", b'I'),
         right_stick_down: key_for("right_stick_down", b'K'),
         right_stick_left: key_for("right_stick_left", b'J'),
@@ -1288,26 +1300,6 @@ fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()
     result
 }
 
-fn parse_analog_trigger_toggle(custom: &HashMap<String, String>) -> u8 {
-    let raw = custom
-        .get("analog_trigger_toggle")
-        .or_else(|| custom.get("analogtriggertoggle"))
-        .map(|s| s.trim());
-    match raw {
-        Some(s)
-            if s.is_empty()
-                || s.eq_ignore_ascii_case("none")
-                || s.eq_ignore_ascii_case("unbound")
-                || s.eq_ignore_ascii_case("off")
-                || s == "0" =>
-        {
-            0
-        }
-        Some(s) => parse_vk(s).unwrap_or(DEFAULT_ANALOG_TRIGGER_TOGGLE_VK),
-        None => DEFAULT_ANALOG_TRIGGER_TOGGLE_VK,
-    }
-}
-
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
@@ -1317,7 +1309,6 @@ fn sync_atomics(s: &LiveStore) {
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
-    ANALOG_TRIGGER_TOGGLE_VK.store(parse_analog_trigger_toggle(&s.entries), Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
 }
@@ -1460,14 +1451,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
-        let analog_toggle_vk = parse_analog_trigger_toggle(&custom);
         let analog_ms = custom
             .get("analog_trigger_ms")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(DEFAULT_ANALOG_TRIGGER_MS)
             .clamp(150, 5000);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
-        ANALOG_TRIGGER_TOGGLE_VK.store(analog_toggle_vk, Ordering::Relaxed);
         ANALOG_TRIGGER_MS.store(analog_ms, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
@@ -2298,6 +2287,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
+            || cfg.analog_toggle_vk == vk
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
@@ -2376,8 +2366,7 @@ pub(super) fn discard_motion() {
     {
         let mut at = ANALOG_TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
         at.reset();
-        ANALOG_TRIGGERS_ACTIVE.store(false, Ordering::Relaxed);
-        sync_analog_trigger_hud(&mut at);
+        sync_analog_trigger_hud(&mut at, 0);
     }
     crate::mousehook::clear_motion();
     reset_look_filter();
@@ -3605,7 +3594,7 @@ fn eval_buttons(
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
             || (direct_active && cfg.right_stick_mouse_vk == vk)
-            || ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed) == vk
+            || cfg.analog_toggle_vk == vk
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
@@ -3695,15 +3684,13 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
-/// `analog_trigger_toggle` in `controls.ini` (default `F11` = `0x7A`; `0` disables).
+/// `analog_trigger_toggle` in `controls.ini` (default `F11` = `0x7A`; `none` disables).
 const DEFAULT_ANALOG_TRIGGER_TOGGLE_VK: u8 = 0x7A;
 /// `analog_trigger_ms` in `controls.ini`: full 0%..100% ramp time with arrow keys.
 const DEFAULT_ANALOG_TRIGGER_MS: u32 = 1000;
 /// Fractional trigger step per standard 120-unit mouse-wheel detent (5%).
 const ANALOG_TRIGGER_WHEEL_STEP: f32 = 0.05;
-static ANALOG_TRIGGER_TOGGLE_VK: AtomicU8 = AtomicU8::new(DEFAULT_ANALOG_TRIGGER_TOGGLE_VK);
 static ANALOG_TRIGGER_MS: AtomicU32 = AtomicU32::new(DEFAULT_ANALOG_TRIGGER_MS);
-static ANALOG_TRIGGERS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// On-demand analog trigger mode (toggled with `F11`, always starts off).
 /// Lets keyboard/mouse players hold exact fractional `LT` and `RT` values
@@ -3716,7 +3703,7 @@ struct AnalogTriggerState {
     rt: f32,
     prev_toggle: bool,
     last_us: u64,
-    shown_hud: Option<(u8, u8)>,
+    shown_hud: Option<(u8, u8, u8)>,
 }
 
 impl AnalogTriggerState {
@@ -3785,10 +3772,10 @@ static ANALOG_TRIGGERS: Mutex<AnalogTriggerState> = Mutex::new(AnalogTriggerStat
 });
 
 /// Compact top-center HUD panel shown only while Analog Trigger Mode (`F11`) is active.
-fn analog_trigger_panel(lt_pct: u8, rt_pct: u8) -> larp_gpu::overlay::Panel {
+fn analog_trigger_panel(lt_pct: u8, rt_pct: u8, toggle_vk: u8) -> larp_gpu::overlay::Panel {
     use larp_gpu::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 42;
-    let toggle_name = vk_name(ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed));
+    let toggle_name = vk_name(toggle_vk);
     let title = format!("Analog Triggers ({toggle_name} off)");
     let rt_val = format!("RT {rt_pct:>3}%");
     let lt_val = format!("LT {lt_pct:>3}%");
@@ -3821,7 +3808,7 @@ fn analog_trigger_panel(lt_pct: u8, rt_pct: u8) -> larp_gpu::overlay::Panel {
                 spans: vec![
                     Span {
                         column: 0,
-                        text: "Wheel/Up-Dn: RT  Shift+Wheel/Lt-Rt: LT".to_owned(),
+                        text: "RT Wheel/Up-Dn  LT Shift+Wheel/L-R".to_owned(),
                         tone: Tone::Dim,
                     },
                     Span {
@@ -3844,27 +3831,17 @@ fn analog_trigger_panel(lt_pct: u8, rt_pct: u8) -> larp_gpu::overlay::Panel {
     .fit(COLUMNS)
 }
 
-fn sync_analog_trigger_hud(state: &mut AnalogTriggerState) {
+fn sync_analog_trigger_hud(state: &mut AnalogTriggerState, toggle_vk: u8) {
     if state.active {
         let lt_pct = (state.lt * 100.0).round().clamp(0.0, 100.0) as u8;
         let rt_pct = (state.rt * 100.0).round().clamp(0.0, 100.0) as u8;
-        if state.shown_hud != Some((lt_pct, rt_pct)) {
-            state.shown_hud = Some((lt_pct, rt_pct));
-            larp_gpu::overlay::show_at_top(analog_trigger_panel(lt_pct, rt_pct));
+        if state.shown_hud != Some((lt_pct, rt_pct, toggle_vk)) {
+            state.shown_hud = Some((lt_pct, rt_pct, toggle_vk));
+            larp_gpu::overlay::show_at_top(analog_trigger_panel(lt_pct, rt_pct, toggle_vk));
         }
     } else if state.shown_hud.take().is_some() {
         larp_gpu::overlay::hide_top();
     }
-}
-
-/// Whether on-demand Analog Trigger Mode (`F11`) is currently active.
-pub(super) fn analog_triggers_active() -> bool {
-    ANALOG_TRIGGERS_ACTIVE.load(Ordering::Relaxed)
-}
-
-/// Virtual key configured to toggle Analog Trigger Mode (`0` if disabled).
-pub(super) fn analog_trigger_toggle_vk() -> u8 {
-    ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed)
 }
 
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
@@ -4111,7 +4088,7 @@ fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u3
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
-pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+pub(super) fn mnk_pad(keys: &mut Vec<KeyState>) -> (PadState, bool) {
     let cfg = load_config();
 
     let direct_active = crate::mousehook::active();
@@ -4153,10 +4130,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // On-demand Analog Trigger Mode (default F11, off at launch): claims arrow keys
     // (Up/Down -> RT, Left/Right -> LT) and wheel (when outside map/radial wheel)
     // without touching normal driving or on-foot controls while off.
-    let toggle_vk = ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed);
+    let toggle_vk = cfg.analog_toggle_vk;
     let toggle_held = toggle_vk != 0 && bound_vk_held(keys, mb, toggle_vk);
     let (analog_active, analog_lt, analog_rt) = {
         let mut at = ANALOG_TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+        if toggle_vk == 0 && at.active {
+            at.reset();
+        }
         let wheel_delta = if at.active && !toggle_held && !map_open && !wheel_open {
             WHEEL_GAP.store(false, Ordering::Relaxed);
             WHEEL_ACCUM.swap(0, Ordering::Relaxed)
@@ -4165,10 +4145,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         let (active, lt, rt, toggled) = at.step(
             toggle_held,
-            key_held(keys, 0x26),
-            key_held(keys, 0x28),
-            key_held(keys, 0x25),
-            key_held(keys, 0x27),
+            !map_open && key_held(keys, 0x26),
+            !map_open && key_held(keys, 0x28),
+            !map_open && key_held(keys, 0x25),
+            !map_open && key_held(keys, 0x27),
             wheel_delta,
             key_held(keys, 0x10),
             super::now(),
@@ -4178,28 +4158,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
             WHEEL_GAP.store(false, Ordering::Relaxed);
         }
-        ANALOG_TRIGGERS_ACTIVE.store(active, Ordering::Relaxed);
-        sync_analog_trigger_hud(&mut at);
+        sync_analog_trigger_hud(&mut at, toggle_vk);
         (active, lt, rt)
     };
-    let filtered_keys: Vec<KeyState>;
-    let button_keys: &[KeyState] = if analog_active {
-        filtered_keys = keys
-            .iter()
-            .copied()
-            .filter(|k| !matches!(k.virtual_key, 0x25..=0x28))
-            .collect();
-        &filtered_keys
-    } else {
-        keys
-    };
+    // Only a mapped keyboard owns the toggle. Leave map navigation and zoom to the map.
+    let analog_active = analog_active && !map_open;
+    if analog_active || toggle_held {
+        keys.retain(|k| {
+            !(key_matches(k.virtual_key, toggle_vk)
+                || (analog_active && matches!(k.virtual_key, 0x25..=0x28)))
+        });
+    }
 
     let vehicle_ui = driving && crate::vehicle::is_ui_open();
     let cinematic = driving && (vehicle_ui || crate::vehicle::is_cinematic_camera_active());
     let mut buttons = if flying {
-        eval_flight_buttons(&cfg, button_keys, mb, direct_active)
+        eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, button_keys, mb, driving && !vehicle_ui, cinematic, direct_active)
+        eval_buttons(&cfg, keys, mb, driving && !vehicle_ui, cinematic, direct_active)
     };
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
@@ -4360,15 +4336,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (left_x, left_y) = l;
     }
 
-    PadState {
-        buttons,
-        left_trigger,
-        right_trigger,
-        left_x,
-        left_y,
-        right_x: rx,
-        right_y: ry,
-    }
+    let pad = PadState { buttons, left_trigger, right_trigger, left_x, left_y, right_x: rx, right_y: ry };
+    (pad, analog_active)
 }
 
 #[cfg(test)]
@@ -5202,6 +5171,7 @@ mod tests {
             move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            analog_toggle_vk: DEFAULT_ANALOG_TRIGGER_TOGGLE_VK,
             right_stick_up: vec![b'I'],
             right_stick_down: vec![b'K'],
             right_stick_left: vec![b'J'],
@@ -7199,6 +7169,15 @@ mod tests {
     }
 
     #[test]
+    fn analog_toggle_claims_its_mouse_button_in_prompts_and_on_the_pad() {
+        use larp_core::pad::PadControl;
+        let cfg = build_bindings(&parse_ini_text("analog_trigger_toggle = Mouse5\n"));
+        let prompts = bound_keys_of(&cfg);
+        assert!(!keys_of(&prompts, PadControl::RightShoulder).contains(&0x06));
+        assert_eq!(eval_buttons(&cfg, &[], MB_X2, false, false, false) & RIGHT_SHOULDER, 0);
+    }
+
+    #[test]
     fn analog_trigger_toggle_is_in_f10_controls_and_parses_live_rebinds() {
         let meta = CONTROLS
             .iter()
@@ -7206,13 +7185,18 @@ mod tests {
             .expect("analog_trigger_toggle row in F10 Controls");
         assert_eq!(meta.default_text, "F11");
 
-        let mut map = HashMap::new();
-        assert_eq!(parse_analog_trigger_toggle(&map), 0x7A);
-        map.insert("analog_trigger_toggle".to_owned(), "F6".to_owned());
-        assert_eq!(parse_analog_trigger_toggle(&map), 0x75);
-        map.insert("analog_trigger_toggle".to_owned(), "Mouse5".to_owned());
-        assert_eq!(parse_analog_trigger_toggle(&map), 0x06);
-        map.insert("analog_trigger_toggle".to_owned(), "none".to_owned());
-        assert_eq!(parse_analog_trigger_toggle(&map), 0);
+        assert_eq!(build_bindings(&HashMap::new()).analog_toggle_vk, 0x7A);
+        for (text, expected) in [
+            ("F6", 0x75), ("Mouse5", 0x06), ("none", 0), ("off", 0), ("", 0x7A),
+            ("Equals", 0xBB), ("0", b'0'), ("F6, Mouse5", 0x75),
+        ] {
+            let map = parse_ini_text(&format!("{} = {text}", meta.key));
+            assert_eq!(build_bindings(&map).analog_toggle_vk, expected, "{text}");
+            let shown = configured_keys(&map, meta.binding_names()).unwrap_or_else(|| vec![0x7A]);
+            assert_eq!(shown, if expected == 0 { vec![] } else { vec![expected] }, "{text}");
+        }
+        let map = parse_ini_text("analogtriggertoggle = F6\nanalog_trigger_toggle = Equals");
+        assert_eq!(infer_profile(&map), Profile::Custom);
+        assert_eq!(build_bindings(&map).analog_toggle_vk, 0xBB);
     }
 }
