@@ -4148,13 +4148,13 @@ mod gpu {
             sop2(0x10, 22, 22, 24),       // s_or_b32 s22, s22, s24
             vop1(0x001, 0, sgpr(22)),     // v_mov_b32 v0, s22
         ];
-        struct ResetWave32(Option<bool>);
+        struct ResetWave32(Option<u32>);
         impl Drop for ResetWave32 {
             fn drop(&mut self) {
-                lower::TEST_HOST_WAVE32.set(self.0);
+                lower::TEST_HOST_WAVE.set(self.0);
             }
         }
-        let _wave_reset = ResetWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        let _wave_reset = ResetWave32(lower::TEST_HOST_WAVE.replace(Some(32)));
         let (shader, ops) = super::super::shader::recording(|| {
             build_cs_with(&body, false, [64, 1, 1], true, false)
         });
