@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: [&str; 42] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -78,8 +78,8 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
     // The input mapping and button prompts, and the mouse and driving knobs
-    // with them: the play launchers set different values of the first four
-    // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
+    // with them: the play launchers set different values of these five
+    // (mnk/pad, keys/xbox/playstation) between them, and
     // all of them are read in `larp_hle`'s input module (`gameinput`) or in
     // the host's window - none reaches a pipeline's description or a
     // translation's settings. Leaving them in the identity threw the warm
@@ -92,6 +92,23 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    // Map navigation, camera sensitivity, walking and other input preferences
+    // are read only by larp-hle and do not change a pipeline description.
+    "LARP_MAP_MOUSE",
+    "LARP_MAP_DRAG_INVERT",
+    "LARP_MAP_DRAG_SENS",
+    "LARP_MAP_WHEEL_INVERT",
+    "LARP_ADS_SENS",
+    "LARP_FLIGHT_MOUSE",
+    "LARP_LMB_MELEE",
+    "LARP_MOUSE_CAMERA_SENS",
+    "LARP_MOUSE_INVERT_Y",
+    "LARP_MOUSE_SENS",
+    "LARP_STICK_DRAG_RANGE",
+    "LARP_WALK_KEY",
+    "LARP_WALK_SCALE",
+    "LARP_WHEEL_RADIAL_PANELS",
+    "LARP_WHEEL_SCROLL_INVERT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -767,6 +784,21 @@ mod tests {
             ("LARP_PROMPTS", "xbox"),
             ("LARP_PROMPTS", "playstation"),
             ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_MAP_MOUSE", "wheel"),
+            ("LARP_MAP_DRAG_INVERT", "1"),
+            ("LARP_MAP_DRAG_SENS", "1.5"),
+            ("LARP_MAP_WHEEL_INVERT", "1"),
+            ("LARP_ADS_SENS", "0.5"),
+            ("LARP_FLIGHT_MOUSE", "1"),
+            ("LARP_LMB_MELEE", "1"),
+            ("LARP_MOUSE_CAMERA_SENS", "0.75"),
+            ("LARP_MOUSE_INVERT_Y", "1"),
+            ("LARP_MOUSE_SENS", "1.5"),
+            ("LARP_STICK_DRAG_RANGE", "300"),
+            ("LARP_WALK_KEY", "Alt"),
+            ("LARP_WALK_SCALE", "0.5"),
+            ("LARP_WHEEL_RADIAL_PANELS", "1"),
+            ("LARP_WHEEL_SCROLL_INVERT", "1"),
             ("LARP_KEYBOARD_DRIVING", "1"),
             ("LARP_VEHICLE_AUTO_CENTER", "0"),
         ] {
