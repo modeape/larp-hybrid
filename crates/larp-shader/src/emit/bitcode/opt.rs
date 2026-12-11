@@ -7263,36 +7263,6 @@ mod cfg_bitcast_tests {
         m.blocks.iter().map(|b| b.body.len() + b.phis.len()).sum()
     }
 
-    /// `entry -> (then | other) -> join`, on a comparison of two buffer
-    /// reads (`x`, `y`) made in `entry`.
-    struct Diamond {
-        k: Kit,
-        x: V,
-        y: V,
-        then: usize,
-        other: usize,
-    }
-
-    fn diamond() -> Diamond {
-        let mut k = kit();
-        let (one, two) = (k.m.i32(1), k.m.i32(2));
-        let x = k.m.call(k.b, k.reads, vec![one, one]);
-        let y = k.m.call(k.b, k.reads, vec![two, two]);
-        let c = k.m.cmp(k.b, pred::IULT, x, y);
-        let (then, other, join) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
-        k.m.terminate(k.b, Term::CondBr(c, then, other));
-        k.m.terminate(then, Term::Br(join));
-        k.m.terminate(other, Term::Br(join));
-        k.m.terminate(join, Term::Ret);
-        Diamond {
-            k,
-            x,
-            y,
-            then,
-            other,
-        }
-    }
-
     /// `b -> head (counted to 8, its own latch) -> exit`; the loop's header
     /// and its counter.
     fn counted(m: &mut Module, b: usize) -> (usize, V) {

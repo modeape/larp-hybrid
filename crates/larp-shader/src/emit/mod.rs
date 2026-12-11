@@ -1662,13 +1662,14 @@ mod widen_tests {
     }
 
     fn with_host_wave32<T>(host_wave32: bool, f: impl FnOnce() -> T) -> T {
-        struct Restore(Option<bool>);
+        struct Restore(Option<u32>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                super::lower::TEST_HOST_WAVE32.set(self.0);
+                super::lower::TEST_HOST_WAVE.set(self.0);
             }
         }
-        let _restore = Restore(super::lower::TEST_HOST_WAVE32.replace(Some(host_wave32)));
+        let _restore =
+            Restore(super::lower::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 })));
         f()
     }
 
