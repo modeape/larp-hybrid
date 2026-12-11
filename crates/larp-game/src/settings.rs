@@ -952,3 +952,30 @@ mod renamed_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod locale_tests {
+    use super::SETTINGS;
+
+    #[test]
+    fn every_option_has_label_and_about_messages_in_the_catalogues() {
+        // The menu reads `setting.{key}.label` / `.about` from the
+        // catalogues and falls back to the definition's English strings
+        // when a key is absent, so a missing key shows English in every
+        // locale instead of failing anywhere. The catalogue tests in
+        // `larp-core` only compare the catalogues with each other, so a
+        // key missing from all of them slips through. No test in this
+        // crate switches the display language, so `lookup` here reads
+        // the default (English) catalogue, which every other catalogue
+        // must match key for key.
+        for s in SETTINGS {
+            for suffix in ["label", "about"] {
+                let key = format!("setting.{}.{suffix}", s.key);
+                assert!(
+                    larp_core::i18n::lookup(&key).is_some(),
+                    "{key} is missing from the English catalogue"
+                );
+            }
+        }
+    }
+}

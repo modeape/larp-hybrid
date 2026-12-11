@@ -6,6 +6,8 @@ The start is inclusive and the end is exclusive. A bound with `Z` or an offset
 bound may also carry the seven fractional digits PowerShell writes with
 `ToString('o')`; it then selects the lines frame-report selects. Output is
 JSON on stdout.
+Lines broken by Windows PowerShell's Tee-Object are put back together before
+matching.
 
     python queue_timing.py run.log 2026-01-01T12:00:00 2026-01-01T12:02:00
     python -m unittest

@@ -221,9 +221,37 @@ mod tests {
         let count = patch(&mut code, at, thunks).unwrap();
         assert_eq!(count, 1);
         assert_eq!(code[0], 0xE8);
-        let rel = (thunks + 0 * THUNK_SIZE) as i64 - (at + 5) as i64;
+        let rel = thunks as i64 - (at + 5) as i64;
         assert_eq!(code[1..5], i32::try_from(rel).unwrap().to_le_bytes());
         assert_eq!(code[5..9], [0x0F, 0x1F, 0x40, 0x00]);
+    }
+
+    #[test]
+    fn patch_targets_register_specific_thunk_slot_and_skips_rsp() {
+        let at = 0x0000_7FF6_8000_0000;
+        let thunks = 0x0000_7FF6_9000_0000;
+        let rcx_load = [0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0, 0, 0]; // reg = 1
+        let rsp_load = [0x65, 0x48, 0x8B, 0x24, 0x25, 0x58, 0, 0, 0]; // reg = 4 (skipped)
+        let r8_load = [0x65, 0x4C, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0]; // reg = 8
+        let mut code = vec![0xCC; 32];
+        code[0..9].copy_from_slice(&rcx_load);
+        code[9..18].copy_from_slice(&rsp_load);
+        code[18..27].copy_from_slice(&r8_load);
+
+        let count = patch(&mut code, at, thunks).unwrap();
+        assert_eq!(count, 2);
+
+        let rel_rcx = (thunks + THUNK_SIZE) as i64 - (at + 5) as i64;
+        assert_eq!(code[0], 0xE8);
+        assert_eq!(code[1..5], i32::try_from(rel_rcx).unwrap().to_le_bytes());
+        assert_eq!(code[5..9], [0x0F, 0x1F, 0x40, 0x00]);
+
+        assert_eq!(code[9..18], rsp_load);
+
+        let rel_r8 = (thunks + 8 * THUNK_SIZE) as i64 - (at + 18 + 5) as i64;
+        assert_eq!(code[18], 0xE8);
+        assert_eq!(code[19..23], i32::try_from(rel_r8).unwrap().to_le_bytes());
+        assert_eq!(code[23..27], [0x0F, 0x1F, 0x40, 0x00]);
     }
 
     #[test]

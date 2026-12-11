@@ -286,7 +286,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            if !super::extra::selection(s, i).selected(to) {
                 super::extra::set(s, i, to);
             }
         }
@@ -529,6 +529,7 @@ impl ListLayout {
 struct View {
     chinese: bool,
     title: String,
+    playtime: Option<String>,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -690,14 +691,14 @@ fn view(s: &mut State) -> View {
                 }
                 Item::Start(i) => {
                     let o = &super::extra::STARTS[i];
-                    let at = super::extra::current(s, i);
+                    let at = super::extra::selection(s, i);
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
-                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
+                        control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
                         pending: false,
@@ -821,21 +822,8 @@ fn view(s: &mut State) -> View {
         }
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
-            let at = super::extra::current(s, i);
-            let mut notes = if matches!(
-                o.key,
-                "display_mode"
-                    | "graphics_preset"
-                    | "ds_trigger_strength"
-                    | "ds_lightbar"
-                    | "haptics_gain"
-                    | "sensitivity"
-                    | "invert_y"
-                    | "wheel_invert"
-            ) || o.key.starts_with("panel_")
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
-                || (o.key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
-            {
+            let at = super::extra::selection(s, i);
+            let mut notes = if super::extra::live_now(o) {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]
@@ -846,7 +834,7 @@ fn view(s: &mut State) -> View {
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
                 t(&format!("look.start.{}.about", o.key)).to_owned(),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), at.selected(j))).collect(),
                 notes,
             )
         }
@@ -934,6 +922,7 @@ fn view(s: &mut State) -> View {
     View {
         chinese,
         title: t("look.title").to_owned(),
+        playtime: menu::playtime_line(s),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -1555,6 +1544,11 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    if let Some(line) = &v.playtime {
+        let font = (BODY_FACE, geo.px(24.0), 400);
+        let x = geo.x(1884.0) - c.width(line, font);
+        c.text(x, geo.y(45.0), line, font, WHITE);
+    }
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1803,6 +1797,153 @@ mod tests {
         assert_eq!(untested_tab("lighting_quality"), 0);
     }
 
+    // The input store initializes once per process. Run the named test again
+    // with its own controls file and known environment defaults.
+    fn with_controls(ini: &[u8], check: impl FnOnce(&mut State, &std::path::Path)) {
+        const CHILD: &str = "LARP_TEST_F10_CONTROLS_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().expect("named test");
+        let name = test.rsplit("::").next().unwrap();
+        let scratch = |pid| std::env::temp_dir().join(format!("larp-{name}-{pid}"));
+        if std::env::var_os(CHILD).is_none() {
+            let dir = scratch(std::process::id());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("controls.ini");
+            std::fs::write(&path, ini).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, std::process::id().to_string())
+                .env("LARP_CONTROLS_INI", &path)
+                .env("LARP_MOUSE_SENS", "0.75")
+                .env("LARP_MOUSE_INVERT_Y", "1")
+                .env("LARP_WHEEL_SCROLL_INVERT", "1")
+                .env("LARP_VEHICLE_AUTO_CENTER", "0")
+                .output().unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
+        let path = scratch(parent).join("controls.ini");
+        assert_eq!(mouse::controls_path(), path);
+        let mut s = State {
+            path: path.with_extension("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+        };
+        check(&mut s, &path);
+    }
+
+    #[test]
+    fn f10_controls_survive_a_key_rebind() {
+        use super::super::extra::{STARTS, selection, start};
+        let untouched = "; Caméra\r\nfocus = F\r\n";
+        let ini = format!("{untouched}profile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\nwheel_invert = off\r\nvehicle_auto_center = on\r\n");
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend(ini.encode_utf16().flat_map(u16::to_le_bytes));
+        with_controls(&bytes, |s, path| {
+            let sens = start("sensitivity").unwrap();
+            let before = selection(s, sens);
+            assert_eq!(before.custom, Some(1.48));
+            assert_eq!(STARTS[sens].values[before.index].0, "1.5");
+            assert!(!before.selected(before.index));
+            set_to(s, Item::Start(sens), before.index);
+            assert_eq!(mouse::look_sensitivity(), 1.5);
+            assert!(selection(s, sens).selected(before.index));
+            let one = STARTS[sens].values.iter().position(|&(v, _)| v == "1").unwrap();
+            set_to(s, Item::Start(sens), one);
+            assert_eq!(mouse::look_sensitivity(), 1.0);
+            assert!(selection(s, sens).selected(one));
+            // The first F10 save converts the UTF-16 fixture to UTF-8.
+            assert!(std::fs::read_to_string(path).unwrap().starts_with(untouched));
+            for key in ["invert_y", "wheel_invert", "vehicle_auto_center"] {
+                assert!(selection(s, start(key).unwrap()).selected(0), "{key} from controls.ini");
+            }
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "1"), ("wheel_invert", "1"), ("vehicle_auto_center", "auto")] {
+                let i = start(key).unwrap();
+                let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
+                set_to(s, Item::Start(i), choice);
+                assert!(selection(s, i).selected(choice), "{key}");
+            }
+            mouse::rebind_control("jump", b'Q').unwrap();
+            let after = std::fs::read_to_string(path).unwrap();
+            assert!(after.starts_with(untouched));
+            for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
+                assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
+            }
+        });
+    }
+
+    #[test]
+    fn f10_reads_effective_values_and_updates_the_first_key_after_a_bom() {
+        use super::super::extra::{STARTS, selection, start};
+        let ini = "\u{FEFF}sensitivity = 2\r\nprofile = custom\r\ninvert_y = 1\r\nINVERT_Y = 0\r\nwheel_invert = 0\r\nwheel_invert =\r\n";
+        with_controls(ini.as_bytes(), |s, path| {
+            for (key, value) in [("sensitivity", "2"), ("invert_y", "0"), ("wheel_invert", "0"), ("vehicle_auto_center", "0")] {
+                let i = start(key).unwrap();
+                let choice = STARTS[i].values.iter().position(|&(v, _)| v == value).unwrap();
+                assert!(selection(s, i).selected(choice), "{key}");
+            }
+            let i = start("sensitivity").unwrap();
+            let choice = STARTS[i].values.iter().position(|&(v, _)| v == "3").unwrap();
+            set_to(s, Item::Start(i), choice);
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert_eq!(saved.lines().next(), Some("\u{FEFF}sensitivity = 3.00"));
+            assert_eq!(saved.matches("sensitivity =").count(), 1);
+        });
+    }
+
+    #[test]
+    fn f10_can_override_all_four_environment_defaults() {
+        use super::super::extra::{STARTS, selection, start};
+        with_controls(b"profile = custom\r\njump = E\r\n", |s, path| {
+            for (key, initial, edit, saved) in [
+                ("sensitivity", "0.75", "2", "2.00"),
+                ("invert_y", "1", "0", "0"),
+                ("wheel_invert", "1", "0", "0"),
+                ("vehicle_auto_center", "0", "auto", "auto"),
+            ] {
+                let i = start(key).unwrap();
+                let values = STARTS[i].values;
+                let index = |value: &str| values.iter().position(|&(v, _)| v == value).unwrap();
+                assert_eq!(values_of(s, &Item::Start(i)), Some((values.len(), index(initial))), "{key}");
+                set_to(s, Item::Start(i), index(edit));
+                assert!(selection(s, i).selected(index(edit)), "{key}");
+                let text = std::fs::read_to_string(path).unwrap();
+                let line = format!("{key} = {saved}");
+                assert!(text.lines().any(|l| l == line), "{line} missing from {text}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
+        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
+            assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+            assert!(
+                LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
+                "{key} has no row"
+            );
+        }
+    }
+
+    #[test]
+    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
+        assert_eq!(section, Some(&["weather_fix"][..]));
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
+        // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
+        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
+            assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
+    }
+
     #[test]
     fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
@@ -1861,6 +2002,7 @@ mod tests {
             layout: ListLayout::new(&lines, 1, 0.0),
             chinese: false,
             title: "LARP SETTINGS".into(),
+            playtime: Some("Session 0:15   Total 2:30".into()),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines,

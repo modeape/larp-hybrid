@@ -986,6 +986,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use make::configure_preload_threads;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1003,6 +1004,12 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+/// When the title got its input, the hold above over
+/// (`make::input_given_at`); `None` before.
+pub fn input_given_at() -> Option<std::time::Instant> {
+    make::input_given_at()
 }
 
 /// Holds the calling title thread until every queued pipeline is made

@@ -1748,8 +1748,9 @@ impl Presenting {
         // Serialize Present against concurrent GRAPHICS queue submissions
         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
         // (`nvwgf2umx.dll` crash #4785 / #2568).
-        crate::host::presented(host.present_swap_chain(&self.swap_chain));
-        PRESENTED.fetch_add(1, Relaxed);
+        if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
+            PRESENTED.fetch_add(1, Relaxed);
+        }
     }
 
     /// The title's next frame is here: of what still waits, the generated

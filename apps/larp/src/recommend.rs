@@ -38,10 +38,18 @@ fn settings_file(exe: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
+fn cpu_line(name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    (!name.is_empty()).then(|| format!("cpu            {name}"))
+}
+
 pub fn run(exe: Option<&Path>, apply: bool, heap: Option<Option<u32>>) -> Result<()> {
     let hw = recommend::hardware();
     let proposal = recommend::propose(hw, heap);
     println!("this PC        {}", recommend::hardware_line(hw));
+    if let Some(line) = cpu_line(crate::header::cpu_name().as_deref()) {
+        println!("{line}");
+    }
     println!("class          {:?}, {:?}", proposal.family, proposal.tier);
     let settings = settings_file(exe);
     let changes = match &settings {
@@ -84,4 +92,20 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<Option<u32>>) -> Result
     let n = recommend::apply_to_files(&path, &changes).with_context(|| format!("writing {}", path.display()))?;
     println!("\n{n} written to {} and the menu's file beside it. A variable or launcher option that sets the same thing still goes first.", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpu_line;
+
+    #[test]
+    fn recommend_names_the_processor_when_available() {
+        let model = "Intel(R) Core(TM) Ultra 7 258V";
+        assert_eq!(
+            cpu_line(Some(model)).as_deref(),
+            Some("cpu            Intel(R) Core(TM) Ultra 7 258V")
+        );
+        assert_eq!(cpu_line(Some("   ")), None);
+        assert_eq!(cpu_line(None), None);
+    }
 }

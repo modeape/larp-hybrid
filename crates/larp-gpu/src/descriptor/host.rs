@@ -1198,6 +1198,18 @@ impl HostHeap {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
+    /// The shift in bytes currently recorded for host slot `slot` in this
+    /// heap's shift table (0 for non-raw views, out-of-range slots, or heaps
+    /// without a shift table; 0, 4, 8 or 12 for raw buffer views;
+    /// `SHIFT_STRUCTURE` for acceleration-structure views).
+    #[inline]
+    pub(crate) fn shift_of(&self, slot: u32) -> u32 {
+        self.shifts
+            .as_ref()
+            .and_then(|s| s.1.held.get(slot as usize))
+            .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Acquire)))
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
@@ -2674,7 +2686,7 @@ impl<B> Shifts<B> {
 /// By the slot's one maker at a time: the thread a staging slot is with, a
 /// list's own slot, the title's writer of a slot of its heap.
 pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
@@ -2685,7 +2697,7 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     if same {
         return;
     }
-    held.store(shift as u8, Relaxed);
+    held.store(u8::try_from(shift).unwrap_or(u8::MAX), Release);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
@@ -5739,11 +5751,38 @@ mod tests {
     /// slot mirrored, by each of its callers): no sampler is made there and
     /// the slot gets a null view, which the debug layer says nothing of.
     /// (A `CreateSampler` at a view slot ends this process on an RX 9070 XT,
-    /// debug layer on: the fault this guards against.) Run alone: the host is
-    /// made with the debug layer on.
+    /// debug layer on: the fault this guards against.) The host is made with
+    /// the debug layer on, in this test's own process.
     #[test]
-    #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools)"]
     fn a_sampler_record_in_a_heap_of_views_makes_no_sampler() {
+        // The last step has the layer remove this process's device on
+        // purpose, which every later hardware test of the binary then shares
+        // (0x887A0005), and turning the layer on also removes whatever device
+        // the process made first: it runs in a process of its own, as
+        // `the_host_takes_every_null_view_description` does (#3502).
+        const CHILD: &str = "LARP_TEST_SAMPLER_LAYER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "descriptor::host::tests::a_sampler_record_in_a_heap_of_views_makes_no_sampler",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("the test binary started again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
         // SAFETY: set before the host is made, on the one test thread that uses it.
         unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
         let host = host().expect("a D3D12 host");

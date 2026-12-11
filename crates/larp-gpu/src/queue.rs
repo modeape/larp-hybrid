@@ -434,6 +434,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 tracing::warn!(
                                     queue = format_args!("{q:#x}"),
                                     ?wait,
+                                    memory = ?wait.now(),
                                     "queues: a wait for a memory value was not met at a present; the queue runs on"
                                 );
                             }

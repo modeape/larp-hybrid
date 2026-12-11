@@ -256,6 +256,7 @@ pub(crate) struct Types {
     pub bind: Ty,
     pub cbuf_ret: Ty,
     pub res_ret: Ty,
+    pub res_ret_i32: Ty,
 }
 
 /// What a mesh shader declares beyond its thread-group size.
@@ -403,6 +404,7 @@ impl Shader {
         let bind = m.named_struct("dx.types.ResBind", vec![i32, i32, i32, i8]);
         let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32, i32, i32, i32]);
         let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32, f32, f32, f32, i32]);
+        let res_ret_i32 = m.named_struct("dx.types.ResRet.i32", vec![i32, i32, i32, i32, i32]);
         let main_ty = m.func_ty(void, vec![]);
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
@@ -419,6 +421,7 @@ impl Shader {
                 bind,
                 cbuf_ret,
                 res_ret,
+                res_ret_i32,
             },
             pixel,
             inputs: Vec::new(),
@@ -490,6 +493,47 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, true)
+    }
+
+    /// Calls `dx.op.rawBufferLoad.i32` (opcode 139) returning
+    /// `%dx.types.ResRet.i32`. When `proven_in_bounds` is true, the caller has
+    /// statically proved `byte_offset <= 0x7fff_ffc0`, so the Blackwell
+    /// `UMin(0x7fff_ffc0)` clamp is safely omitted.
+    pub fn raw_buffer_load_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) -> V {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let ret = self.t.res_ret_i32;
+        self.op_inner(
+            block,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, byte_offset, iu, m, a],
+            !proven_in_bounds,
+        )
+    }
+
+    fn op_inner(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+        clamp: bool,
+    ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
@@ -503,13 +547,17 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
+        // Only raw buffer opcodes (139/140, cap 0x7fff_ffc0) may omit the
+        // clamp when statically proven in bounds; typed ops (68/69, cap
+        // 0x07ff_ffff) and atomics (78/79) always stay clamped.
+        let clamp = clamp || !matches!(opcode, 139 | 140);
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
             // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            139 | 140 | 68 | 69 | 79 | 78 if clamp => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;

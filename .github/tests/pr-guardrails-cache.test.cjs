@@ -9,7 +9,7 @@ const script = execFileSync('ruby', ['-ryaml', '-e', `
 `, workflow], { encoding: 'utf8' });
 const runGuardrails = new Function('context', 'github', 'return (async () => {\n' + script + '\n})();');
 
-async function classify(files, changedFiles = files.length) {
+async function classify(files, changedFiles = files.length, baseRef = 'main') {
   const result = { added: [] };
   const context = {
     repo: { owner: 'owner', repo: 'repo' },
@@ -18,7 +18,7 @@ async function classify(files, changedFiles = files.length) {
       workflow_run: { pull_requests: [{ number: 1, base: { repo: { id: 2 } } }] },
     },
   };
-  const pr = { number: 1, base: { ref: 'main' }, changed_files: changedFiles };
+  const pr = { number: 1, base: { ref: baseRef }, changed_files: changedFiles };
   const pulls = { get: async () => ({ data: pr }), listFiles() {} };
   const issues = {
     listComments() {},
@@ -76,6 +76,25 @@ for (const [name, protectedPath, expectedGate] of [
 test('a file renamed out of linux keeps the linux-proton label', async () => {
   const { added } = await classify([{ filename: 'scripts/setup.sh', previous_filename: 'linux/setup.sh' }]);
   assert.ok(added.includes('linux-proton'));
+});
+
+for (const filename of ['linux/run.sh', 'flake.nix', 'flake.lock', 'devenv.nix', 'devenv.yaml', 'devenv.lock', '.envrc', 'docs/linux.md']) {
+  test(filename + ' gets the linux-proton label', async () => {
+    const { added } = await classify([{ filename }]);
+    assert.ok(added.includes('linux-proton'));
+  });
+}
+
+for (const filename of ['docs/linux.md.bak', 'docs/faq.md', 'tools/flake.nix', 'README.md']) {
+  test(filename + ' does not get the linux-proton label', async () => {
+    const { added } = await classify([{ filename }]);
+    assert.ok(!added.includes('linux-proton'));
+  });
+}
+
+test('the linux-proton label goes by path, not by base branch', async () => {
+  const { added } = await classify([{ filename: 'README.md' }], 1, 'linux-test');
+  assert.ok(!added.includes('linux-proton'));
 });
 
 test('an incomplete file list requires both admin reviews for unreported paths', async () => {

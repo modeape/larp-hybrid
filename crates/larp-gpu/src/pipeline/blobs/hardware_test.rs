@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3,
     IDXGIFactory4,
@@ -73,12 +73,12 @@ fn compute_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     code: &[u8],
-    store: &Store,
+    store: Option<&Store>,
     name: &str,
 ) -> (ID3D12PipelineState, Vec<bool>) {
     let attempts = RefCell::new(Vec::new());
     let pipeline = pipeline_in(
-        Some(store),
+        store,
         name,
         "compute",
         |cached| {
@@ -113,6 +113,7 @@ fn dispatch(
     root: &ID3D12RootSignature,
     pipeline: &ID3D12PipelineState,
     output: &ID3D12Resource,
+    input: Option<(&ID3D12DescriptorHeap, u32)>,
 ) -> [u32; WORDS] {
     let readback = buffer(
         device,
@@ -137,6 +138,11 @@ fn dispatch(
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         list.SetComputeRootSignature(root);
         list.SetComputeRootUnorderedAccessView(0, output.GetGPUVirtualAddress());
+        if let Some((heap, last_offset)) = input {
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRoot32BitConstant(2, last_offset, 0);
+        }
         list.Dispatch(1, 1, 1);
         list.ResourceBarrier(&[host::transition(
             output,
@@ -177,6 +183,117 @@ fn dispatch(
 }
 
 #[test]
+#[ignore = "requires a D3D12 host and mapped scratch buffers"]
+fn packed_scratch_words_read_through_the_raw_srv() {
+    let host = host::host().expect("a D3D12 host");
+    let device = &host.device;
+    // SAFETY: the host device is live, and the factory lookup uses its LUID.
+    let adapter = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
+        adapter.GetDesc1().unwrap()
+    };
+    let adapter_name = String::from_utf16_lossy(&adapter.Description);
+    eprintln!("D3D12 adapter: {}", adapter_name.trim_end_matches('\0'));
+    let scratch = host.new_list().unwrap();
+    let (first, _, _) = scratch.scratch_words(1).unwrap();
+    let (second, offset, packed) = scratch.scratch_words(1).unwrap();
+    assert_eq!(first.as_raw(), second.as_raw());
+    assert_eq!(offset, 4);
+    // SAFETY: the scratch list holds the buffer for the duration of the test.
+    let width = unsafe { first.GetDesc() }.Width;
+    scratch.scratch_words(((width - 12) / 4) as usize).unwrap();
+    let (last, offset, tail) = scratch.scratch_words(1).unwrap();
+    assert_eq!(first.as_raw(), last.as_raw());
+    assert_eq!(offset, width - 4);
+    // SAFETY: each pointer names a distinct mapped dword in the live list.
+    unsafe {
+        packed.write(0x7856_3412);
+        tail.write(0xfedc_ba98);
+    }
+    // SAFETY: an ordinary one-entry shader-visible heap and a live buffer.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .unwrap()
+    };
+    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                NumElements: (width / 4) as u32,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: heap is live and the CPU descriptor address is its only slot.
+    crate::byteviews::srv(device, &first, &view, 4, unsafe {
+        heap.GetCPUDescriptorHandleForHeapStart()
+    });
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    let table = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: &range,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let root = host::root_signature_from_params(
+        device,
+        &[
+            host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            table,
+            host::root_param_constants(0, 1),
+        ],
+    )
+    .unwrap();
+    let code = host::compile(
+        "ByteAddressBuffer input_data : register(t0);
+         RWByteAddressBuffer output_data : register(u0);
+         cbuffer Offsets : register(b0) { uint tail; }
+         [numthreads(64, 1, 1)]
+         void main(uint3 id : SV_DispatchThreadID) {
+             output_data.Store(4 * id.x, input_data.Load((id.x & 1) != 0 ? tail : 4));
+         }",
+        s!("main"),
+        s!("cs_5_1"),
+    )
+    .unwrap();
+    let (pipeline, _) = compute_pipeline(device, &root, &code, None, "packed-scratch");
+    let output = buffer(
+        device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    assert_eq!(
+        dispatch(
+            device,
+            &root,
+            &pipeline,
+            &output,
+            Some((&heap, offset as u32))
+        ),
+        std::array::from_fn(|i| if i % 2 == 0 { 0x7856_3412 } else { 0xfedc_ba98 }),
+    );
+}
+
+#[test]
 #[ignore = "requires a native Windows D3D12 hardware adapter with persistent identity"]
 fn native_windows_compute_blob_dispatch() {
     assert!(!host::on_wine(), "this test requires native Windows");
@@ -208,7 +325,11 @@ fn native_windows_compute_blob_dispatch() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+    let store = Store::new(
+        &dir,
+        Scope::NativeWindows(Some(identity)),
+        RETAINED_MB_DEFAULT << 20,
+    );
     let root = host::root_signature_from_params(
         &device,
         &[host::root_param_descriptor(
@@ -231,14 +352,14 @@ fn native_windows_compute_blob_dispatch() {
     let warm_output = output();
     let expected = std::array::from_fn(|i| 3 * i as u32 + 1);
 
-    let (cold, cold_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
+    let (cold, cold_attempts) = compute_pipeline(&device, &root, &code, Some(&store), &name);
     assert_eq!(
         cold_attempts,
         [false],
         "cold PSO creation attempts with a blob"
     );
     assert_eq!(
-        dispatch(&device, &root, &cold, &cold_output),
+        dispatch(&device, &root, &cold, &cold_output, None),
         expected,
         "cold readback"
     );
@@ -251,15 +372,19 @@ fn native_windows_compute_blob_dispatch() {
     );
     drop(store);
 
-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
-    let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
+    let store = Store::new(
+        &dir,
+        Scope::NativeWindows(Some(identity)),
+        RETAINED_MB_DEFAULT << 20,
+    );
+    let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, Some(&store), &name);
     assert_eq!(
         warm_attempts,
         [true],
         "warm PSO must succeed with its disk blob on the first attempt"
     );
     assert_eq!(
-        dispatch(&device, &root, &warm, &warm_output),
+        dispatch(&device, &root, &warm, &warm_output, None),
         expected,
         "warm readback"
     );

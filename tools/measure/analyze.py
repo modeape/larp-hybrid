@@ -92,6 +92,17 @@ DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff]")
+_CYRILLIC_WORD_RE = re.compile(r"[А-Яа-яЁё]{3,}")
+# larp-gpu names the adapter it made its device on: "... adapter adapter=AMD Radeon RX 7600 vendor=0x1002 ...".
+_ADAPTER_RE = re.compile(r"host device: selected high-performance adapter adapter=(.+?) vendor=0x")
+# larp-gpu's summary line for the card the host device ended up on, on every path (host.rs card_line):
+# "gpu            <name> (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA 591.44), ...", or
+# "..., driver version not given by the system, ...".
+_CARD_RE = re.compile(r"^gpu {12}(.+?) \(vendor 0x[0-9a-fA-F]+, device 0x[0-9a-fA-F]+\), (driver [^,]*)", re.MULTILINE)
+# host.rs say_card's None path: larp does not know its card, and says so instead of naming one.
+_CARD_UNKNOWN_RE = re.compile(r"^gpu {12}the adapter of the host device is not named by the system", re.MULTILINE)
+_CARD_DRIVER_RE = re.compile(r"^driver (\d+(?:\.\d+){3})(?: \(NVIDIA (\d+\.\d+)\))?$")
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
 _KNOWN_LINES = (
     "fps,",
@@ -133,7 +144,35 @@ def read_text(path: Path) -> str:
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        # cmd.exe redirects the log in the console code page, not UTF-8.
+        # cmd.exe redirects the log in the console code page, not UTF-8. The code page is unknown, and the
+        # candidates are not interchangeable: a wrong single-byte decode mojibakes the [советник] advisor tag
+        # (cp1251 text read as cp1252), making its quoted device-removed code read as a real removal. Order:
+        # the exact Russian tag in a cp1251 decode first (a DBCS decode could eat the "]" as a trail byte);
+        # then strict cp932/cp936/cp949, accepted only with at least two CJK characters, no private-use
+        # characters, and most of them not embedded in a Latin word (a Western accent paired with its next
+        # letter reads as a CJK character inside that word; first wins when several strictly decode, which
+        # no byte-only rule can always separate, and the ASCII log structure survives either way); then a
+        # cp1251 decode holding a Cyrillic word of 3+ letters (Western accents read as isolated single
+        # Cyrillic letters under cp1251, so they fall through); cp1252 last, as before.
+        cp1251 = data.decode("cp1251", errors="replace")
+        if "[советник]" in cp1251.lower():
+            return cp1251
+        for encoding in ("cp932", "cp936", "cp949"):
+            try:
+                decoded = data.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+            cjk_at = [match.start() for match in _CJK_RE.finditer(decoded)]
+            embedded = sum(
+                1 for at in cjk_at
+                if (at > 0 and decoded[at - 1].isascii() and decoded[at - 1].isalpha())
+                or (at + 1 < len(decoded) and decoded[at + 1].isascii() and decoded[at + 1].isalpha())
+            )
+            if (len(cjk_at) >= 2 and embedded * 2 < len(cjk_at)
+                    and not any("\ue000" <= ch <= "\uf8ff" for ch in decoded)):
+                return decoded
+        if _CYRILLIC_WORD_RE.search(cp1251):
+            return cp1251
         return data.decode("cp1252", errors="replace")
 
 
@@ -290,6 +329,32 @@ def host_info() -> dict:
     }
 
 
+def _card_driver(text: str) -> str | None:
+    """The driver version of larp's gpu line: NVIDIA's public number when it gives one, else DXGI's own; None when
+    the system gave none."""
+    m = _CARD_DRIVER_RE.match(text.strip())
+    return (m.group(2) or m.group(1)) if m else None
+
+
+def _with_log_adapter(host: dict, adapter: str | None, card: tuple[str | None, str | None] | None = None) -> dict:
+    """The GPU larp ran on, from its log, over what nvidia-smi names: nvidia-smi knows no AMD or Intel card,
+    and names its first GPU, which need not be larp's. larp's gpu line names the card and its driver on every
+    path, the default-adapter fallback included; without it (older logs), the adapter trace names the card and
+    nvidia-smi's driver version is kept only for that same GPU. The "adapter is not named" path is the sentinel
+    card (None, None) -- a truthy tuple, so it lands here and clears both fields instead of keeping nvidia-smi's."""
+    if card:
+        host = dict(host)
+        host["gpu"], host["driver"] = card
+        return host
+    if not adapter:
+        return host
+    host = dict(host)
+    if (host.get("gpu") or "").strip().lower() != adapter.lower():
+        host["driver"] = None
+    host["gpu"] = adapter
+    return host
+
+
 def load_summary(path: Path) -> tuple[dict | None, str | None]:
     if not path.is_file():
         return None, "summary_missing"
@@ -371,6 +436,99 @@ def parse_csv_text(text: str):
     return None, intervals, times
 
 
+# A physical line starting a new known log line (after ANSI has been stripped): a timestamped tracing line, a
+# gpu line, a PowerShell native-command decoration or error block, an advisor line, or a bare level word.
+_NEW_LOG_LINE_RE = re.compile(
+    r"(?:\d{4}-\d\d-\d\dT|\S+\.exe[ \t]+:[ \t]+|\+ (?:CategoryInfo|FullyQualifiedErrorId)|At line:"
+    r"|\[(?:advisor|asesor|советник)\]|\s*(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)|gpu {12})"
+)
+# Card/adapter structure a continuation chunk can carry, whatever its length.
+_CARD_CONTINUATION_MARKERS = (
+    ", driver", "driver ", "(vendor", "vendor 0x", "vendor=0x", ", device", "device 0x", "device=", "vram_mb=",
+)
+
+
+def _is_gpu_or_adapter_line(line: str) -> bool:
+    # The adapter phrase itself can be split by the wrap, before "adapter=" appears.
+    return (line.startswith("gpu            ") or "host device:" in line
+            or "selected high-performance adapter adapter=" in line)
+
+
+_GPU_WORD_ENDINGS = frozenset({
+    "adapter", "amd", "arc", "device", "driver", "geforce", "gpu", "gtx", "high-performance", "host", "intel",
+    "laptop", "nvidia", "performance", "radeon", "rx", "rtx", "selected", "ti", "vendor", "xt",
+})
+
+
+def _join_needs_space(previous: str, physical: str) -> bool:
+    """Whether a wrapped join lost the space between the chunks (a word wrap), versus a hard break inside a word.
+
+    Tee-Object's own break keeps every character, so a space adjacent to the break survives on one side and this
+    never fires for it. A word wrap consumes the breaking space: after ", driver" punctuation a space is owed,
+    a number followed by a word owed one, and a letter boundary owed one when the previous chunk ends a whole
+    word (a known ending, a contraction like "PC's", or a chunk shorter than the 79 floor that a full-width
+    break cannot produce). A break inside a word or number (letter+lowercase, digit+digit) gets none.
+    """
+    if not previous or not physical or previous[-1].isspace() or physical[0].isspace():
+        return False
+    before, after = previous[-1], physical[0]
+    if before in ",;:":
+        return after.isalnum()
+    if before.isdigit() and after.isalpha():
+        return True
+    if previous.endswith("'s") and after.isalnum():
+        return True
+    if after == "(" and before.isalnum():
+        match = re.search(r"[A-Za-z][A-Za-z-]*$", previous)
+        return bool(match and (match.group(0).lower() in _GPU_WORD_ENDINGS or len(previous) < 79))
+    if before.isalpha() and after.isalnum():
+        match = re.search(r"[A-Za-z][A-Za-z-]*$", previous)
+        if not match:
+            return False
+        return match.group(0).lower() in _GPU_WORD_ENDINGS or len(previous) < 79
+    return False
+
+
+def _gpu_or_adapter_complete(line: str) -> bool:
+    if line.startswith("gpu            "):
+        if _CARD_UNKNOWN_RE.search(line):
+            return True
+        match = _CARD_RE.search(line)
+        return bool(match and (
+            _card_driver(match.group(2)) is not None
+            or match.group(2).strip().startswith("driver version not given")
+        ))
+    return bool(_ADAPTER_RE.search(line))
+
+
+def _rejoin_wrapped_lines(text: str) -> list[str]:
+    """Undo Tee-Object's breaks in ANSI-stripped log text, for the gpu/adapter lines only.
+
+    PowerShell's `2>&1 | Tee-Object` breaks a line at the console width without adding anything, so a card or
+    adapter line wrapped at 120 or 80 columns splits the name from its vendor/driver and the single-line regexes
+    lose it. A chunk joins the previous gpu/adapter logical line when it does not start a new known log line
+    and any of: the previous physical line was 79+ visible characters (queue_timing's floor), the chunk carries
+    a card/adapter fragment (", driver", "vendor 0x", ...), or the logical line is not complete yet (a word
+    wrap can end a chunk short of 79 with neither). splitlines() also normalizes CR-only endings to LF, which
+    the multiline card regex needs. Joining is per logical line, before last-wins selection.
+    """
+    logical: list[str] = []
+    previous = ""
+    for physical in text.splitlines():
+        if (logical and physical.strip() and not _NEW_LOG_LINE_RE.match(physical)
+                and _is_gpu_or_adapter_line(logical[-1])
+                and (len(previous) >= 79
+                     or not _gpu_or_adapter_complete(logical[-1])
+                     or any(marker in physical for marker in _CARD_CONTINUATION_MARKERS))):
+            if _join_needs_space(previous, physical):
+                logical[-1] += " "
+            logical[-1] += physical
+        else:
+            logical.append(physical)
+        previous = physical
+    return logical
+
+
 def parse_log_text(text: str) -> dict:
     # The startup advisor prints a possible GPU error code in the user's language before the title runs.
     tag = r"\[(?:advisor|asesor|советник)\] "
@@ -399,7 +557,20 @@ def parse_log_text(text: str) -> dict:
             crash.append(str(exit_code))
         if exit_code in DEVICE_REMOVED_EXIT_CODES:
             device.append(str(exit_code))
+    plain_text = _ANSI_RE.sub("", text)
+    joined = "\n".join(_rejoin_wrapped_lines(plain_text))
+    adapters = _ADAPTER_RE.findall(joined)
+    card_matches = list(_CARD_RE.finditer(joined))
+    unknown_matches = list(_CARD_UNKNOWN_RE.finditer(joined))
+    card = None
+    if card_matches:
+        card = (card_matches[-1].group(1).strip(), _card_driver(card_matches[-1].group(2)))
+    if unknown_matches and (not card_matches or unknown_matches[-1].start() > card_matches[-1].start()):
+        # say_card's not-named path: an explicit "card unknown" sentinel, last gpu line wins as above.
+        card = (None, None)
     return {
+        "adapter": adapters[-1].strip() if adapters else None,
+        "card": card,
         "recognized": recognized,
         "crash": bool(crash),
         "crash_matched": crash,
@@ -684,7 +855,7 @@ def build_report(
         "status": status,
         "exit_code": EXIT_FOR_STATUS[status],
         "identity": identity,
-        "host": host_info(),
+        "host": _with_log_adapter(host_info(), log_signals.get("adapter"), log_signals.get("card")),
         "capture": {
             "valid": summary.get("valid") is True,
             "reason": _text_or_none(summary.get("reason")),

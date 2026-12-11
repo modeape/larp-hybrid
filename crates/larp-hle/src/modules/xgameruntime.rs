@@ -278,3 +278,21 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_advertised_interface_resolves_to_its_object() {
+        for &(provider, iid, object) in AREAS.iter().flat_map(|area| area.iter()) {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(
+                QueryApiImpl(&provider, &iid, &mut out),
+                S_OK,
+                "{provider} / {iid}"
+            );
+            assert_eq!(out, object as *const Object as *mut c_void);
+        }
+    }
+}

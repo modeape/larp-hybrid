@@ -963,8 +963,8 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
-                                rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, rq_ray);
+                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
+                                rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, rq_ray);
                                 uint rq1_passes = 0u;
                                 while (rq1.Proceed())
                                 {
@@ -1869,8 +1869,8 @@ void comp_main()
                         if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                         {
                             RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                            RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq2;
-                            rq2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                            RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
+                            rq2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
                             uint rq2_passes = 0u;
                             while (rq2.Proceed())
                             {
@@ -2264,8 +2264,8 @@ void comp_main()
                             if ((0.0f <= rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> rq3;
-                                rq3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, rq_ray);
+                                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
+                                rq3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
                                 uint rq3_passes = 0u;
                                 while (rq3.Proceed())
                                 {
@@ -3231,20 +3231,11 @@ void comp_main()
                         {
                             float _11119 = asfloat(_4829);
                             precise float _11120 = 2047.0f * _11119;
-                            uint _11129 = _11112 & 2147483647u;
-                            uint _11130 = _11129 - 939524096u;
-                            uint _11136 = ((_11130 + 4095u) + ((_11130 >> 13u) & 1u)) >> 13u;
-                            uint _11142 = _11129 >> 23u;
-                            uint _11143 = 126u - _11142;
-                            uint _11146 = (_11143 > 31u) ? 31u : _11143;
-                            uint _11151 = (_11142 == 0u) ? 0u : ((_11129 & 8388607u) | 8388608u);
-                            uint _11152 = _11151 >> _11146;
-                            uint _11153 = _11146 - 1u;
                             float _11185 = asfloat(_4832);
                             precise float _11186 = 2047.0f * _11185;
                             uint _11210 = (_134 << 1u) + _134;
                             uint _11222 = min(asuint(asfloat(table_lists.Load<uint>((min((((_87 + 288u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                            heap_RWBuffer_float4(_11222)[min(_11210, 134217727u)] = asfloat((((_4825 << 27u) | ((0u != _7312) ? 32768u : 0u)) | (uint((_11119 == 0.0f) ? 0.0f : _11120) << 16u)) | (32767u & ((_11111 & 4294901760u) | ((((_11129 > 2139095040u) ? (((_11129 >> 13u) & 1023u) | 32256u) : ((_11129 < 947912704u) ? (_11152 + (((_11151 >> _11153) & 1u) & (uint((_11151 & ((1u << _11153) - 1u)) != 0u) | (_11152 & 1u)))) : ((_11129 == 2139095040u) ? 31744u : ((_11136 >= 31744u) ? 31744u : _11136)))) | ((_11112 >> 16u) & 32768u)) & 65535u)))).xxxx;
+                            heap_RWBuffer_float4(_11222)[min(_11210, 134217727u)] = asfloat((((_4825 << 27u) | ((0u != _7312) ? 32768u : 0u)) | (uint((_11119 == 0.0f) ? 0.0f : _11120) << 16u)) | (32767u & ((_11111 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_11112)))) & 65535u)))).xxxx;
                             heap_RWBuffer_float4(_11222)[min((1u + _11210), 134217727u)] = asfloat(((130048u & (_4828 << 10u)) | (_4827 << 17u)) | (1023u & _4826)).xxxx;
                             heap_RWBuffer_float4(_11222)[min((2u + _11210), 134217727u)] = asfloat((((((0u != _9795) ? 268435456u : 0u) | ((0u != _4833) ? 1073741824u : 0u)) | ((0u != _11113) ? 2147483648u : 0u)) | uint((_11185 == 0.0f) ? 0.0f : _11186)) | (268433408u & (_4830 << 11u))).xxxx;
                             heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_87 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[_137] = asfloat(_4824).xxxx;

@@ -186,7 +186,7 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dir64_target, tls_callbacks_rva};
+    use super::*;
 
     #[test]
     fn dir64_target_rejects_page_offset_overflow() {
@@ -195,5 +195,126 @@ mod tests {
         assert_eq!(dir64_target(u32::MAX, 0x9800), None);
         assert_eq!(tls_callbacks_rva(u32::MAX - 23), None);
         assert_eq!(tls_callbacks_rva(0x2000), Some(0x2018));
+    }
+
+    const IMAGE_BASE: u64 = 0x140_000_000;
+    const SIZE_OF_IMAGE: u32 = 0x2000;
+
+    const LFANEW: usize = 0x80;
+    const FILE_HEADER: usize = LFANEW + layout::NT_SIGNATURE_SIZE;
+    const OPTIONAL_HEADER: usize = FILE_HEADER + layout::FILE_HEADER_SIZE;
+    const SECTION_HEADER: usize = OPTIONAL_HEADER + 240;
+    const SECTION_RAW: usize = 0x200;
+
+    /// File offsets of the fields the tests poke at.
+    const TLS_CALLBACKS_FIELD: usize = SECTION_RAW + layout::TLS64_ADDRESS_OF_CALLBACKS;
+    const RELOC_BLOCK: usize = SECTION_RAW + 0x200;
+
+    /// Minimal PE32+ with a live TLS callback pointer (directory at RVA 0x1000,
+    /// array at RVA 0x1100) and a single base relocation block at RVA 0x1200
+    /// holding `entries`.
+    fn build_pe(page_address: u32, entries: &[u16]) -> Vec<u8> {
+        let mut data = vec![0u8; SECTION_RAW + 0x400];
+        data[0] = b'M';
+        data[1] = b'Z';
+        data[layout::DOS_E_LFANEW..layout::DOS_E_LFANEW + 4]
+            .copy_from_slice(&(LFANEW as u32).to_le_bytes());
+
+        data[LFANEW..LFANEW + 4].copy_from_slice(b"PE\0\0");
+        data[FILE_HEADER..FILE_HEADER + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // Machine: AMD64
+        data[FILE_HEADER + 2..FILE_HEADER + 4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        data[FILE_HEADER + 16..FILE_HEADER + 18].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+
+        data[OPTIONAL_HEADER..OPTIONAL_HEADER + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // Magic: PE32+
+        data[OPTIONAL_HEADER + 20..OPTIONAL_HEADER + 24].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+        data[OPTIONAL_HEADER + 24..OPTIONAL_HEADER + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        data[OPTIONAL_HEADER + 32..OPTIONAL_HEADER + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        data[OPTIONAL_HEADER + 36..OPTIONAL_HEADER + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        data[OPTIONAL_HEADER + 56..OPTIONAL_HEADER + 60].copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
+        data[OPTIONAL_HEADER + 60..OPTIONAL_HEADER + 64].copy_from_slice(&(SECTION_RAW as u32).to_le_bytes()); // SizeOfHeaders
+        data[OPTIONAL_HEADER + 68..OPTIONAL_HEADER + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem: CUI
+        data[OPTIONAL_HEADER + 108..OPTIONAL_HEADER + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+        // Base relocation directory (index 5).
+        let baserecl = OPTIONAL_HEADER
+            + layout::OPT_DATA_DIRECTORY
+            + dir::BASERELOC * layout::DATA_DIRECTORY_SIZE;
+        data[baserecl..baserecl + 4].copy_from_slice(&0x1200u32.to_le_bytes());
+        data[baserecl + 4..baserecl + 8].copy_from_slice(&(8 + entries.len() as u32 * 2).to_le_bytes());
+        // TLS directory (index 9).
+        let tls_dir = OPTIONAL_HEADER + layout::OPT_DATA_DIRECTORY + 9 * layout::DATA_DIRECTORY_SIZE;
+        data[tls_dir..tls_dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[tls_dir + 4..tls_dir + 8].copy_from_slice(&0x28u32.to_le_bytes());
+
+        // One section covering RVA 0x1000..0x2000, raw data at 0x200.
+        data[SECTION_HEADER..SECTION_HEADER + 5].copy_from_slice(b".text");
+        data[SECTION_HEADER + 8..SECTION_HEADER + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        data[SECTION_HEADER + 12..SECTION_HEADER + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        data[SECTION_HEADER + 16..SECTION_HEADER + 20].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfRawData
+        data[SECTION_HEADER + 20..SECTION_HEADER + 24].copy_from_slice(&(SECTION_RAW as u32).to_le_bytes());
+
+        // TLS directory at file 0x200 with a live callback array at RVA 0x1100.
+        data[TLS_CALLBACKS_FIELD..TLS_CALLBACKS_FIELD + 8]
+            .copy_from_slice(&(IMAGE_BASE + 0x1100).to_le_bytes());
+        data[SECTION_RAW + 0x100..SECTION_RAW + 0x108]
+            .copy_from_slice(&(IMAGE_BASE + 0x1200).to_le_bytes());
+
+        // Relocation block: page RVA then the entries.
+        data[RELOC_BLOCK..RELOC_BLOCK + 4].copy_from_slice(&page_address.to_le_bytes());
+        data[RELOC_BLOCK + 4..RELOC_BLOCK + 6]
+            .copy_from_slice(&((8 + entries.len() * 2) as u16).to_le_bytes());
+        for (i, entry) in entries.iter().enumerate() {
+            let at = RELOC_BLOCK + 8 + i * 2;
+            data[at..at + 2].copy_from_slice(&entry.to_le_bytes());
+        }
+        data
+    }
+
+    /// A relocation page RVA near 4 GiB must not overflow when the entry offset
+    /// is added: the entry can never name a field in the image, so it is skipped.
+    #[test]
+    fn dir64_reloc_page_rva_overflow_is_skipped() {
+        const DIR64: u16 = 10;
+        let data = build_pe(0xFFFF_FFF0, &[DIR64 << 12 | 0xFF0]);
+
+        let prepared = prepare(&data).expect("overflowing relocation RVA must not abort prepare");
+
+        // The TLS callback pointer is still neutralised...
+        assert_eq!(
+            layout::read_u64(&prepared.bytes, TLS_CALLBACKS_FIELD),
+            Some(0)
+        );
+        // ...and the bogus entry is left exactly as it was.
+        assert_eq!(
+            layout::read_u16(&prepared.bytes, RELOC_BLOCK + 8),
+            Some(DIR64 << 12 | 0xFF0)
+        );
+    }
+
+    /// A valid page RVA still neutralises the TLS callback field, and only that
+    /// entry, so well-formed images are patched byte for byte as before.
+    #[test]
+    fn dir64_reloc_on_tls_callbacks_field_is_neutralised() {
+        const DIR64: u16 = 10;
+        // 0x1018 is the callback pointer field (TLS directory 0x1000 + 24);
+        // 0x1020 is some other field and must be left alone.
+        let data = build_pe(0x1000, &[DIR64 << 12 | 0x018, DIR64 << 12 | 0x020]);
+
+        let prepared = prepare(&data).expect("valid relocation RVA must prepare");
+
+        assert_eq!(
+            layout::read_u64(&prepared.bytes, TLS_CALLBACKS_FIELD),
+            Some(0)
+        );
+        assert_eq!(
+            layout::read_u16(&prepared.bytes, RELOC_BLOCK + 8),
+            Some(0),
+            "the DIR64 entry on the callback field must become IMAGE_REL_BASED_ABSOLUTE"
+        );
+        assert_eq!(
+            layout::read_u16(&prepared.bytes, RELOC_BLOCK + 10),
+            Some(DIR64 << 12 | 0x020),
+            "an unrelated DIR64 entry must be untouched"
+        );
     }
 }

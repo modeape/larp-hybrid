@@ -101,6 +101,31 @@ larp_after_thunk:
     leave = sym leave,
 );
 
+/// Makes the stub page executable, saying whether it could.
+#[cfg(not(test))]
+unsafe fn make_stub_executable(stub: usize, size: usize) -> bool {
+    let mut was = 0u32;
+    // SAFETY: a page of ours, just allocated.
+    unsafe { VirtualProtect(stub as *const _, size, PAGE_EXECUTE_READ, &mut was) != 0 }
+}
+
+// Tests ask this to fail the stub's protect, to check the error path.
+#[cfg(test)]
+thread_local! {
+    static FAIL_STUB_PROTECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// As above; on a thread that asked for it, fails without touching the page.
+#[cfg(test)]
+fn make_stub_executable(stub: usize, size: usize) -> bool {
+    if FAIL_STUB_PROTECT.with(|fail| fail.get()) {
+        return false;
+    }
+    let mut was = 0u32;
+    // SAFETY: a page of ours, just allocated.
+    unsafe { VirtualProtect(stub as *const _, size, PAGE_EXECUTE_READ, &mut was) != 0 }
+}
+
 /// Makes the call at `target` (the bytes `old`, `E8 rel32`) run `after`
 /// when the function it names has returned, with the rcx that function
 /// was called with and `cookie`.
@@ -132,9 +157,84 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
             return Err(DetourError::NoRoom(target));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
-        let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        // The stub is published to the call site next: an executable page it
+        // must be, or the first call through it faults.
+        if !make_stub_executable(stub, STUB) {
+            return Err(DetourError::Protect(stub));
+        }
         FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
         call_site(target, old, stub)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+
+    /// The stub the call site is patched to reach: `mov r11, site; mov rax,
+    /// thunk; jmp rax`, 24 bytes.
+    fn read_stub(stub: usize) -> [u8; 24] {
+        // SAFETY: our own allocation, still mapped.
+        unsafe { std::slice::from_raw_parts(stub as *const u8, 24) }.try_into().expect("24 bytes")
+    }
+
+    fn after(_first: usize, _cookie: usize) {}
+
+    #[test]
+    fn call_after_patches_call_site_to_stub() {
+        // SAFETY: a page of ours, written and made executable, holding a call
+        // and a ret; `call_after` patches it as its contract requires.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let rel = 0x10i32;
+            let mut old = [0xE8u8; 5];
+            old[1..].copy_from_slice(&rel.to_le_bytes());
+            std::ptr::copy_nonoverlapping(old.as_ptr(), page as *mut u8, 5);
+            *(page as *mut u8).add(5) = 0xC3;
+            let mut was = 0u32;
+            assert_ne!(VirtualProtect(page as *const _, 0x1000, PAGE_EXECUTE_READ, &mut was), 0);
+
+            call_after(page, &old, after, 0).expect("a healthy page must protect");
+            let bytes = std::slice::from_raw_parts(page as *const u8, 5);
+            assert_eq!(bytes[0], 0xE8, "the call site is still a call");
+            let stub = (page + 5).wrapping_add_signed(i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as isize);
+            let code = read_stub(stub);
+            assert_eq!(&code[..2], &[0x49, 0xBB]);
+            assert_eq!(&code[10..12], &[0x48, 0xB8]);
+            assert_eq!(&code[20..22], &[0xFF, 0xE0]);
+            assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn call_after_returns_protect_and_leaves_call_site_unchanged() {
+        // SAFETY: as above; the stub's protect is made to fail on this thread.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let rel = 0x10i32;
+            let mut old = [0xE8u8; 5];
+            old[1..].copy_from_slice(&rel.to_le_bytes());
+            std::ptr::copy_nonoverlapping(old.as_ptr(), page as *mut u8, 5);
+            *(page as *mut u8).add(5) = 0xC3;
+            let mut was = 0u32;
+            assert_ne!(VirtualProtect(page as *const _, 0x1000, PAGE_EXECUTE_READ, &mut was), 0);
+
+            FAIL_STUB_PROTECT.with(|fail| fail.set(true));
+            let result = std::panic::catch_unwind(|| call_after(page, &old, after, 0));
+            FAIL_STUB_PROTECT.with(|fail| fail.set(false));
+            let err: DetourError = result
+                .expect("the failed protect must be returned, not panicked on")
+                .expect_err("a failed stub protect is an error");
+            assert!(matches!(err, DetourError::Protect(_)), "unexpected error: {err:?}");
+            assert_eq!(
+                std::slice::from_raw_parts(page as *const u8, 5),
+                &old,
+                "the call site must be as it was"
+            );
+            assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+        }
     }
 }

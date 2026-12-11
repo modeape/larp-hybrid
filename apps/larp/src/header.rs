@@ -237,7 +237,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// The processor's name as it gives it (CPUID's brand string).
 #[cfg(target_arch = "x86_64")]
-fn cpu_name() -> Option<String> {
+pub(super) fn cpu_name() -> Option<String> {
     use std::arch::x86_64::__cpuid;
     if __cpuid(0x8000_0000).eax < 0x8000_0004 {
         return None;
@@ -256,7 +256,7 @@ fn cpu_name() -> Option<String> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn cpu_name() -> Option<String> {
+pub(super) fn cpu_name() -> Option<String> {
     None
 }
 

@@ -991,4 +991,60 @@ mod tests {
         assert_eq!(socket_addr(v4.as_ptr(), -1), None);
         assert_eq!(raw_ip(v4.as_ptr().cast(), -1, i32::from(AF_INET)), None);
     }
+
+    /// `WSAConnectByNameA`/`W` return `BOOL`, so a blocked connect must be
+    /// `FALSE` (0), not `SOCKET_ERROR`: -1 is nonzero, hence `TRUE` to a
+    /// caller doing `if (!WSAConnectByNameA(...))`. The diagnostic error
+    /// `reachable_name` sets is asserted too, so the failure stays legible.
+    #[test]
+    fn connect_by_name_blocked_returns_false() {
+        let node = b"example.invalid\0";
+        assert_eq!(
+            WSAConnectByNameA(
+                INVALID_SOCKET,
+                node.as_ptr().cast(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!(last_error(), WSAHOST_NOT_FOUND);
+        let node: Vec<u16> = "example.invalid\0".encode_utf16().collect();
+        assert_eq!(
+            WSAConnectByNameW(
+                INVALID_SOCKET,
+                node.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!(last_error(), WSAHOST_NOT_FOUND);
+    }
+
+    /// The host's `WSAGetLastError`, as the title reads it.
+    fn last_error() -> i32 {
+        host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32)()
+    }
+
+    /// The allow decision is untouched (loopback names and a missing name
+    /// stay on the host path, a non-loopback name is blocked).
+    #[test]
+    fn reachable_name_allows_loopback_and_blocks_others() {
+        assert!(reachable_name(Some("127.0.0.1".into())));
+        assert!(reachable_name(Some("localhost".into())));
+        assert!(reachable_name(None));
+        assert!(!reachable_name(Some("example.invalid".into())));
+        assert!(!reachable_name(Some("8.8.8.8".into())));
+    }
 }

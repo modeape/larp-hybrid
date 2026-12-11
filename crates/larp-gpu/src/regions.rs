@@ -336,6 +336,16 @@ impl OwnedIndex {
         self.table.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(any(feature = "diagnostics", test))]
+    fn guard_cpu_read(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).next().is_some() {
+            return None;
+        }
+        Some(owned)
+    }
+
     #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
@@ -884,6 +894,12 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 #[inline]
 pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     OWNED.touches_taken(at, len)
+}
+
+/// Holds off ownership changes during a diagnostic preview of CPU bytes.
+#[cfg(any(feature = "diagnostics", test))]
+pub(crate) fn guard_cpu_read(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_cpu_read(at, len)
 }
 
 /// Whether all of `[at, at + len)` lies in one taken buffer.
@@ -2119,6 +2135,12 @@ mod tests {
             reference.insert(0x5000, (0x8000, Owner::Pool));
         }
         check_all(&idx, &reference);
+        assert!(idx.guard_cpu_read(0x4ff1, 16).is_none());
+        assert!(idx.guard_cpu_read(usize::MAX - 8, 16).is_none());
+        let adjacent = idx.guard_cpu_read(0x4ff0, 16).unwrap();
+        assert!(idx.table.try_write().is_err());
+        drop(adjacent);
+        assert!(idx.table.try_write().is_ok());
 
         // 3. Single taken buffer adjacent to nothing [0x2000, 0x3000) — gap [0x3000, 0x5000) stays lock-free.
         {

@@ -45,6 +45,58 @@ class FrameTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             frame_report.summarize([])
 
+    def test_interval_changes_are_separate_from_interval_percentiles(self):
+        marker = ("2026-01-01T00:00:00Z times between presents over 60 frames: "
+                  "median 20, 95th percentile 30, longest 30")
+        change = "; change from one to the next: median 0 ms, 95th percentile {}, largest 20"
+        fps = "50 fps, 20 ms/frame, 8 draws/frame; dropped per frame: 0"
+        rows = list(frame_report.windows([
+            marker + change.format(0), fps, marker + change.format(20), fps, marker, fps,
+        ]))
+        self.assertEqual([r["p95"] for r in rows], [30, 30, 30])
+        self.assertEqual([r["interval_change_p95_ms"] for r in rows], [0, 20, None])
+        result = frame_report.summarize(rows)
+        self.assertEqual(result["median_window_interval_change_p95_ms"], 10)
+        self.assertEqual(result["coverage"]["interval_change_p95_ms"], 2)
+        self.assertIsNone(frame_report.summarize(rows[-1:])["median_window_interval_change_p95_ms"])
+        incomplete = marker.replace("95th percentile 30, ", "") + change.format(20)
+        self.assertEqual(list(frame_report.windows([incomplete, fps])), [])
+
+    def test_w6_wrapped_window_marker_is_rejoined(self):
+        # Tee-Object wraps a logical line at the console width; the same preprocessing must also cover the
+        # fps, card-time and card-memory lines that follow a marker (all are one logical line each).
+        import textwrap
+
+        marker = ("2026-01-01T00:00:00Z times between presents over 60 frames: "
+                  "median 20, 95th percentile 30, longest 30"
+                  "; change from one to the next: median 0 ms, 95th percentile 2, largest 20")
+        fps = "50 fps, 20 ms/frame, 8 draws/frame; dropped per frame: 0"
+        card = "card's time by what ran, per frame over 60 frames: graphics queue 23 ms"
+        memory = ("card memory, the system's count: the card's own in use 4096 MB of a budget of 8192 MB, "
+                  "the PC's shared with the card in use 512 MB of 16384 MB")
+
+        def hard(line, width):
+            return [line[i:i + width] for i in range(0, len(line), width)]
+
+        def words(line, width):
+            return textwrap.wrap(line, width=width, break_long_words=True, break_on_hyphens=False)
+
+        for width in (120, 80):
+            for wrap in (hard, words):
+                with self.subTest(width=width, wrap=wrap.__name__):
+                    rows = list(frame_report.windows(wrap(marker, width) + [fps]))
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["interval_change_p95_ms"], 2.0)
+                    self.assertEqual(rows[0]["p95"], 30)
+        rows = list(frame_report.windows(hard(marker, 80) + [fps] + hard(card, 80) + hard(memory, 80)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["interval_change_p95_ms"], 2.0)
+        self.assertEqual(rows[0]["gpu"], 23)
+        self.assertEqual(rows[0]["vram_used_mb"], 4096)
+        self.assertEqual(rows[0]["vram_budget_mb"], 8192)
+        self.assertEqual(rows[0]["shared_used_mb"], 512)
+        self.assertEqual(rows[0]["shared_budget_mb"], 16384)
+
     def test_offsets_midnight_fraction_and_exclusive_end(self):
         lines = []
         for stamp in [

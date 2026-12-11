@@ -67,7 +67,7 @@ struct DispatchUpscale {
     command_list: *mut c_void,
     /// Colour, depth, motion vectors, exposure, reactive, transparency and
     /// composition, output.
-    resources: [ffx::Resource; 7],
+    resources: [ffx::Resource; RESOURCE_COUNT],
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     render: [u32; 2],
@@ -92,10 +92,24 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
+const RESOURCE_COUNT: usize = 7;
 const OUTPUT: usize = 6;
-/// The inputs the dispatch cannot do without: colour, depth, motion
-/// vectors.
-const REQUIRED: [usize; 3] = [0, 1, 2];
+/// Colour, depth, motion vectors and output must all have host resources.
+const REQUIRED: [usize; 4] = [0, 1, 2, OUTPUT];
+
+fn missing_slots<'a, T>(
+    host: &[Option<T>; RESOURCE_COUNT],
+    slots: &'a mut [usize; REQUIRED.len()],
+) -> &'a [usize] {
+    let mut count = 0;
+    for i in REQUIRED {
+        if host[i].is_none() {
+            slots[count] = i;
+            count += 1;
+        }
+    }
+    &slots[..count]
+}
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
@@ -414,21 +428,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
+        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
+        let mut count = 0;
+        for (i, &resource) in named.iter().enumerate() {
+            if !resource.is_null()
+                && crate::resource::host_side(resource).is_some()
+                && title.resources[i].state & needs(i) == 0
+            {
+                transitions[count] = (i, legacy_state(title.resources[i].state), legacy_state(needs(i)));
+                count += 1;
+            }
+        }
+        let moved = &transitions[..count];
+        for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let host = std::array::from_fn(|i| match i {
+            OUTPUT => crate::dlss::output_resource(list, named[i]),
+            _ => crate::dlss::input_resource(list, named[i]),
+        });
+        let mut slots = [0; REQUIRED.len()];
+        let missing = missing_slots(&host, &mut slots);
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
@@ -465,7 +485,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
+        for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };
@@ -527,7 +547,17 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
+    use super::{missing_slots, parse_pre_exposure, parse_without_auto_exposure, REQUIRED, RESOURCE_COUNT};
+
+    #[test]
+    fn missing_slots_report_only_absent_required_resources_in_dispatch_order() {
+        let mut slots = [0; REQUIRED.len()];
+        for mask in 0u8..128 {
+            let host: [_; RESOURCE_COUNT] = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(()));
+            let expected: Vec<_> = [0, 1, 2, 6].into_iter().filter(|&i| host[i].is_none()).collect();
+            assert_eq!(missing_slots(&host, &mut slots), expected, "presence mask {mask:#09b}");
+        }
+    }
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {

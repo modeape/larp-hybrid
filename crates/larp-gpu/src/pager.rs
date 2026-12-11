@@ -1512,6 +1512,130 @@ fn title_use() -> (u64, u64) {
     }
 }
 
+/// The shortest time between two INFO lines of content given up.
+/// The shortest time between two lines of content given up once the session's
+/// first has gone out at INFO.
+const GIVEN_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Content given up since the last line about it, so a pool losing pages shows
+/// in the log of every build (the frame line below is DEBUG only, and its own
+/// window counters are compiled out of a release build) without a line each
+/// second.
+///
+/// The first line of a session is INFO and the rest DEBUG, because giving
+/// pages back is **routine**: [`crate::streamed::placed`] discards the
+/// texture pages of every chunk it places, so a healthy pool feeding a moving
+/// camera does this constantly. Said at INFO every minute it would bury the
+/// file it is meant to help read, and it would stop meaning "something went
+/// missing". One INFO line states the fact once; the rate is what the log is
+/// for, and `LARP_LOG` can turn the rest on.
+struct GivenUp {
+    /// When the last line was said; `None` before the first.
+    said: Option<std::time::Instant>,
+    /// [`crate::mips::given_up_bytes`] as of the last report.
+    seen: u64,
+    /// Bytes given up since the last line: added to at each report, said
+    /// (and reset) when the line goes out.
+    pending: u64,
+}
+
+impl GivenUp {
+    const fn new() -> Self {
+        Self { said: None, seen: 0, pending: 0 }
+    }
+
+    /// Adds one report's total and returns the bytes to say now with the
+    /// time since the last line (`None` for the first) and whether this is
+    /// the session's first line, at most once a [`GIVEN_UP_EVERY`]; the bytes
+    /// start again from zero once said.
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        total: u64,
+    ) -> Option<(u64, Option<std::time::Duration>, bool)> {
+        // Saturating: the total counts from the start, so this cannot go
+        // back, but a garbage figure must not panic a debug build.
+        self.pending = self.pending.saturating_add(total.saturating_sub(self.seen));
+        // Monotonic even if two reports arrive out of order: a caller samples
+        // the total before taking the lock, so an older sample can reach
+        // `note` after a newer one. Setting `seen` backwards would make the
+        // next report count the same bytes again (a double count in a line
+        // meant to be conservative). The total only ever rises, so the larger
+        // sample is always the newer one.
+        self.seen = self.seen.max(total);
+        if self.pending == 0 {
+            return None;
+        }
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        let first = self.said.is_none();
+        if since.is_some_and(|d| d < GIVEN_UP_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some((std::mem::take(&mut self.pending), since, first))
+    }
+}
+
+static GIVEN_UP: Mutex<GivenUp> = Mutex::new(GivenUp::new());
+
+/// Takes this report's [`crate::mips::given_up_bytes`] and returns the bytes
+/// given up to say now, or `None` if no line is due.
+///
+/// The lock is taken on every report, with no atomics in front of it. A
+/// fast path that skipped the lock when "nothing moved and nothing is held"
+/// cannot be made correct with two relaxed counters: a report can read
+/// `held = false` before another thread's report sets `held = true` and
+/// advances `seen`, then read that new `seen`, and skip the lock while bytes
+/// are held for a line. If the total never rose again those bytes would
+/// never be said. One counter would have to carry both facts, i.e. be the
+/// same lock under another name.
+///
+/// What the unlock costs is nothing worth the care: [`line`] runs off the
+/// meter's frame, so this is a few times a second on the presenter's own
+/// thread, and `note` returns before doing any work when there is nothing to
+/// say.
+///
+/// The window figure has to be a difference taken here. `mips` counts the
+/// total since the start in every build ([`crate::mips::given_up_bytes`]),
+/// but the per-window counters for the same quantity beside it
+/// (`DISCARDED_BYTES`, `RESET_BYTES`) are compiled out of a release build
+/// (`crate::mips::add`), and the one line that prints them is DEBUG.
+fn given_up_since(
+    now: std::time::Instant,
+) -> Option<(u64, Option<std::time::Duration>, bool)> {
+    let total = crate::mips::given_up_bytes();
+    let mut g = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    // `note` keeps `seen` monotonic itself, so a sample taken before another
+    // caller's is harmless: it adds nothing and says nothing.
+    g.note(now, total)
+}
+
+/// The line of `bytes` of loaded textures' pages given up `since` the last
+/// line (`None`: since the process started).
+///
+/// It does not say whether anything was also refused for the budget: that
+/// has a line of its own (#631), and guessing here could contradict it.
+/// What it does say is where the bytes went, because that is the part a
+/// reader of the log would otherwise have to infer from silence.
+///
+/// The first line counts from process start, not from the layer's start:
+/// [`crate::mips::given_up_bytes`] is a plain atomic that begins at zero, and
+/// nothing seeds it, so the only interval the first figure can honestly be is
+/// the whole process's.
+fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let since = since.map_or_else(
+        || "since the process started".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: {:.1} MB of loaded textures' pages given up to the system {since}; those bytes are still \
+         committed and their textures are on the card, so a texture read again from there is fetched from storage \
+         rather than found in the PC's memory",
+        mb(bytes)
+    )
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
@@ -1542,6 +1666,20 @@ pub(crate) fn line(frames: f64) {
         tracing::info!("{}", refusals_line(r, since, used, budget, words));
         if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
             tracing::warn!("{}", starved_line(r, since, budget));
+        }
+    }
+    // Content the pool gave back to the system while refusing nothing: the
+    // case the refusal line above (#631) cannot cover, and the common one once
+    // the pool rests at its budget rather than above it. Above the DEBUG return
+    // below, so it can be said in every build - at INFO once a session, since
+    // `crate::streamed::placed` gives pages up routinely and a repeating INFO
+    // line would both bury the log and stop meaning anything; every later
+    // line is DEBUG.
+    if let Some((bytes, since, first)) = given_up_since(std::time::Instant::now()) {
+        if first {
+            tracing::info!("{}", given_up_line(bytes, since));
+        } else {
+            tracing::debug!("{}", given_up_line(bytes, since));
         }
     }
     // The registry walk and allocator lock below are only for the debug
@@ -2271,5 +2409,115 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before, "test must not trigger any allocator breaches");
+    }
+
+    #[test]
+    fn content_given_up_while_nothing_is_refused_says_a_line_at_most_once_a_minute() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        // Nothing given up since the start: no line, however many reports.
+        assert_eq!(g.note(t0, 0), None);
+        assert_eq!(g.note(t0 + Duration::from_secs(3), 0), None);
+        // The first bytes given up say a line at once, the whole window, and
+        // are marked as the session's first so the caller can say it at INFO.
+        assert_eq!(
+            g.note(t0 + Duration::from_secs(10), 8 * MIB),
+            Some((8 * MIB, None, true))
+        );
+        // Then the throttle holds, but the bytes are kept, not dropped.
+        assert_eq!(g.note(t0 + Duration::from_secs(30), 12 * MIB), None);
+        // A report one millisecond early is still too early.
+        assert_eq!(
+            g.note(
+                t0 + GIVEN_UP_EVERY + Duration::from_secs(10) - Duration::from_millis(1),
+                20 * MIB
+            ),
+            None
+        );
+        // At the minute the window's bytes go out together. (The gap is
+        // from when the last line was said, at t0 + 10 s.) This one is not
+        // the session's first, so it is for DEBUG.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY + Duration::from_secs(10), 20 * MIB),
+            Some((12 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        // A report where the total did not move says nothing, even once the
+        // throttle has expired.
+        assert_eq!(g.note(t0 + Duration::from_secs(150), 20 * MIB), None);
+        // The next window counts from where the last line left the total,
+        // and says how long it has been since that line.
+        assert_eq!(
+            g.note(t0 + Duration::from_secs(200), 28 * MIB),
+            Some((8 * MIB, Some(Duration::from_secs(130)), false))
+        );
+    }
+
+    #[test]
+    fn a_line_about_given_up_content_says_the_window_and_its_limit() {
+        let first = given_up_line(3 << 20, None);
+        assert!(first.contains("3.0 MB"), "{first}");
+        // The counter is process-wide and starts at zero, so the first line
+        // must not claim to cover only the layer's own lifetime.
+        assert!(first.contains("since the process started"), "{first}");
+        assert!(!first.contains("since the layer started"), "{first}");
+        // It must not claim anything about refusals: that is #631's line.
+        assert!(!first.contains("nothing refused"), "{first}");
+        assert!(first.contains("committed"), "{first}");
+        let later = given_up_line((3 << 20) + (1 << 19), Some(GIVEN_UP_EVERY));
+        assert!(later.contains("3.5 MB"), "{later}");
+        assert!(later.contains("in the last 60 s"), "{later}");
+    }
+
+    #[test]
+    fn a_report_whose_total_has_not_moved_still_says_the_bytes_it_holds() {
+        // The bug this guards, in both the shapes it had: a report that
+        // only asked whether the total moved would skip the lock, and bytes
+        // held back by the throttle would wait for the next page given up -
+        // which on a pool that has gone quiet may never come. Reading the
+        // "held" flag beside the total as two relaxed atomics let a report
+        // read a stale "not held" against a fresh total and skip the lock
+        // with bytes held, so the lock is now taken on every report.
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        // Nothing given up yet: the lock changes nothing.
+        assert_eq!(g.note(t0, 0), None);
+        // The first bytes go out at once, so the window opens.
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        // More bytes inside the throttle are held, not said.
+        assert_eq!(g.note(t0 + Duration::from_secs(5), 20 * MIB), None);
+        // The total then does not move at all. A report whose fast path
+        // asked "did it move, and is anything held?" could answer "no" with
+        // a stale flag and never take the lock again; taking it, the held
+        // bytes go out as soon as the throttle allows, with no further page
+        // given up needed.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 20 * MIB),
+            Some((10 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        // And with them said, further reports with nothing new are quiet.
+        assert_eq!(g.note(t0 + Duration::from_secs(200), 20 * MIB), None);
+    }
+
+    #[test]
+    fn an_older_report_arriving_late_does_not_count_its_bytes_twice() {
+        // The total is sampled before the lock, so with more than one caller
+        // an older sample can reach `note` after a newer one. `seen` must then
+        // stay at the larger figure, or the next report sees a fall, adds the
+        // difference again, and the line overstates what was given up.
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        // A stale sample of 8 MiB arrives after the 10 MiB one. Nothing new was
+        // given up, so it must neither say a line nor move `seen` back.
+        assert_eq!(g.note(t0 + Duration::from_secs(1), 8 * MIB), None);
+        assert_eq!(g.seen, 10 * MIB);
+        // The next genuine rise counts only the bytes beyond 10 MiB.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 12 * MIB),
+            Some((2 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
     }
 }

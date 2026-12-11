@@ -318,3 +318,17 @@ fn masks_the_observed_word_only() {
     };
     assert!(zero_reference.holds_for(u64::MAX));
 }
+
+#[test]
+fn now_reports_the_current_value() {
+    use super::ValueWait;
+
+    let word = 0x0000_0002_ABCD_0001_u64;
+    let wait = ValueWait {
+        address: std::ptr::from_ref(&word) as u64,
+        comparison: 7,
+        reference: word,
+        mask: None,
+    };
+    assert_eq!(wait.now(), Some(word));
+}

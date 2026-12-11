@@ -56,6 +56,14 @@ pub fn with_file_name(full: &[u16], name: &str) -> Vec<u16> {
     out
 }
 
+/// Byte `(length, maximum_length)` for a NUL-terminated `UNICODE_STRING`
+/// holding `units` UTF-16 code units, or `None` if it exceeds `u16::MAX`.
+fn unicode_string_lengths(units: usize) -> Option<(u16, u16)> {
+    let length = u16::try_from(units.checked_mul(2)?).ok()?;
+    let maximum_length = length.checked_add(2)?;
+    Some((length, maximum_length))
+}
+
 #[cfg(windows)]
 use imp::rename_main_module;
 
@@ -113,7 +121,7 @@ mod imp {
     /// `UNICODE_STRING`.
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct UnicodeString {
+    pub(super) struct UnicodeString {
         length: u16,
         maximum_length: u16,
         buffer: *mut u16,
@@ -200,16 +208,15 @@ mod imp {
         None
     }
 
-    fn leaked(text: Vec<u16>) -> UnicodeString {
-        let length = (text.len() * 2) as u16;
-        let mut text = text;
+    pub(super) fn leaked(mut text: Vec<u16>) -> Option<UnicodeString> {
+        let (length, maximum_length) = super::unicode_string_lengths(text.len())?;
         text.push(0);
         let buffer = Box::leak(text.into_boxed_slice()).as_mut_ptr();
-        UnicodeString {
+        Some(UnicodeString {
             length,
-            maximum_length: length + 2,
+            maximum_length,
             buffer,
-        }
+        })
     }
 
     /// The main module under another file name, until this is dropped.
@@ -237,8 +244,14 @@ mod imp {
             } else {
                 std::slice::from_raw_parts(full.buffer, usize::from(full.length / 2))
             };
-            full_at.write(leaked(super::with_file_name(old, name)));
-            base_at.write(leaked(name.encode_utf16().collect()));
+            let new_full = super::with_file_name(old, name);
+            let new_base: Vec<u16> = name.encode_utf16().collect();
+            super::unicode_string_lengths(new_full.len())?;
+            super::unicode_string_lengths(new_base.len())?;
+            let new_full = leaked(new_full)?;
+            let new_base = leaked(new_base)?;
+            full_at.write(new_full);
+            base_at.write(new_base);
             Some(Renamed { entry, full, base })
         }
     }
@@ -317,5 +330,22 @@ mod tests {
             assert!(masked.contains("larp-host-test.exe"), "{masked}");
         }
         assert_eq!(module_file_name(), before);
+    }
+
+    #[test]
+    fn unicode_string_lengths_rejects_u16_overflow() {
+        assert_eq!(unicode_string_lengths(0), Some((0, 2)));
+        assert_eq!(unicode_string_lengths(8), Some((16, 18)));
+        assert_eq!(unicode_string_lengths(32_766), Some((65_532, 65_534)));
+        assert_eq!(unicode_string_lengths(32_767), None);
+        assert_eq!(unicode_string_lengths(32_768), None);
+        assert_eq!(unicode_string_lengths(usize::MAX), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn leaked_rejects_oversized_utf16_without_overflow() {
+        assert!(imp::leaked(vec![b'a' as u16; 32_767]).is_none());
+        assert!(imp::leaked(vec![b'a' as u16; 32_768]).is_none());
     }
 }

@@ -1824,9 +1824,9 @@ void comp_main()
                 float rq_t = 0.0f;
                 if ((0.0f < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                 {
-                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                    rq.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xC0u, rq_ray);
+                    rq.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xC0u, rq_ray);
                     while (rq.Proceed())
                     {
                     }
@@ -1852,22 +1852,13 @@ void comp_main()
             _5034 = _6464;
         }
         uint _5043 = asuint(mad(asfloat((0.5f > asfloat(_5033)) ? 3212836864u : 1065353216u), _611, 0.0f));
-        uint _5046 = _5043 & 2147483647u;
-        uint _5047 = _5046 - 939524096u;
-        uint _5053 = ((_5047 + 4095u) + ((_5047 >> 13u) & 1u)) >> 13u;
-        uint _5059 = _5046 >> 23u;
-        uint _5060 = 126u - _5059;
-        uint _5063 = (_5060 > 31u) ? 31u : _5060;
-        uint _5069 = (_5059 == 0u) ? 0u : ((_5046 & 8388607u) | 8388608u);
-        uint _5070 = _5069 >> _5063;
-        uint _5071 = _5063 - 1u;
         uint _5097 = ((_94 + (_241 << 3u)) << 1u) + 2052u;
         uint _5099 = _5097 >> 2u;
         uint _5102 = (_5097 & 3u) << 3u;
         uint _5107;
         InterlockedAnd(_67[_5099], ~(65535u << _5102), _5107);
         uint _5108;
-        InterlockedOr(_67[_5099], (((_5032 & 4294901760u) | (((_5046 > 2139095040u) ? (((_5046 >> 13u) & 1023u) | 32256u) : ((_5046 < 947912704u) ? (_5070 + (((_5069 >> _5071) & 1u) & (uint((_5069 & ((1u << _5071) - 1u)) != 0u) | (_5070 & 1u)))) : ((_5046 == 2139095040u) ? 31744u : ((_5053 >= 31744u) ? 31744u : _5053)))) | ((_5043 >> 16u) & 32768u))) & 65535u) << _5102, _5108);
+        InterlockedOr(_67[_5099], (((_5032 & 4294901760u) | uint(asuint16(float16_t(asfloat(_5043))))) & 65535u) << _5102, _5108);
         _5109 = _1382;
         _5110 = _5033;
         _5111 = _5034;

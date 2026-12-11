@@ -26,6 +26,119 @@ fn ring_next(head: usize, len: usize) -> usize {
     if head + 1 == len { 0 } else { head + 1 }
 }
 
+/// Scalar initial complex multiply: `dst = x * h` over `HALF_BINS`.
+#[inline]
+fn cmul_init_scalar(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    for b in 0..HALF_BINS {
+        dst.re[b] = x.re[b] * h.re[b] - x.im[b] * h.im[b];
+        dst.im[b] = x.re[b] * h.im[b] + x.im[b] * h.re[b];
+    }
+}
+
+/// Scalar complex multiply-accumulate: `dst += x * h` over `HALF_BINS`.
+#[inline]
+fn cmac_accumulate_scalar(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    for b in 0..HALF_BINS {
+        dst.re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
+        dst.im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn cmul_init_avx2(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(HALF_BINS.is_multiple_of(16));
+    let (dre, dim) = (dst.re.as_mut_ptr(), dst.im.as_mut_ptr());
+    let (xre, xim) = (x.re.as_ptr(), x.im.as_ptr());
+    let (hre, him) = (h.re.as_ptr(), h.im.as_ptr());
+    let mut i = 0usize;
+    // SAFETY: `Spectrum` is `#[repr(C, align(32))]` with `HALF_BINS == 1024`
+    // (multiple of 16), so every aligned 8-float load/store is in bounds.
+    unsafe {
+        while i < HALF_BINS {
+            let xr0 = _mm256_load_ps(xre.add(i));
+            let xi0 = _mm256_load_ps(xim.add(i));
+            let hr0 = _mm256_load_ps(hre.add(i));
+            let hi0 = _mm256_load_ps(him.add(i));
+
+            let xr1 = _mm256_load_ps(xre.add(i + 8));
+            let xi1 = _mm256_load_ps(xim.add(i + 8));
+            let hr1 = _mm256_load_ps(hre.add(i + 8));
+            let hi1 = _mm256_load_ps(him.add(i + 8));
+
+            let re0 = _mm256_fmsub_ps(xr0, hr0, _mm256_mul_ps(xi0, hi0));
+            let im0 = _mm256_fmadd_ps(xr0, hi0, _mm256_mul_ps(xi0, hr0));
+            let re1 = _mm256_fmsub_ps(xr1, hr1, _mm256_mul_ps(xi1, hi1));
+            let im1 = _mm256_fmadd_ps(xr1, hi1, _mm256_mul_ps(xi1, hr1));
+
+            _mm256_store_ps(dre.add(i), re0);
+            _mm256_store_ps(dim.add(i), im0);
+            _mm256_store_ps(dre.add(i + 8), re1);
+            _mm256_store_ps(dim.add(i + 8), im1);
+            i += 16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn cmac_accumulate_avx2(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(HALF_BINS.is_multiple_of(16));
+    let (dre, dim) = (dst.re.as_mut_ptr(), dst.im.as_mut_ptr());
+    let (xre, xim) = (x.re.as_ptr(), x.im.as_ptr());
+    let (hre, him) = (h.re.as_ptr(), h.im.as_ptr());
+    let mut i = 0usize;
+    // SAFETY: `Spectrum` is `#[repr(C, align(32))]` with `HALF_BINS == 1024`
+    // (multiple of 16), so every aligned 8-float load/store is in bounds.
+    unsafe {
+        while i < HALF_BINS {
+            let mut ar0 = _mm256_load_ps(dre.add(i));
+            let mut ai0 = _mm256_load_ps(dim.add(i));
+            let xr0 = _mm256_load_ps(xre.add(i));
+            let xi0 = _mm256_load_ps(xim.add(i));
+            let hr0 = _mm256_load_ps(hre.add(i));
+            let hi0 = _mm256_load_ps(him.add(i));
+
+            let mut ar1 = _mm256_load_ps(dre.add(i + 8));
+            let mut ai1 = _mm256_load_ps(dim.add(i + 8));
+            let xr1 = _mm256_load_ps(xre.add(i + 8));
+            let xi1 = _mm256_load_ps(xim.add(i + 8));
+            let hr1 = _mm256_load_ps(hre.add(i + 8));
+            let hi1 = _mm256_load_ps(him.add(i + 8));
+
+            ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+            ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+            ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+            ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+            ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+            ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+            ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+            ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
+
+            _mm256_store_ps(dre.add(i), ar0);
+            _mm256_store_ps(dim.add(i), ai0);
+            _mm256_store_ps(dre.add(i + 8), ar1);
+            _mm256_store_ps(dim.add(i + 8), ai1);
+            i += 16;
+        }
+    }
+}
+
+#[inline(always)]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
     num_partitions: usize,
@@ -98,20 +211,32 @@ impl ConvolutionState {
 
         let n = self.num_partitions;
         let head = self.ring_head;
-        {
-            let x0 = &self.ring[head];
-            let h0 = &self.ir_partitions[0];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
-                self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+            unsafe {
+                cmul_init_avx2(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
+                for k in 1..n {
+                    let x_part = &self.ring[ring_slot(head, n, k)];
+                    let ir_part = &self.ir_partitions[k];
+                    cmac_accumulate_avx2(&mut self.fft_buf, x_part, ir_part);
+                }
+            }
+        } else {
+            cmul_init_scalar(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
+            for k in 1..n {
+                let x_part = &self.ring[ring_slot(head, n, k)];
+                let ir_part = &self.ir_partitions[k];
+                cmac_accumulate_scalar(&mut self.fft_buf, x_part, ir_part);
             }
         }
-        for k in 1..n {
-            let x_part = &self.ring[ring_slot(head, n, k)];
-            let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            cmul_init_scalar(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
+            for k in 1..n {
+                let x_part = &self.ring[ring_slot(head, n, k)];
+                let ir_part = &self.ir_partitions[k];
+                cmac_accumulate_scalar(&mut self.fft_buf, x_part, ir_part);
             }
         }
         self.ring_head = ring_next(head, n);
@@ -258,6 +383,52 @@ mod tests {
 
         conv.process(&zeros, &mut output, [1.0, 1.0]);
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_cmul_and_cmac_match_scalar() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        let mut x0 = Spectrum::ZERO;
+        let mut h0 = Spectrum::ZERO;
+        let mut x1 = Spectrum::ZERO;
+        let mut h1 = Spectrum::ZERO;
+        for b in 0..HALF_BINS {
+            x0.re[b] = next_rand_f32(&mut rng);
+            x0.im[b] = next_rand_f32(&mut rng);
+            h0.re[b] = next_rand_f32(&mut rng);
+            h0.im[b] = next_rand_f32(&mut rng);
+            x1.re[b] = next_rand_f32(&mut rng);
+            x1.im[b] = next_rand_f32(&mut rng);
+            h1.re[b] = next_rand_f32(&mut rng);
+            h1.im[b] = next_rand_f32(&mut rng);
+        }
+        let mut scalar = Spectrum::ZERO;
+        let mut avx2 = Spectrum::ZERO;
+        cmul_init_scalar(&mut scalar, &x0, &h0);
+        cmac_accumulate_scalar(&mut scalar, &x1, &h1);
+        // SAFETY: checked `has_avx2_fma()` above.
+        unsafe {
+            cmul_init_avx2(&mut avx2, &x0, &h0);
+            cmac_accumulate_avx2(&mut avx2, &x1, &h1);
+        }
+        for b in 0..HALF_BINS {
+            assert!(
+                (scalar.re[b] - avx2.re[b]).abs() < 1e-5,
+                "re mismatch at bin {b}: scalar={} avx2={}",
+                scalar.re[b],
+                avx2.re[b]
+            );
+            assert!(
+                (scalar.im[b] - avx2.im[b]).abs() < 1e-5,
+                "im mismatch at bin {b}: scalar={} avx2={}",
+                scalar.im[b],
+                avx2.im[b]
+            );
+        }
     }
 
     /// Upstream `origin/main` (`#1585`) split-SoA 2048-point radix-2 FFT and

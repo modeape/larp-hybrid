@@ -16,8 +16,9 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Start at the grouped backlog (issue 2714):** Check issue 2714 (*Backlog: open issues grouped into fixes*) before claiming work or filing a new issue. When closing or merging duplicates, name it in code format (`` `#2714` ``), never as a link (see [docs/backlog-maintenance.md](docs/backlog-maintenance.md)).
 - **Updating the backlogs:** Don't edit the `#2714` or `#2704` descriptions. Claims, list fixes and *Backlog update* comments, and who may post each, are in [docs/backlog-maintenance.md](docs/backlog-maintenance.md).
 - **Mandatory search before filing:** Before running `gh issue create` (or opening a new issue), **always search** open and recently closed issues (`gh issue list -R larpcity/larp --state all --search "<keywords>"`).
-- **Append to existing issues instead of opening a new one:** If a matching open issue already exists (same crash code, same GPU/driver symptom, or same feature), **post your hardware, build commit, and logs as a comment (`gh issue comment`) on that existing issue** — do NOT open a duplicate.
+- **Append to existing issues instead of opening a new one:** If an open issue matches on repro steps or diagnostic signature (a crash code or GPU symptom alone is a search clue, not a match: `0x887A0006` is both a world-entry crash, #353, and a mid-session hang, #726), **post your hardware, build commit, and logs as a comment (`gh issue comment`) on that existing issue** — do NOT open a duplicate.
 - **Required fields for bug reports:** Exact **LARP version/commit**, **cache state (`fresh cache` vs `existing cache` from which prior version)**, GPU + driver, OS/Proton, profile (`series-s` / `series-x`), env vars/mods, and `bin\larp.exe zip-logs` (plus `LARP_D3D12_DRED=1` for `0x887A0005` / `0x887A0006` GPU hangs).
+- **Diagnostics are the user's to publish:** an agent posts a log, `zip-logs` archive or settings file only with the user's explicit approval to post that specific file to that specific issue or PR; inspecting or redacting it first is necessary but is not that approval (the archive carries settings, and its redaction covers only a few Windows profile-path patterns). Ask for the relevant env vars, not the whole environment.
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
 ## 3. Opening Pull Requests ("Should This Land?" Gate)
@@ -39,9 +40,15 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
   - **Blind prompt-driven PRs (no issue or reproduction):** Do not open PRs from vague prompts (e.g., "fix audio cracks", "optimize CPU") without a linked GitHub issue and concrete reproduction steps, log evidence, or a profiler hotspot on current `main`.
   - **Mega-PR bundles & speculative refactors:** One focused change per PR so `git bisect` stays clean.
 - **State net cost:** In the PR body, state approximate lines added/removed, any new `LARP_*` flags, and any new hot-path work.
+- **Use and write shared helpers:** when code reads, parses or decides something another part of larp also does, call the existing helper, or add one and move the copies onto it, so behaviour can't drift between copies. Example: every on/off `LARP_*` switch goes through `larp_core::switch::on` ([coding](docs/agents/coding.md#shared-helpers-not-copies)).
 - **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`larp translate --jobs 8 <path>` wall time — pass the same input path for both measurements, or use the same `LARP_GAME_DIR` when omitting the path — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `larp-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `larp-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
 - **Regression test required (code/bugfix PRs):** Add a unit test covering the fixed edge case or invariant (not required for pure `docs/`, `locales/*.json`, or `linux/*.sh` PRs).
 - **Honest verification:** Only check build/test/hardware boxes you actually ran.
+- **Tests never flake:** assert on typed values, not captured log text; no timing-dependent asserts; isolate tests that read process-wide state ([testing](docs/agents/testing.md)).
+- **Timing evidence:** base and head on the same machine, alternating runs, medians; list the programs whose DXIL changed ([coding](docs/agents/coding.md)).
+- **Stacked PRs:** say "builds on #N" in the description and merge in that order.
+- **Keep pushed history:** bring a PR up to date by merging `main` in, never by force-pushing a rebase; check against the PR's base commit, not a moving `main`.
+- **After a push dismisses a review, re-request it** so the reviewer is notified.
 - **Rust formatting:** Do not run `cargo fmt --all` blindly as a routine check in this workspace. A blanket formatting pass can rewrite many unrelated files. Use the repository toolchain, inspect `git diff --stat` and `git status --short` immediately after formatting, and restore unrelated churn. Keep workspace-wide formatting out of focused functional PRs unless it is explicitly requested.
 
 ## 4. Reviewing Pull Requests (Humans & Review Agents)
@@ -55,9 +62,15 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Review related PRs together, merge separately:** When multiple open PRs touch the same issue, area, or non-hub files, review the group together, pick the merge order, and park/close duplicates — do **not** squash unrelated PRs into one mega-PR (keep `git bisect` intact).
 - **Always read all existing reviews and comments first** so you never repeat already-raised points or miss fixes pushed in later commits.
 - **Verify against the exact PR head SHA** and real source lines — never guess line numbers or spec rules.
+- **Review beyond the hunk:** read the changed functions' callers and the code around them; duplicate logic, a second reader of the same setting, and interactions with untouched code only show there.
 - **Be concrete and concise:** Cite `file:line`, explain the exact bug/spec rule, and use `COMMENT` (not `APPROVE`) if runtime/hardware checks are still needed.
-- **Fork CI safety:** Never click "Approve and run" on a first-time fork PR modifying `.github/workflows/`, `**/.cargo/`, `**/build.rs`, `**/Cargo.toml`, or launcher/shell scripts without inspecting every changed line first.
+- **Fork CI safety:** Never click "Approve and run" on a fork PR modifying `.github/workflows/`, `**/.cargo/`, `.cargo/config.toml`, `**/build.rs`, `**/Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or launcher/shell scripts without inspecting every changed line first; approve only runs for a PR's current head ([reviewing](docs/agents/reviewing.md)).
+- **Review findings meet the PR's history:** a reviewer may lack context the author has; answer a finding with the reason rather than changing course silently, in a new comment rather than an edit, so other agents see it.
+- **Re-review the delta:** after a full first round, later rounds review what changed since the last reviewed commit.
 
 ## 5. Release Candidates & Revert-First Policy
 - **Soak before tagging stable:** Test release candidates on Windows NVIDIA, Windows AMD, and Linux/Proton (pre-release channels) before cutting a stable tag.
 - **Revert first on regressions:** When a merged PR causes a confirmed visual, crash, or performance regression, **revert it first** cleanly instead of stacking speculative band-aid fixes on top of a broken commit.
+
+## 6. Instruction Files Stay Lean
+- `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `reviewing.md`, `testing.md`; later e.g. `debugging.md`, `issues.md`), read only for that activity. A new rule adds one line here and its explanation in the activity's doc, not a new file.

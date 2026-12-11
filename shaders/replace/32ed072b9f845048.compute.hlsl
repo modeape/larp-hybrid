@@ -59,7 +59,7 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _241;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _241;
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -118,7 +118,7 @@ void comp_main()
         {
             RayDesc _1ident = {float3(_146, _147, _148), 0.0f, float3(_205, _206, _207), _157};
             // Site 1 (console entry 0x170): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd5.
-            _241.TraceRayInline(_32, 17u, 213u, _1ident);
+            _241.TraceRayInline(_32, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 213u, _1ident);
             bool _247;
             do
             {

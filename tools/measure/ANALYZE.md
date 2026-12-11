@@ -16,6 +16,9 @@ three input files to another PC can therefore change those fields while the capt
 times stay the same. For a log you received from someone else, its startup `cpu` line
 names the original processor. The first number on its `memory` line gives physical RAM
 in whole MiB. The later commit-limit number includes the page file.
+`host.gpu` and `host.driver` come from the log's `gpu` line, so they name the card larp ran
+on and its driver even on another PC (NVIDIA's public driver number when the line gives one).
+Only for an older log without that line does the analyzer fall back to `nvidia-smi`.
 
 ```powershell
 python tools\measure\analyze.py --summary measure-out\main-1.summary.json `

@@ -2,3 +2,8 @@
 # Keep cache keys stable across Git checkout settings.
 crates/larp-shader/src/**/*.rs text eol=lf
 crates/larp-gpu/src/shader_cache.rs text eol=lf
+# Shell scripts must never ship with CRLF (env: 'bash\r': No such file or directory).
+linux/*.sh text eol=lf
+linux/tests/*.sh text eol=lf
+linux/*.env text eol=lf
+docs/linux.md text eol=lf

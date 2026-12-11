@@ -612,6 +612,7 @@ fn picture(
     drawn: u64,
     output: (u32, u32),
     squeeze_by: (f32, f32),
+    need_rgb: bool,
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
 ) -> Option<(u64, Picture, u32)> {
     let (number, panel) = {
@@ -632,7 +633,12 @@ fn picture(
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
             }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+            // Skip allocating/copying RGB when the blend pass consumes RGBA directly.
+            let rgb = if need_rgb {
+                pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
+            } else {
+                Vec::new()
+            };
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
         }
@@ -650,54 +656,114 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
     if nw == w && nh == h {
         return picture;
     }
-    // Each of `to` taking the mean of the `from` it covers, along one axis.
-    fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+    /// Flat packed area-filter taps along one axis: `ranges[i] = (start, end)`
+    /// into `taps`, avoiding `to` separate `Vec` heap allocations per squeeze.
+    fn weights(from: usize, to: usize) -> (Vec<(u32, u32)>, Vec<(u32, f32)>) {
         let step = from as f32 / to as f32;
-        (0..to)
-            .map(|i| {
-                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
-                (a.floor() as usize..(b.ceil() as usize).min(from))
-                    .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
-                    .filter(|&(_, wt)| wt > 0.0)
-                    .map(|(j, wt)| (j, wt / step))
-                    .collect()
-            })
-            .collect()
+        let inv_step = 1.0 / step;
+        let mut ranges = Vec::with_capacity(to);
+        let mut taps = Vec::with_capacity(to * 3);
+        for i in 0..to {
+            let start = taps.len() as u32;
+            let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+            let j0 = a.floor() as usize;
+            let j1 = (b.ceil() as usize).min(from);
+            for j in j0..j1 {
+                let wt = ((j + 1) as f32).min(b) - (j as f32).max(a);
+                if wt > 0.0 {
+                    taps.push((j as u32, wt * inv_step));
+                }
+            }
+            ranges.push((start, taps.len() as u32));
+        }
+        (ranges, taps)
     }
-    // The pixels of `N` channels, `w` x `h`, made `nw` x `nh`.
+    /// Resamples `N`-channel pixels from `w x h` to `nw x nh`, skipping any
+    /// identity axis and using row-major sequential accumulation for cache locality.
     fn resample<const N: usize>(from: &[[u8; N]], (w, h): (usize, usize), (nw, nh): (usize, usize)) -> Vec<[u8; N]> {
-        let (wx, wy) = (weights(w, nw), weights(h, nh));
+        if nw == w {
+            // Vertical-only resize: row-major sequential accumulation directly from `from`.
+            let (yr, yt) = weights(h, nh);
+            let mut pixels = vec![[0u8; N]; nw * nh];
+            let mut row_acc = vec![[0f32; N]; nw];
+            for (y, &(s, e)) in yr.iter().enumerate() {
+                row_acc.fill([0f32; N]);
+                for &(j, wt) in &yt[s as usize..e as usize] {
+                    let src_row = &from[j as usize * nw..(j as usize + 1) * nw];
+                    for (acc, p) in row_acc.iter_mut().zip(src_row.iter()) {
+                        for n in 0..N {
+                            acc[n] += f32::from(p[n]) * wt;
+                        }
+                    }
+                }
+                let dst_row = &mut pixels[y * nw..(y + 1) * nw];
+                for (dst, acc) in dst_row.iter_mut().zip(row_acc.iter()) {
+                    *dst = acc.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+            return pixels;
+        }
+        let (xr, xt) = weights(w, nw);
+        if nh == h {
+            // Horizontal-only resize: write directly to output u8 pixels.
+            let mut pixels = vec![[0u8; N]; nw * nh];
+            for y in 0..h {
+                let src_row = &from[y * w..(y + 1) * w];
+                let dst_row = &mut pixels[y * nw..(y + 1) * nw];
+                for (dst, &(s, e)) in dst_row.iter_mut().zip(xr.iter()) {
+                    let mut sum = [0f32; N];
+                    for &(j, wt) in &xt[s as usize..e as usize] {
+                        let p = src_row[j as usize];
+                        for n in 0..N {
+                            sum[n] += f32::from(p[n]) * wt;
+                        }
+                    }
+                    *dst = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+            return pixels;
+        }
+        // Both axes resize: horizontal into `across`, then row-major sequential vertical pass.
+        let (yr, yt) = weights(h, nh);
         let mut across = vec![[0f32; N]; nw * h];
         for y in 0..h {
-            for (x, taps) in wx.iter().enumerate() {
+            let src_row = &from[y * w..(y + 1) * w];
+            let mid_row = &mut across[y * nw..(y + 1) * nw];
+            for (mid, &(s, e)) in mid_row.iter_mut().zip(xr.iter()) {
                 let mut sum = [0f32; N];
-                for &(j, wt) in taps {
-                    let p = from[y * w + j];
+                for &(j, wt) in &xt[s as usize..e as usize] {
+                    let p = src_row[j as usize];
                     for n in 0..N {
                         sum[n] += f32::from(p[n]) * wt;
                     }
                 }
-                across[y * nw + x] = sum;
+                *mid = sum;
             }
         }
         let mut pixels = vec![[0u8; N]; nw * nh];
-        for (y, taps) in wy.iter().enumerate() {
-            for x in 0..nw {
-                let mut sum = [0f32; N];
-                for &(j, wt) in taps {
-                    let p = across[j * nw + x];
+        let mut row_acc = vec![[0f32; N]; nw];
+        for (y, &(s, e)) in yr.iter().enumerate() {
+            row_acc.fill([0f32; N]);
+            for &(j, wt) in &yt[s as usize..e as usize] {
+                let mid_row = &across[j as usize * nw..(j as usize + 1) * nw];
+                for (acc, p) in row_acc.iter_mut().zip(mid_row.iter()) {
                     for n in 0..N {
-                        sum[n] += p[n] * wt;
+                        acc[n] += p[n] * wt;
                     }
                 }
-                pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+            }
+            let dst_row = &mut pixels[y * nw..(y + 1) * nw];
+            for (dst, acc) in dst_row.iter_mut().zip(row_acc.iter()) {
+                *dst = acc.map(|v| v.round().clamp(0.0, 255.0) as u8);
             }
         }
         pixels
     }
+    let has_rgb = !picture.pixels.is_empty();
     let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
     let pixels = match &rgba {
-        Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
+        Some(rgba) if has_rgb => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
+        Some(_) => Vec::new(),
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
@@ -907,26 +973,95 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
+    /// A reusable upload buffer with its persistent CPU mapping.
+    /// Safe to overwrite only when `Arc::strong_count == 1` (no in-flight
+    /// command list on either the main queue or the frame-gen queue holds it).
+    struct UploadSlot {
+        resource: ID3D12Resource,
+        data: *mut u8,
+        capacity: u64,
+    }
+    // SAFETY: D3D12 resources and persistent upload mappings are free-threaded;
+    // writes happen exclusively under `DRAWN` lock when `strong_count == 1`.
+    unsafe impl Send for UploadSlot {}
+    unsafe impl Sync for UploadSlot {}
+
+    /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
+    /// queues keep the upload buffer alive until the GPU finishes reading it.
+    #[allow(dead_code)]
+    pub(crate) struct Held(Arc<UploadSlot>);
+
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
-    /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    /// it. Idle buffers are recycled once all command lists referencing them
+    /// have retired (`Arc::strong_count == 1`), avoiding per-refresh kernel
+    /// resource creation on the Present thread.
     struct Drawn {
         output: (u32, u32, i32, (u32, u32)),
-        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        pool: Vec<Arc<UploadSlot>>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+    }
+
+    /// Pops an idle pooled slot (`Arc::strong_count == 1`) whose capacity fits
+    /// `[need, max(2 * need, 64 KiB)]`, evicting idle entries outside that
+    /// range so a resize cannot wedge a full pool, while leaving in-flight
+    /// entries (`strong_count > 1`) intact until their GPU retirement
+    /// completes. Returns `None` when a fresh upload buffer must be allocated.
+    pub(super) fn pop_reusable_slot<T>(
+        pool: &mut Vec<Arc<T>>,
+        need: u64,
+        capacity_of: impl Fn(&T) -> u64,
+    ) -> Option<Arc<T>> {
+        let max_fit = need.saturating_mul(2).max(64 * 1024);
+        let mut picked: Option<Arc<T>> = None;
+        let mut i = 0;
+        while i < pool.len() {
+            if Arc::strong_count(&pool[i]) == 1 {
+                let cap = capacity_of(&pool[i]);
+                if cap > max_fit || cap < need {
+                    pool.swap_remove(i);
+                    continue;
+                }
+                if picked.is_none() {
+                    picked = Some(pool.swap_remove(i));
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        picked
+    }
+
+    impl Drawn {
+        /// Acquires an upload slot of at least `need` bytes, reusing an idle
+        /// pooled slot when available instead of calling `CreateCommittedResource`.
+        fn take_slot(&mut self, host: &crate::host::Host, need: u64) -> Option<Arc<UploadSlot>> {
+            if let Some((old, _)) = self.buffer.take() {
+                self.pool.push(old);
+            }
+            let reused = pop_reusable_slot(&mut self.pool, need, |s| s.capacity);
+            if self.pool.len() > 4 {
+                self.pool.truncate(4);
+            }
+            if let Some(slot) = reused {
+                return Some(slot);
+            }
+            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, need)?;
+            Some(Arc::new(UploadSlot { resource, data, capacity: need }))
+        }
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -969,9 +1104,9 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<Vec<Held>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        let buffers: Vec<Held> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
@@ -990,15 +1125,23 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Held> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            buffer: None,
+            pool: Vec::new(),
+            number: 0,
+            inset: 0,
+            blend: false,
+        });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        let can_blend = super::blend::ready(host, format);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
                 Place::Middle => {
@@ -1015,12 +1158,13 @@ mod copy {
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
+        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
+            if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
                 let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+                let need = pitch * u64::from(picture.height);
+                let slot = d.take_slot(host, need)?;
+                // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
+                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), slot.data, rgba.len() * 4) };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1031,7 +1175,7 @@ mod copy {
                         RowPitch: pitch as u32,
                     },
                 };
-                d.buffer = Some((resource, footprint));
+                d.buffer = Some((slot, footprint));
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
@@ -1040,7 +1184,8 @@ mod copy {
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let need = pitch * u64::from(picture.height);
+            let slot = d.take_slot(host, need)?;
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1051,17 +1196,17 @@ mod copy {
                     RowPitch: pitch as u32,
                 },
             };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
+            // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
+            unsafe { encode(&picture, texel, slot.data, pitch as usize) };
+            d.buffer = Some((slot, footprint));
             d.number = number;
             d.inset = inset;
         }
         if d.blend {
             return blended(host, list, back, format, width, height, d, place);
         }
-        let (buffer, footprint) = d.buffer.as_ref()?;
+        let (slot, footprint) = d.buffer.as_ref()?;
+        let buffer = &slot.resource;
         let f = footprint.Footprint;
         let inset = d.inset;
         if f.Width + inset > width || f.Height + inset > height {
@@ -1088,7 +1233,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(Held(Arc::clone(slot)))
     }
 
     /// The painted picture in `d`, blended over the middle of the output.
@@ -1101,8 +1246,8 @@ mod copy {
         height: u32,
         d: &Drawn,
         place: Place,
-    ) -> Option<ID3D12Resource> {
-        let (buffer, footprint) = d.buffer.as_ref()?;
+    ) -> Option<Held> {
+        let (slot, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
@@ -1111,8 +1256,8 @@ mod copy {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
+        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
+            .then(|| Held(Arc::clone(slot)))
     }
 
 }
@@ -1180,5 +1325,250 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[test]
+    fn squeeze_fast_paths_match_reference_box_filter() {
+        let (w, h) = (37u32, 23u32);
+        let rgba: Vec<[u8; 4]> = (0..(w * h) as usize)
+            .map(|i| [(i * 13 % 256) as u8, (i * 37 % 256) as u8, (i * 71 % 256) as u8, (i * 19 % 256) as u8])
+            .collect();
+        for (fx, fy) in [(0.75f32, 1.0f32), (1.0, 0.75), (0.73, 0.81), (1.0, 1.0)] {
+            let pic = super::Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(rgba.clone()) };
+            let out = super::squeeze(pic, fx, fy);
+            assert!(out.pixels.is_empty(), "skipped rgb copy must stay empty");
+            let nw = ((w as f32 * fx).round() as usize).clamp(1, w as usize);
+            let nh = ((h as f32 * fy).round() as usize).clamp(1, h as usize);
+            assert_eq!((out.width as usize, out.height as usize), (nw, nh));
+            let out_rgba = out.rgba.as_ref().unwrap();
+            assert_eq!(out_rgba.len(), nw * nh);
+            // Reference 2D box area mean.
+            let sx = w as f32 / nw as f32;
+            let sy = h as f32 / nh as f32;
+            for y in 0..nh {
+                let (ya, yb) = (y as f32 * sy, (y + 1) as f32 * sy);
+                for x in 0..nw {
+                    let (xa, xb) = (x as f32 * sx, (x + 1) as f32 * sx);
+                    let mut acc = [0f32; 4];
+                    for iy in (ya.floor() as usize)..(yb.ceil() as usize).min(h as usize) {
+                        let wy = ((iy + 1) as f32).min(yb) - (iy as f32).max(ya);
+                        for ix in (xa.floor() as usize)..(xb.ceil() as usize).min(w as usize) {
+                            let wx = ((ix + 1) as f32).min(xb) - (ix as f32).max(xa);
+                            let p = rgba[iy * w as usize + ix];
+                            for n in 0..4 {
+                                acc[n] += f32::from(p[n]) * wx * wy / (sx * sy);
+                            }
+                        }
+                    }
+                    let got = out_rgba[y * nw + x];
+                    for n in 0..4 {
+                        let exp = acc[n].round().clamp(0.0, 255.0) as u8;
+                        assert!(got[n].abs_diff(exp) <= 1, "mismatch at ({x},{y}) ch {n}: got {}, exp {exp}", got[n]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn upload_pool_distinguishes_cold_allocations_from_steady_state_reuse() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+
+        struct MockSlot {
+            capacity: u64,
+        }
+
+        let need = 512 * 1024u64;
+        let mut current: Option<Arc<MockSlot>> = None;
+        let mut pool: Vec<Arc<MockSlot>> = Vec::new();
+        // Simulate a 2-frame in-flight GPU queue holding `Held(Arc<_>)` tokens
+        // (slot retired after 2 subsequent presents, so 3 cold slots cover
+        // 2 in-flight frames + 1 newly prepared frame).
+        let mut in_flight: VecDeque<Arc<MockSlot>> = VecDeque::new();
+        let mut cold_allocs = 0usize;
+        let mut steady_allocs = 0usize;
+
+        for refresh in 0..100usize {
+            if let Some(old) = current.take()
+                && pool.len() < 4
+            {
+                pool.push(old);
+            }
+            let slot = match super::copy::pop_reusable_slot(&mut pool, need, |s| s.capacity) {
+                Some(reused) => reused,
+                None => {
+                    if refresh < 3 {
+                        cold_allocs += 1;
+                    } else {
+                        steady_allocs += 1;
+                    }
+                    Arc::new(MockSlot { capacity: need })
+                }
+            };
+            in_flight.push_back(slot.clone());
+            current = Some(slot);
+            if in_flight.len() > 2 {
+                in_flight.pop_front();
+            }
+        }
+        assert_eq!(cold_allocs, 3, "cold pool needs 3 slots while 2 previous frames remain in flight");
+        assert_eq!(steady_allocs, 0, "steady-state refreshes must incur zero new allocations");
+    }
+
+    #[test]
+    fn upload_pool_evicts_idle_oversized_and_undersized_slots_across_resizes() {
+        use std::sync::Arc;
+        struct MockSlot {
+            capacity: u64,
+        }
+        let acquire = |pool: &mut Vec<Arc<MockSlot>>, current: &mut Option<Arc<MockSlot>>, need: u64| -> (Arc<MockSlot>, bool) {
+            if let Some(old) = current.take() {
+                pool.push(old);
+            }
+            let reused = super::copy::pop_reusable_slot(pool, need, |s| s.capacity);
+            if pool.len() > 4 {
+                pool.truncate(4);
+            }
+            match reused {
+                Some(slot) => (slot, false),
+                None => (Arc::new(MockSlot { capacity: need }), true),
+            }
+        };
+
+        // Case 1: pool full of 4 idle oversized slots, then `need` shrinks.
+        let large = 1024 * 1024u64;
+        let small = 16 * 1024u64;
+        let mut pool: Vec<Arc<MockSlot>> = (0..4).map(|_| Arc::new(MockSlot { capacity: large })).collect();
+        let mut current: Option<Arc<MockSlot>> = Some(Arc::new(MockSlot { capacity: large }));
+        let mut first_allocs = 0usize;
+        let mut steady_allocs = 0usize;
+        for refresh in 0..20usize {
+            let (slot, allocated) = acquire(&mut pool, &mut current, small);
+            if refresh == 0 {
+                first_allocs += usize::from(allocated);
+                assert!(pool.is_empty(), "all idle oversized slots must be evicted on shrink");
+            } else {
+                steady_allocs += usize::from(allocated);
+            }
+            current = Some(slot);
+        }
+        assert_eq!(first_allocs, 1, "shrinking below oversized pool allocates one small slot");
+        assert_eq!(steady_allocs, 0, "subsequent refreshes reuse the small slot with zero allocations");
+
+        // Case 2: mix of in-flight (strong_count > 1) and idle oversized slots on shrink.
+        let in_flight_a = Arc::new(MockSlot { capacity: large });
+        let in_flight_b = Arc::new(MockSlot { capacity: large });
+        let mut held = vec![in_flight_a.clone(), in_flight_b.clone()];
+        let mut pool = vec![
+            in_flight_a,
+            Arc::new(MockSlot { capacity: large }),
+            in_flight_b,
+            Arc::new(MockSlot { capacity: large }),
+        ];
+        let mut current: Option<Arc<MockSlot>> = None;
+        let (slot, allocated) = acquire(&mut pool, &mut current, small);
+        assert!(allocated);
+        assert_eq!(pool.len(), 2, "in-flight oversized entries must remain until GPU retirement");
+        assert!(pool.iter().all(|s| Arc::strong_count(s) > 1));
+        current = Some(slot);
+
+        // Once the in-flight oversized entries retire, the next refresh evicts them and reuses `small`.
+        held.clear();
+        let (reused, allocated) = acquire(&mut pool, &mut current, small);
+        assert!(!allocated, "idle small slot must be reused");
+        assert_eq!(reused.capacity, small);
+        assert!(pool.is_empty(), "retired oversized slots must be evicted once strong_count == 1");
+
+        // Case 3: pool full of 4 idle undersized slots, then `need` grows.
+        let mut pool: Vec<Arc<MockSlot>> = (0..4).map(|_| Arc::new(MockSlot { capacity: small })).collect();
+        let mut current: Option<Arc<MockSlot>> = Some(Arc::new(MockSlot { capacity: small }));
+        let (slot, allocated) = acquire(&mut pool, &mut current, large);
+        assert!(allocated);
+        assert!(pool.is_empty(), "idle undersized slots must be evicted on growth");
+        current = Some(slot);
+        let (_, allocated_next) = acquire(&mut pool, &mut current, large);
+        assert!(!allocated_next, "steady-state refresh after growth must reuse without allocating");
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run in --release with -- --ignored --nocapture"]
+    fn bench_squeeze_old_vs_new() {
+        fn old_squeeze_rgba(from: &[[u8; 4]], (w, h): (usize, usize), (nw, nh): (usize, usize)) -> Vec<[u8; 4]> {
+            fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+                let step = from as f32 / to as f32;
+                (0..to)
+                    .map(|i| {
+                        let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+                        (a.floor() as usize..(b.ceil() as usize).min(from))
+                            .filter_map(|j| {
+                                let w = ((j + 1) as f32).min(b) - (j as f32).max(a);
+                                (w > 0.0).then_some((j, w / step))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            }
+            let (xs, ys) = (weights(w, nw), weights(h, nh));
+            let mut across = vec![[0f32; 4]; nw * h];
+            for y in 0..h {
+                for (x, taps) in xs.iter().enumerate() {
+                    let mut sum = [0f32; 4];
+                    for &(j, wt) in taps {
+                        let p = from[y * w + j];
+                        for n in 0..4 {
+                            sum[n] += f32::from(p[n]) * wt;
+                        }
+                    }
+                    across[y * nw + x] = sum;
+                }
+            }
+            let mut pixels = vec![[0u8; 4]; nw * nh];
+            for (y, taps) in ys.iter().enumerate() {
+                for x in 0..nw {
+                    let mut sum = [0f32; 4];
+                    for &(j, wt) in taps {
+                        let p = across[j * nw + x];
+                        for n in 0..4 {
+                            sum[n] += p[n] * wt;
+                        }
+                    }
+                    pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+            pixels
+        }
+
+        let (w, h) = (640u32, 480u32);
+        let rgba: Vec<[u8; 4]> = (0..(w * h) as usize)
+            .map(|i| [(i * 13 % 256) as u8, (i * 37 % 256) as u8, (i * 71 % 256) as u8, (i * 19 % 256) as u8])
+            .collect();
+        let iters = 200usize;
+        for (label, fx, fy) in [
+            ("2D 640x480 -> 480x360", 0.75f32, 0.75f32),
+            ("X-only 640x480 -> 480x480", 0.75f32, 1.0f32),
+            ("Y-only 640x480 -> 640x360", 1.0f32, 0.75f32),
+        ] {
+            let nw = ((w as f32 * fx).round() as usize).clamp(1, w as usize);
+            let nh = ((h as f32 * fy).round() as usize).clamp(1, h as usize);
+            let old_inputs: Vec<Vec<[u8; 4]>> = (0..iters).map(|_| rgba.clone()).collect();
+            let t0 = std::time::Instant::now();
+            for buf in old_inputs {
+                let out = old_squeeze_rgba(std::hint::black_box(&buf), (w as usize, h as usize), (nw, nh));
+                std::hint::black_box(out[0]);
+            }
+            let old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let new_inputs: Vec<super::Picture> = (0..iters)
+                .map(|_| super::Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(rgba.clone()) })
+                .collect();
+            let t1 = std::time::Instant::now();
+            for pic in new_inputs {
+                let out = super::squeeze(std::hint::black_box(pic), fx, fy);
+                std::hint::black_box(out.rgba.as_ref().unwrap()[0]);
+            }
+            let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
+        }
     }
 }

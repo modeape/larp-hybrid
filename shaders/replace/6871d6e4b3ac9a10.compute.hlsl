@@ -192,26 +192,13 @@ uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u)
 float sin_c(float x) { P float f = x - round(x); f = x == 0.0f ? x : f; P float r = sin(f * 6.283185482025146484375f); return abs(f) == 0.5f ? 0.0f : r; }
 float cos_c(float x) { P float f = x - round(x); f = x == 0.0f ? x : f; P float r = cos(f * 6.283185482025146484375f); return abs(f) == 0.25f ? 0.0f : r; }
 
-// v_cvt_f16_f32 (round to nearest even), the bits.
+// v_cvt_f16_f32 (round to nearest even), the bits. The bits are a min/max key below, so a NaN keeps its sign and
+// the top of its payload as the console's does: float16_t() alone gives one NaN, 0x7fff, for every NaN.
 uint f16_bits(float f)
 {
     uint x = asuint(f);
-    uint s = (x >> 16u) & 0x8000u;
-    uint a = x & 0x7fffffffu;
-    if (a > 0x7f800000u) return s | 0x7e00u | ((a >> 13u) & 0x3ffu);
-    if (a >= 0x477ff000u) return s | 0x7c00u;
-    if (a < 0x38800000u) {
-        uint e = a >> 23u;
-        uint sh = min(126u - e, 31u);
-        uint m = e == 0u ? 0u : ((a & 0x7fffffu) | 0x800000u);
-        uint r = m >> sh;
-        uint rem = m & ((1u << sh) - 1u);
-        uint half_ = 1u << (sh - 1u);
-        r += (rem > half_ || (rem == half_ && (r & 1u) != 0u)) ? 1u : 0u;
-        return s | r;
-    }
-    uint b = a - 0x38000000u;
-    return s | ((b + 0xfffu + ((b >> 13u) & 1u)) >> 13u);
+    if ((x & 0x7fffffffu) > 0x7f800000u) return ((x >> 16u) & 0x8000u) | 0x7e00u | ((x >> 13u) & 0x3ffu);
+    return uint(asuint16(float16_t(f)));
 }
 
 // The console's unsigned division sequence (0x2d54-0x2db0: v_rcp_iflag_f32 of the divisor, two corrections).

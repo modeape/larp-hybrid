@@ -244,6 +244,16 @@ fn output_size_alias(text: &str) -> &str {
     }
 }
 
+/// One of the title's sizes as a number, from its text (`2560x1440`) or
+/// shorthand (`1440p`); `None` if it is neither.
+fn output_size_value(s: &Setting, text: &str) -> Option<f64> {
+    let key = output_size_alias(text);
+    s.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(key))
+        .map(|c| c.value)
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
@@ -272,12 +282,40 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
+    env_with(s, var, &|name| std::env::var(name).ok())
+}
+
+/// [`env`] with the variable's text taken by `lookup` (a closure, so a test
+/// can inject it and no process-global variable is set).
+fn env_with(
+    s: &Setting,
+    var: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, f64)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
-        ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
-            .into_iter()
-            .find_map(|name| std::env::var(name).ok())?
+        // The first variable that is set and whose trimmed text is a value
+        // this option takes; empty/blank values are treated as unset, and
+        // an invalid value logs a warning under its own variable name before
+        // falling through so a valid `LARP_RESOLUTION` still counts.
+        for name in ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var] {
+            let Some(raw) = lookup(name) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(value) = output_size_value(s, trimmed) {
+                return Some((trimmed.to_owned(), value));
+            }
+            tracing::warn!(
+                "settings: {name}={trimmed} is not a value this option takes ({}), not used",
+                env_values(s)
+            );
+        }
+        return None;
     } else {
-        std::env::var(var).ok()?
+        lookup(var)?
     };
     let value = match s.target {
         // One of the option's own values, by its text (as `settings.ini`
@@ -330,10 +368,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => {
-            let key = output_size_alias(&text);
-            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
-        }
+        Target::OutputSize { .. } => output_size_value(s, text.trim()),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -498,6 +533,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "centered" => Some("menu.choice.centered"),
+        "screen edges" => Some("menu.choice.screen_edges"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -571,7 +608,7 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
 
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "preload_threads"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -1397,7 +1434,7 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
-        env_values, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state,
+        env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state,
         test_globals,
     };
 
@@ -1945,6 +1982,7 @@ mod tests {
         let shadow_med = opt_with_title("directional_shadow_quality", 1.0);
         let blur_on = opt_with_title("motion_blur", 1.0);
         let ssro_four = opt_with_title("ssro_sample_count", 4.0);
+        let hud = opt_with_title("hud_placement", 0.0);
 
         larp_core::i18n::set_language(Some("en"));
         assert_eq!(vol_custom.display_text(None), "title (custom)");
@@ -1952,6 +1990,10 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "title (medium)");
         assert_eq!(blur_on.display_text(None), "title (on)");
         assert_eq!(ssro_four.display_text(None), "title (4)");
+        // hud_placement: the layer default ("centered") and both offered choices.
+        assert_eq!(hud.display_text(None), "default (centered)");
+        assert_eq!(hud.display_text(Some(0)), "centered");
+        assert_eq!(hud.display_text(Some(1)), "screen edges");
 
         larp_core::i18n::set_language(Some("zh-CN"));
         assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");
@@ -1959,5 +2001,96 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
         assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
         assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+        assert_eq!(hud.display_text(None), "默认 (居中)");
+        assert_eq!(hud.display_text(Some(0)), "居中");
+        assert_eq!(hud.display_text(Some(1)), "屏幕边缘");
+    }
+
+    /// The output size read from the three variables in their precedence
+    /// order, with the environment injected (no process-global variable is
+    /// set, so no other test can race it).
+    fn resolution_from_env(lookup: &[(&str, Option<&str>)]) -> Option<(String, f64)> {
+        let def = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let s = Setting {
+            env: Some("LARP_RESOLUTION"),
+            ..*def
+        };
+        env_with(&s, "LARP_RESOLUTION", &|name| {
+            lookup
+                .iter()
+                .find(|(n, _)| *n == name)
+                .and_then(|(_, v)| v.map(str::to_owned))
+        })
+    }
+
+    /// A variable that is set and valid still wins in the documented order:
+    /// `LARP_NATIVE_OUTPUT`, then `LARP_NATIVE_SIZE`, then `LARP_RESOLUTION`.
+    #[test]
+    fn output_size_env_keeps_its_precedence_for_valid_values() {
+        let at = |text: &str| {
+            resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some(text))])
+                .expect("LARP_NATIVE_OUTPUT is used")
+                .1
+        };
+        assert_eq!(
+            resolution_from_env(&[
+                ("LARP_NATIVE_OUTPUT", Some("1280x720")),
+                ("LARP_NATIVE_SIZE", Some("2560x1440")),
+                ("LARP_RESOLUTION", Some("1080p")),
+            ]),
+            Some(("1280x720".to_owned(), at("1280x720")))
+        );
+        assert_eq!(
+            resolution_from_env(&[
+                ("LARP_NATIVE_SIZE", Some("2560x1440")),
+                ("LARP_RESOLUTION", Some("1080p")),
+            ]),
+            Some(("2560x1440".to_owned(), at("2560x1440")))
+        );
+        assert_eq!(
+            resolution_from_env(&[("LARP_RESOLUTION", Some("1080p"))]),
+            Some(("1080p".to_owned(), at("1080p")))
+        );
+    }
+
+    /// Empty, whitespace-only, or invalid values in a higher-priority variable
+    /// no longer hide a valid lower-priority variable, and surrounding
+    /// whitespace around a valid value is trimmed before lookup.
+    #[test]
+    fn output_size_env_falls_past_an_invalid_value() {
+        // Empty or blank higher-priority variable is treated as unset.
+        for blank in ["", "   "] {
+            let got = resolution_from_env(&[
+                ("LARP_NATIVE_OUTPUT", Some(blank)),
+                ("LARP_RESOLUTION", Some("1080p")),
+            ]);
+            assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
+            assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
+        }
+
+        // Non-empty invalid higher-priority variable falls through to a valid one.
+        let got = resolution_from_env(&[
+            ("LARP_NATIVE_OUTPUT", Some("216p")),
+            ("LARP_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
+        assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
+
+        // Valid value with leading/trailing whitespace is trimmed and wins.
+        let got = resolution_from_env(&[
+            ("LARP_NATIVE_OUTPUT", Some(" 2560x1440 ")),
+            ("LARP_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("2560x1440"));
+        assert_eq!(got.map(|(_, v)| size_of(v)), Some((2560, 1440)));
+
+        // An invalid value in every set variable still gives nothing.
+        assert_eq!(
+            resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
+            None
+        );
     }
 }

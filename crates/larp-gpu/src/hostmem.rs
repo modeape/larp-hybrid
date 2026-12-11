@@ -371,33 +371,69 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 /// How often the line is written.
 const EVERY: Duration = Duration::from_secs(30);
 
-/// When the line was last written, in milliseconds from [`START`]; whether
-/// the card's use was above its budget at the last look.
+/// When the line was last written, in milliseconds from [`START`] (0:
+/// never; a line is stored as 1 ms at the least); whether the card's use
+/// was above its budget at the last look; whether it passed the budget
+/// since the last line.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
+static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// [`EVERY`] at debug, and at info, in every build, while the card's use
+/// is over its budget: at once when it passes it, then every [`EVERY`]
+/// while it stays over, which is what a report from a small card needs
+/// (which pool holds the memory, and which grows), and release builds log
+/// at info at most. The first line after a pass says so.
+///
+/// The budget is `crate::cardmem`'s: the system's, or `--card-budget`'s
+/// where that is lower, so a large card is made to show the line as a
+/// small one would. Whether the use is over it is read from the figures
+/// `cardmem` asks the system for at most once a frame (no extra call into
+/// the system when the frame already looked); the system's two counts the
+/// line shows are asked only when it is written.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
-    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
-    let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
-    let was_over = OVER.swap(over, Ordering::Relaxed);
-    let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    let now = (start.elapsed().as_millis() as u64).max(1);
+    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
+    if over && !OVER.swap(over, Ordering::Relaxed) {
+        PASS_UNSAID.store(true, Ordering::Relaxed);
+    } else {
+        OVER.store(over, Ordering::Relaxed);
+    }
+    if !wanted(over, tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    let passed = take_pass(over, &PASS_UNSAID);
+    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
+    line(groups, over, passed);
+}
+
+/// Whether [`second`] writes the line (`now` and `written`, the last
+/// line's time, in milliseconds; `written` 0 for none yet): every
+/// [`EVERY`] while the card's use is over its budget or debug is on, the
+/// first at once. A use going back and forth over the budget, or staying
+/// over it, gives a line every [`EVERY`].
+fn wanted(over: bool, debug: bool, now: u64, written: u64) -> bool {
+    let due = written == 0 || now >= written + EVERY.as_millis() as u64;
+    (over || debug) && due
+}
+
+/// Whether the line written now says the use passed the budget: a pass
+/// not said yet (`unsaid`), while the use is still over it. Any line
+/// clears the pass: one that use went back under before a line was due
+/// is not said on a line under the budget, and a new pass sets it again.
+fn take_pass(over: bool, unsaid: &AtomicBool) -> bool {
+    let pending = unsaid.swap(false, Ordering::Relaxed);
+    over && pending
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -430,10 +466,16 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let text = continued(&format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
-        if passed { ", as the card's use passes its budget" } else { "" },
+        if passed {
+            ", as the card's use passes its budget"
+        } else if over {
+            ", the card's use over its budget"
+        } else {
+            ""
+        },
         mb(card),
         list(Place::Card),
         mb(a.free[0]),
@@ -449,9 +491,13 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 mb(size),
                 mb(largest),
                 match crate::wcdemand::figures() {
-                    Some(([now, most, outside, refused], [commits, commit_ms, decommits, decommit_ms])) => format!(
-                        ", committed for it {} (at most {}), {outside} pages committed for an access outside an \
-                         allocation, {refused} commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
+                    Some((
+                        [now, most, outside, refused],
+                        [commits, commit_ms, decommits, decommit_ms],
+                    )) => format!(
+                        ", live-range eager-commit credit {} (peak {}); shared pages can be credited once per overlapping \
+                         allocation, {outside} pages committed for an access outside an allocation, {refused} \
+                         commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
                          {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",
                         mb(now),
                         mb(most)
@@ -466,5 +512,127 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             n => format!("; {n} objects not counted (they took no private data)"),
         },
         crate::cardmem::line(&a, kept)
-    );
+    ));
+    if over {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
+}
+
+/// The longest line of a report ([`continued`]), as the logging rule has
+/// it (`larp_core::logging`).
+const MOST: usize = 200;
+
+/// `text` laid out as the logging rule wants a long report: its first
+/// `; `-separated part on the first line, every further part on a line of
+/// its own indented two spaces, and a part that would pass [`MOST`]
+/// continued, after the `, ` where it would, on a further indented line.
+fn continued(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 32);
+    for (i, part) in text.split("; ").enumerate() {
+        let mut width = 0;
+        if i > 0 {
+            out.push_str(";\n  ");
+            width = 2;
+        }
+        for (j, piece) in part.split(", ").enumerate() {
+            // The `, ` before the piece and the `,` a later break leaves.
+            if j > 0 && width + 3 + piece.len() > MOST {
+                out.push_str(",\n  ");
+                width = 2;
+            } else if j > 0 {
+                out.push_str(", ");
+                width += 2;
+            }
+            out.push_str(piece);
+            width += piece.len();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EVERY, MOST, continued, take_pass, wanted};
+    use std::sync::atomic::AtomicBool;
+
+    const E: u64 = EVERY.as_millis() as u64;
+
+    #[test]
+    fn a_use_over_the_budget_is_written_without_debug() {
+        assert!(wanted(true, false, 5_000, 0));
+        assert!(wanted(true, false, 100_000, 100_000 - E));
+    }
+
+    #[test]
+    fn without_debug_or_a_use_over_the_budget_nothing_is_written() {
+        assert!(!wanted(false, false, 100_000, 0));
+        assert!(!wanted(false, false, 100_000, 1));
+    }
+
+    #[test]
+    fn debug_writes_every_interval() {
+        assert!(wanted(false, true, 1_000, 0));
+        assert!(!wanted(false, true, 1_000 + E - 1, 1_000));
+        assert!(wanted(false, true, 1_000 + E, 1_000));
+    }
+
+    #[test]
+    fn a_use_going_back_and_forth_over_the_budget_is_written_once_an_interval() {
+        assert!(wanted(true, false, 10_000, 0));
+        assert!(!wanted(true, false, 12_000, 10_000));
+        assert!(wanted(true, false, 10_000 + E, 10_000));
+    }
+
+    #[test]
+    fn a_use_that_stays_over_the_budget_is_written_every_interval() {
+        // Over from 10 s, under at 11 s, over again at 12 s and from then on.
+        let mut written = 0;
+        let mut lines = Vec::new();
+        for (now, over) in [(10_000, true), (11_000, false)].into_iter().chain((12..=100).map(|s| (s * 1_000, true))) {
+            if wanted(over, false, now, written) {
+                written = now;
+                lines.push(now);
+            }
+        }
+        assert_eq!(lines, [10_000, 10_000 + E, 10_000 + 2 * E, 10_000 + 3 * E]);
+    }
+
+    #[test]
+    fn a_pass_the_use_went_back_under_from_is_not_said_under_the_budget() {
+        // Over at 10 s inside the window (no line due), under again by the
+        // next debug line: that line is under the budget and says no pass.
+        let unsaid = AtomicBool::new(true);
+        assert!(!take_pass(false, &unsaid));
+        // Nor does a later line over the budget without a new pass.
+        assert!(!take_pass(true, &unsaid));
+    }
+
+    #[test]
+    fn the_first_line_over_the_budget_after_a_pass_says_it_once() {
+        let unsaid = AtomicBool::new(true);
+        assert!(take_pass(true, &unsaid));
+        assert!(!take_pass(true, &unsaid));
+    }
+
+    #[test]
+    fn a_long_report_continues_on_indented_lines_none_past_the_most() {
+        let pools = (0..40).map(|i| format!("pool number {i} {}", i * 37)).collect::<Vec<_>>().join(", ");
+        let text = format!("the layer's memory, MB: on the card 9000: {pools}; free there 12; the system's count: 3 of 4");
+        let laid = continued(&text);
+        let lines = laid.lines().collect::<Vec<_>>();
+        assert!(lines.len() > 3);
+        assert!(lines.iter().all(|l| l.len() <= MOST), "{laid}");
+        assert!(lines[1..].iter().all(|l| l.starts_with("  ") && !l.starts_with("   ")));
+        assert!(lines.iter().any(|l| l == &"  free there 12;"));
+        let back = laid.replace(";\n  ", "; ").replace(",\n  ", ", ");
+        assert_eq!(back, text);
+    }
+
+    #[test]
+    fn a_short_report_stays_on_one_line_per_part() {
+        assert_eq!(continued("memory: a 1, b 2"), "memory: a 1, b 2");
+        assert_eq!(continued("memory: a 1; b 2"), "memory: a 1;\n  b 2");
+    }
 }

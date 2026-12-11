@@ -24,21 +24,23 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check Linux shell scripts (pure LF and bash -n)
+      # Every tracked file under linux/ (tests included) and docs/linux.md.
+      - name: Check Linux files (pure LF) and shell scripts (bash -n)
         run: |
-          if [ -d linux ]; then
-            for f in linux/*.sh linux/*.env; do
-              [ -f "$f" ] || continue
-              if LC_ALL=C grep -q $'\r' "$f"; then
-                echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."
-                exit 1
-              fi
-              case "$f" in
-                *.sh) bash -n "$f" ;;
-              esac
-            done
-            echo "All linux/ scripts passed LF and bash -n checks."
+          status=0
+          while IFS= read -r f; do
+            if LC_ALL=C grep -q $'\r' "$f"; then
+              echo "::error file=$f::CRLF line endings found; linux/ files and docs/linux.md must be pure LF."
+              status=1
+            fi
+            case "$f" in
+              *.sh) bash -n "$f" || status=1 ;;
+            esac
+          done < <(git ls-files -- linux docs/linux.md)
+          if [ "$status" -eq 0 ]; then
+            echo "All linux/ files and docs/linux.md passed LF and bash -n checks."
           fi
+          exit "$status"
 
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
@@ -112,6 +114,52 @@ jobs:
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
 
+  # Shellcheck and the test suites of the Linux scripts. The tests run the
+  # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game
+  # or network needed. Skipped when the branch has no linux/ folder.
+  linux-scripts:
+    name: Linux Scripts (shellcheck & tests)
+    runs-on: ubuntu-latest
+    env:
+      SHELLCHECK_VERSION: v0.11.0
+      SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        if: hashFiles('linux/**') != ''
+        run: |
+          curl -fsSL -o shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf shellcheck.tar.xz -C "$RUNNER_TEMP"
+          rm shellcheck.tar.xz
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
+
+      - name: Shellcheck the Linux scripts
+        if: hashFiles('linux/**') != ''
+        run: |
+          shellcheck --version
+          shellcheck -s bash linux/*.sh linux/tests/*.sh
+
+      - name: Run linux/tests
+        if: hashFiles('linux/**') != ''
+        run: |
+          status=0
+          for t in linux/tests/*.sh; do
+            echo "::group::$t"
+            code=0
+            bash "$t" || code=$?
+            echo "::endgroup::"
+            if [ "$code" -ne 0 ]; then
+              echo "::error file=$t::$t failed (exit $code)"
+              status=1
+            fi
+          done
+          exit "$status"
+
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
@@ -178,3 +226,280 @@ jobs:
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
+
+  # Builds the workspace's Windows test binaries on Linux (cargo-xwin) and runs
+  # them under Wine. Runs beside the Windows job, not after it (no `needs:`).
+  # Default tests only, as the Windows job runs: those needing a D3D12 device
+  # get one in software (lavapipe). Doc tests are not run (the Windows job
+  # runs them).
+  wine-tests:
+    name: Wine Tests (Linux)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      # cargo-xwin downloads Microsoft's CRT and Windows SDK, and using it
+      # accepts Microsoft's license: https://go.microsoft.com/fwlink/?LinkId=2086102
+      # The project accepts it here, on purpose; the build refuses to start
+      # without this line.
+      MSVC_LICENSE_ACCEPTED: "true"
+      CARGO_XWIN_VERSION: v0.24.2
+      CARGO_XWIN_SHA256: b17075336a26dbbb11e6ad02c91b198da175f2fab7e252ca60cce532ab61337d
+      XWIN_ARCH: x86_64
+      DXC_RELEASE: v1.10.2611
+      DXC_ASSET: linux_dxc_2026_11_25.x86_x64.tar.gz
+      DXC_SHA256: 71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005
+      VKD3D_PROTON_VERSION: "3.2"
+      # WineHQ's development build for the runner's Ubuntu (26.04, resolute):
+      # its d3dcompiler uses vkd3d 2.2, as players' GE-Proton 11 does. Ubuntu's
+      # wine 10.0 (vkd3d 1.14) and WineHQ stable 11.0 (vkd3d 1.18) cannot
+      # compile some of larp-gpu's HLSL. A new runner image needs the matching
+      # build: https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine/
+      WINE_DEB: wine-devel_11.23~resolute-1_amd64.deb
+      WINE_DEB_SHA256: 96b0d8eee0d3028bbf919d6a6495b8596af3c67ba68a56f2a35e06ad203d8784
+      VKD3D_PROTON_SHA256: 48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect docs/locales-only PR (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
+          if [ -z "$NON_DOCS" ]; then
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore the Wine package
+        id: wine-cache
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/wine-deb
+          key: ${{ env.WINE_DEB }}
+
+      - name: Install Wine (WineHQ), LLVM and Mesa's lavapipe
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          deb="$HOME/wine-deb/$WINE_DEB"
+          if [ ! -f "$deb" ]; then
+            mkdir -p "$HOME/wine-deb"
+            curl -fsSL -o "$deb" \
+              "https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine/$WINE_DEB"
+          fi
+          echo "$WINE_DEB_SHA256  $deb" | sha256sum -c -
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang lld llvm libvulkan1 mesa-vulkan-drivers xvfb xauth
+          sudo apt-get install -y -q "$deb"
+          echo /opt/wine-devel/bin >> "$GITHUB_PATH"
+          /opt/wine-devel/bin/wine --version
+          grep -a -o -m 1 'vkd3d-shader [0-9.]* (Wine bundled)' \
+            /opt/wine-devel/lib/wine/x86_64-windows/wined3d.dll
+          clang --version | head -n 1
+          dpkg-query -W mesa-vulkan-drivers
+          dpkg -L mesa-vulkan-drivers | grep 'icd\.d/lvp_icd.*\.json$' > lvp-icd
+          echo "VK_DRIVER_FILES=$(cat lvp-icd)" >> "$GITHUB_ENV"
+          cat lvp-icd && rm lvp-icd
+
+      - name: Install Rust toolchain (rust-toolchain.toml) and cargo-xwin
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          test "$MSVC_LICENSE_ACCEPTED" = true
+          echo "XWIN_CACHE_DIR=$HOME/.xwin-cache" >> "$GITHUB_ENV"
+          rustup toolchain install
+          curl -fsSL -o cargo-xwin.tar.gz \
+            "https://github.com/rust-cross/cargo-xwin/releases/download/$CARGO_XWIN_VERSION/cargo-xwin-$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"
+          echo "$CARGO_XWIN_SHA256  cargo-xwin.tar.gz" | sha256sum -c -
+          tar -xzf cargo-xwin.tar.gz -C "$HOME/.cargo/bin" cargo-xwin
+          rm cargo-xwin.tar.gz
+          cargo xwin --version
+
+      # apps/larp's build script compiles the replacement shaders with dxc.
+      - name: Install dxc
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          curl -fsSL -o dxc.tar.gz \
+            "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_RELEASE/$DXC_ASSET"
+          echo "$DXC_SHA256  dxc.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/dxc"
+          tar -xzf dxc.tar.gz -C "$RUNNER_TEMP/dxc"
+          rm dxc.tar.gz
+          echo "DXC=$RUNNER_TEMP/dxc/bin/dxc" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/dxc/bin/dxc" --version
+
+      # Saved as soon as it is downloaded (a cold download took 8.5 min), so a
+      # later failing step does not throw it away.
+      - name: Restore Microsoft CRT and SDK
+        id: xwin-cache
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.xwin-cache
+          key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}
+
+      - name: Download Microsoft CRT and SDK
+        if: steps.filter.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
+        run: cargo xwin cache xwin
+
+      - name: Save Microsoft CRT and SDK
+        if: steps.filter.outputs.code_changed == 'true' && steps.xwin-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.xwin-cache
+          key: xwin-${{ env.CARGO_XWIN_VERSION }}-${{ env.XWIN_ARCH }}
+
+      - name: Cache Cargo dependencies
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build Windows test binaries
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          cargo xwin test --workspace --locked --no-run \
+            --target x86_64-pc-windows-msvc --message-format=json > "$RUNNER_TEMP/build.json"
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable)
+            | "\(.manifest_path)\t\(.executable)"' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/tests.tsv"
+          cat "$RUNNER_TEMP/tests.tsv"
+          if [ ! -s "$RUNNER_TEMP/tests.tsv" ]; then
+            echo "::error::no test binaries found in the cargo build output"
+            exit 1
+          fi
+
+      - name: Create a Wine prefix for this job
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          {
+            echo "WINEPREFIX=$RUNNER_TEMP/wineprefix"
+            echo "WINEDEBUG=-all"
+            echo "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d"
+          } >> "$GITHUB_ENV"
+          WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
+
+      # D3D12 for the tests that need a device: vkd3d-proton's d3d12 and
+      # d3d12core in the prefix (chosen over Wine's own in the test step), on
+      # Mesa's software Vulkan driver, lavapipe: no GPU needed.
+      - name: Install vkd3d-proton into the Wine prefix
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          v="$VKD3D_PROTON_VERSION"
+          curl -fsSL -o vkd3d-proton.tar.zst \
+            "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$v/vkd3d-proton-$v.tar.zst"
+          echo "$VKD3D_PROTON_SHA256  vkd3d-proton.tar.zst" | sha256sum -c -
+          tar --zstd -xf vkd3d-proton.tar.zst
+          cp "vkd3d-proton-$v/x64/d3d12.dll" "vkd3d-proton-$v/x64/d3d12core.dll" \
+            "$WINEPREFIX/drive_c/windows/system32/"
+          rm -r vkd3d-proton.tar.zst "vkd3d-proton-$v"
+
+      # Runs every binary, then fails if any failed. Wine can report exit 0
+      # for a binary that stopped partway, so a binary passes only with exit
+      # 0 and libtest's `test result: ok.` line.
+      # Under Xvfb: vkd3d-proton needs VK_KHR_win32_surface, which this Wine
+      # offers only with a display (without one, creating the Vulkan instance
+      # fails with VK_ERROR_EXTENSION_NOT_PRESENT).
+      - name: Run test binaries under Wine
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: xvfb-run --auto-servernum bash --noprofile --norc {0}
+        env:
+          WINEDLLOVERRIDES: mscoree,mshtml=;winemenubuilder.exe=d;d3d12,d3d12core=n
+          WINE_D3D_CONFIG: renderer=no3d
+          # VK_DRIVER_FILES (set at install) names lavapipe alone; the run
+          # below gives it to larp-shader's binaries only. lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps
+          # it at feature level 11_1, and FP32 denormal controls, so at shader
+          # model 6.0; larp-shader's device tests need 12_0 and 6.6. These make
+          # vkd3d-proton report them anyway: a test that depends on FP32
+          # denormals or tiled-resource behaviour may differ from hardware
+          # here (the Windows job runs the same tests on WARP).
+          VKD3D_FEATURE_LEVEL: "12_0"
+          VKD3D_SHADER_MODEL: "6_6"
+          VKD3D_SHADER_CACHE_PATH: "0"
+        run: |
+          set +e -u
+          expected="$(wc -l < "$RUNNER_TEMP/tests.tsv")"
+          if [ "$expected" -eq 0 ]; then
+            echo "::error::no test binaries found"
+            exit 1
+          fi
+          ran=0
+          table="| Test binary | Exit | Passed | Failed | Ignored | Skipped |"$'\n'"|---|---|---|---|---|---|"
+          bad=()
+          # lavapipe is the D3D12 device for larp-shader's binaries alone: their
+          # GPU tests make their own SM 6.6 device and need one. Every other
+          # binary runs with no Vulkan driver, as on a machine without a
+          # supported GPU: larp's host device refuses lavapipe (it lacks
+          # VK_KHR_fragment_shader_barycentric, so vkd3d-proton reports no
+          # SV_Barycentrics and turns its mesh shaders off as well), and in a
+          # test binary that refusal panics.
+          # Skipped on lavapipe: larp-shader tests whose "hardware" checks
+          # expect a real GPU's results. Under this Wine's DXGI every device
+          # looks the same, so lavapipe passes for the hardware adapter:
+          shader_skips=(
+            # WaveSize(32): lavapipe's only subgroup size is 8.
+            emit::buffer_tests::gpu::a7_mbcnt_all_ones_fast_path_eliminates_countbits
+            # max/min of +0 and -0: lavapipe's zero sign differs from a GPU's.
+            emit::buffer_tests::gpu::host_float_tests::fmax_fmin_bit0_matches_baseline_across_edge_cases
+            emit::buffer_tests::gpu::host_float_tests::med3_bit2_matches_baseline_for_all_permutations_and_edge_cases
+            # Point samples at lod 0.5: lavapipe reads another level than a GPU.
+            emit::buffer_tests::gpu::point_samples_on_a_texel_edge_read_the_texel_after_it
+          )
+          while IFS=$'\t' read -r manifest exe; do
+            name="$(basename "$exe")"
+            log="$RUNNER_TEMP/$name.log"
+            echo "::group::$name"
+            if [[ "$manifest" == */crates/larp-shader/Cargo.toml ]]; then
+              device=()
+              args=(--exact)
+              for t in "${shader_skips[@]}"; do args+=(--skip "$t"); done
+            else
+              device=(VK_LOADER_DRIVERS_DISABLE='*')
+              args=()
+            fi
+            (cd "$(dirname "$manifest")" &&
+              env "${device[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
+            code=$?
+            # A test binary's output is untrusted text: stop workflow-command
+            # processing while it is replayed (the token is unguessable).
+            token="$(openssl rand -hex 16)"
+            echo "::stop-commands::$token"
+            cat "$log"
+            echo "::$token::"
+            echo "::endgroup::"
+            ran=$((ran + 1))
+            result="$(grep '^test result: ' "$log")"
+            count() { sed -n "s/.* \([0-9]*\) $1.*/\1/p" <<< "$result"; }
+            if [ -n "$result" ]; then
+              row="| $name | $code | $(count passed) | $(count failed) | $(count ignored) | $(count filtered) |"
+            else
+              row="| $name | $code | no test result line | | | |"
+            fi
+            table+=$'\n'"$row"
+            if [ "$code" -ne 0 ] || ! grep -q '^test result: ok\.' "$log"; then
+              echo "::error::$name: exit $code; ${result:-no test result line}"
+              bad+=("$name")
+            fi
+          done < "$RUNNER_TEMP/tests.tsv"
+          wineserver -k
+          echo "$table"
+          echo "$table" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$ran" -lt "$expected" ]; then
+            echo "::error::ran $ran of $expected test binaries"
+            exit 1
+          fi
+          if [ ${#bad[@]} -ne 0 ]; then
+            echo "Failed under Wine: ${bad[*]}"
+            exit 1
+          fi
+

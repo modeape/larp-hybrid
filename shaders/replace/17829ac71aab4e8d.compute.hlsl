@@ -473,9 +473,9 @@ void comp_main()
                         if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
                             uint rq1_count = 0u;
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
+                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
                             RayDesc rq1_ray = { rq1_origin, _1082, rq1_direction, _1167 };
-                            rq1.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq1_ray);
+                            rq1.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq1_ray);
                             while (rq1.Proceed())
                             {
                                 // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
@@ -535,27 +535,9 @@ void comp_main()
                                     uint _3955 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                                     float4 _4018 = heap_tex2d(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_3931).Load<uint>(shifted(_3931, (min((_3923 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min(_3949, 2147483584u) >> 2u) * 4 + 0))), _3880, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 4u), 2147483584u) >> 2u) * 4 + 0))), _3922, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 8u), 2147483584u) >> 2u) * 4 + 0))), _3948, asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 16u), 2147483584u) >> 2u) * 4 + 0))), _3880, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 20u), 2147483584u) >> 2u) * 4 + 0))), _3922, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 24u), 2147483584u) >> 2u) * 4 + 0))), _3948, asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                     uint _4021 = asuint(_4018.x);
-                                    uint _4025 = _4021 & 2147483647u;
-                                    uint _4026 = _4025 - 939524096u;
-                                    uint _4032 = ((_4026 + 4095u) + ((_4026 >> 13u) & 1u)) >> 13u;
-                                    uint _4038 = _4025 >> 23u;
-                                    uint _4040 = 126u - _4038;
-                                    uint _4043 = (_4040 > 31u) ? 31u : _4040;
-                                    uint _4049 = (_4038 == 0u) ? 0u : ((_4025 & 8388607u) | 8388608u);
-                                    uint _4050 = _4049 >> _4043;
-                                    uint _4051 = _4043 - 1u;
                                     uint _4074 = asuint(_4018.y);
-                                    uint _4077 = _4074 & 2147483647u;
-                                    uint _4078 = _4077 - 939524096u;
-                                    uint _4083 = ((_4078 + 4095u) + ((_4078 >> 13u) & 1u)) >> 13u;
-                                    uint _4088 = _4077 >> 23u;
-                                    uint _4089 = 126u - _4088;
-                                    uint _4091 = (_4089 > 31u) ? 31u : _4089;
-                                    uint _4095 = (_4088 == 0u) ? 0u : ((_4077 & 8388607u) | 8388608u);
-                                    uint _4096 = _4095 >> _4091;
-                                    uint _4097 = _4091 - 1u;
                                     uint _4127 = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
-                                    uint _4135 = (((((_4025 > 2139095040u) ? (((_4025 >> 13u) & 1023u) | 32256u) : ((_4025 < 947912704u) ? (_4050 + (((_4049 >> _4051) & 1u) & (uint((_4049 & ((1u << _4051) - 1u)) != 0u) | (_4050 & 1u)))) : ((_4025 == 2139095040u) ? 31744u : ((_4032 >= 31744u) ? 31744u : _4032)))) | ((_4021 >> 16u) & 32768u)) | ((((_4077 > 2139095040u) ? (((_4077 >> 13u) & 1023u) | 32256u) : ((_4077 < 947912704u) ? (_4096 + (((_4095 >> _4097) & 1u) & (uint((_4095 & ((1u << _4097) - 1u)) != 0u) | (_4096 & 1u)))) : ((_4077 == 2139095040u) ? 31744u : ((_4083 >= 31744u) ? 31744u : _4083)))) | ((_4074 >> 16u) & 32768u)) << 16u)) >> 16u) & 65535u;
+                                    uint _4135 = ((uint(asuint16(float16_t(asfloat(_4021)))) | (uint(asuint16(float16_t(asfloat(_4074)))) << 16u)) >> 16u) & 65535u;
                                     _4143 = (_3669 && (_3670 && (_3672 && (spvUnpackHalf2x16(_4135).x >= asfloat(heap_srv_raw(_4127).Load<uint>(shifted(_4127, (min(((_3869 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
                                 }
                                 // J (0x15DC): v46 == -1 commits; the commit ends the lane's search.
@@ -686,9 +668,9 @@ void comp_main()
                                 if ((0.0f <= _1153) && (_1153 < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                                 {
                                     uint rq2_count = 0u;
-                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
                                     RayDesc rq2_ray = { rq2_origin, _1153, rq2_direction, _4636 };
-                                    rq2.TraceRayInline(scene1, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
+                                    rq2.TraceRayInline(scene1, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq2_ray);
                                     while (rq2.Proceed())
                                     {
                                         // The walk's stop: it counts its passes (v30) and ends the lane with nothing committed when
@@ -740,27 +722,9 @@ void comp_main()
                                             uint _7430 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                                             float4 _7492 = heap_tex2d(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_7406).Load<uint>(shifted(_7406, (min((_7398 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min(_7424, 2147483584u) >> 2u) * 4 + 0))), _7357, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 4u), 2147483584u) >> 2u) * 4 + 0))), _7397, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 8u), 2147483584u) >> 2u) * 4 + 0))), _7423, asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 16u), 2147483584u) >> 2u) * 4 + 0))), _7357, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 20u), 2147483584u) >> 2u) * 4 + 0))), _7397, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 24u), 2147483584u) >> 2u) * 4 + 0))), _7423, asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                             uint _7495 = asuint(_7492.x);
-                                            uint _7498 = _7495 & 2147483647u;
-                                            uint _7499 = _7498 - 939524096u;
-                                            uint _7504 = ((_7499 + 4095u) + ((_7499 >> 13u) & 1u)) >> 13u;
-                                            uint _7509 = _7498 >> 23u;
-                                            uint _7510 = 126u - _7509;
-                                            uint _7512 = (_7510 > 31u) ? 31u : _7510;
-                                            uint _7516 = (_7509 == 0u) ? 0u : ((_7498 & 8388607u) | 8388608u);
-                                            uint _7517 = _7516 >> _7512;
-                                            uint _7518 = _7512 - 1u;
                                             uint _7539 = asuint(_7492.y);
-                                            uint _7542 = _7539 & 2147483647u;
-                                            uint _7543 = _7542 - 939524096u;
-                                            uint _7548 = ((_7543 + 4095u) + ((_7543 >> 13u) & 1u)) >> 13u;
-                                            uint _7553 = _7542 >> 23u;
-                                            uint _7554 = 126u - _7553;
-                                            uint _7556 = (_7554 > 31u) ? 31u : _7554;
-                                            uint _7560 = (_7553 == 0u) ? 0u : ((_7542 & 8388607u) | 8388608u);
-                                            uint _7561 = _7560 >> _7556;
-                                            uint _7562 = _7556 - 1u;
                                             uint _7591 = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
-                                            uint _7599 = (((((_7498 > 2139095040u) ? (((_7498 >> 13u) & 1023u) | 32256u) : ((_7498 < 947912704u) ? (_7517 + (((_7516 >> _7518) & 1u) & (uint((_7516 & ((1u << _7518) - 1u)) != 0u) | (_7517 & 1u)))) : ((_7498 == 2139095040u) ? 31744u : ((_7504 >= 31744u) ? 31744u : _7504)))) | ((_7495 >> 16u) & 32768u)) | ((((_7542 > 2139095040u) ? (((_7542 >> 13u) & 1023u) | 32256u) : ((_7542 < 947912704u) ? (_7561 + (((_7560 >> _7562) & 1u) & (uint((_7560 & ((1u << _7562) - 1u)) != 0u) | (_7561 & 1u)))) : ((_7542 == 2139095040u) ? 31744u : ((_7548 >= 31744u) ? 31744u : _7548)))) | ((_7539 >> 16u) & 32768u)) << 16u)) >> 16u) & 65535u;
+                                            uint _7599 = ((uint(asuint16(float16_t(asfloat(_7495)))) | (uint(asuint16(float16_t(asfloat(_7539)))) << 16u)) >> 16u) & 65535u;
                                             _7607 = (_7150 && (_7151 && (_7153 && (spvUnpackHalf2x16(_7599).x >= asfloat(heap_srv_raw(_7591).Load<uint>(shifted(_7591, (min(((_7347 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
                                         }
                                         // J (0x2704): v45 == -1 commits; the commit ends the lane's search.

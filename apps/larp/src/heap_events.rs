@@ -120,6 +120,29 @@ impl Pool {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{AtomicUsize, Ordering, Pool};
+
+    #[test]
+    fn mark_selects_only_aligned_pages_inside_the_pool() {
+        let pool = Pool {
+            base: 0x1000,
+            page: 0x100,
+            marks: Box::new([AtomicUsize::new(0), AtomicUsize::new(0)]),
+        };
+
+        pool.mark(0x1000).unwrap().store(0x1010, Ordering::Relaxed);
+        pool.mark(0x1100).unwrap().store(0x1120, Ordering::Relaxed);
+        assert_eq!(pool.marks[0].load(Ordering::Relaxed), 0x1010);
+        assert_eq!(pool.marks[1].load(Ordering::Relaxed), 0x1120);
+
+        for address in [0x0f00, 0x0fff, 0x1001, 0x11ff, 0x1200] {
+            assert!(pool.mark(address).is_none(), "{address:#x}");
+        }
+    }
+}
+
 /// The detours' own state: how far each frame heap's write-back job went
 /// (per heap of `FrameHeapGlobals::written_back`, the base it wrote back
 /// from and the end of its range; (0, 0) none since the last flip), and the

@@ -48,13 +48,41 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
     };
     let host_of = |rest: &str| rest.split(['/', '\\']).next().unwrap_or("").to_string();
-    let path = if let Some(rest) = text.strip_prefix(r"\\?\") {
-        if !drive(rest) {
-            return Err(("unc".into(), host_of(rest.trim_start_matches("UNC\\"))));
+    let is_sep = |b: u8| b == b'\\' || b == b'/';
+    fn strip_unc_prefix(s: &str) -> &str {
+        match s.as_bytes().get(..4) {
+            Some(p) if p[..3].eq_ignore_ascii_case(b"UNC") && (p[3] == b'\\' || p[3] == b'/') => {
+                s[3..].trim_start_matches(['\\', '/'])
+            }
+            _ => s,
         }
-        text.clone()
-    } else if let Some(rest) = text.strip_prefix(r"\\").or_else(|| text.strip_prefix("//")) {
-        return Err(("unc".into(), host_of(rest)));
+    }
+    let path = if text
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| is_sep(p[0]) && is_sep(p[1]) && p[2] == b'?' && is_sep(p[3]))
+    {
+        let rest = &text[4..];
+        if !drive(rest) {
+            return Err((
+                "unc".into(),
+                host_of(strip_unc_prefix(rest.trim_start_matches(['\\', '/']))),
+            ));
+        }
+        format!(r"\\?\{}", rest.replace('/', "\\"))
+    } else if text
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|p| is_sep(p[0]) && is_sep(p[1]))
+    {
+        let rest = text.trim_start_matches(['\\', '/']);
+        let host = match rest.as_bytes().get(..2) {
+            Some(p) if p[0] == b'?' && is_sep(p[1]) => {
+                strip_unc_prefix(rest[1..].trim_start_matches(['\\', '/']))
+            }
+            _ => rest,
+        };
+        return Err(("unc".into(), host_of(host)));
     } else if drive(&text) {
         text.clone()
     } else if let Some((scheme, rest)) = text.split_once(':').filter(|(s, _)| {
@@ -473,7 +501,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::local;
+    use super::{local, with_nul};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -489,7 +517,10 @@ mod tests {
             r"movies\intro.mp4",
             "file:movies/intro.mp4",
         ] {
-            assert!(local(&wide(url)).is_ok(), "expected local URL to pass: {url}");
+            assert!(
+                local(&wide(url)).is_ok(),
+                "expected local URL to pass: {url}"
+            );
         }
     }
 
@@ -532,5 +563,40 @@ mod tests {
                 "expected UNC file: URL to be rejected: {url}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_mixed_slash_and_lowercase_unc_paths() {
+        for url in [
+            r"\/server\share\video.mp4",
+            r"/\server/share/video.mp4",
+            "///server/share/video.mp4",
+            r"\\?\unc\server\share\video.mp4",
+            r"\\?\UNC/server/share/video.mp4",
+            "//?/UNC/server/share/video.mp4",
+            r"\\?/UNC/server/share/video.mp4",
+            r"\/?/unc\server\share\video.mp4",
+            "///?/UNC/server/share/video.mp4",
+        ] {
+            assert_eq!(
+                local(&wide(url)),
+                Err(("unc".into(), "server".into())),
+                "expected UNC path to be rejected: {url}"
+            );
+        }
+        for url in [
+            r"\\?\C:\games\video.mp4",
+            "//?/C:/games/video.mp4",
+            r"\\?/C:/games/video.mp4",
+            r"\/?/C:\games\video.mp4",
+        ] {
+            assert_eq!(
+                local(&wide(url)),
+                Ok(with_nul(&wide(r"\\?\C:\games\video.mp4"))),
+                "expected extended drive path to pass: {url}"
+            );
+        }
+        assert!(local(&wide(r"\movies\intro.mp4")).is_ok());
+        assert!(local(&wide("/movies/intro.mp4")).is_ok());
     }
 }

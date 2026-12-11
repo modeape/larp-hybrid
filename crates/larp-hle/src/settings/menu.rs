@@ -148,6 +148,7 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
     cursor: [usize; PAGE_COUNT],
@@ -519,6 +520,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
+            #[cfg(windows)]
+            mouse::on_settings_opened();
             s.menu.swallow = None;
             show(s);
         }
@@ -552,9 +555,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
     if act != 0 {
         act_on(s, act);
-        if s.menu.open {
-            show(s);
-        }
+    }
+    if s.menu.open && (act != 0 || s.menu.playtime != crate::playtime::minutes(now)) {
+        show(s);
     }
     true
 }
@@ -1204,7 +1207,8 @@ fn show_controls(s: &State) {
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
             "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
+            mouse::default_hint_text(mouse::profile(), mouse::CONTROLS[i].key)
+                .unwrap_or_else(|| mouse::CONTROLS[i].default_text.to_owned())
         )
     } else {
         "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
@@ -1255,15 +1259,27 @@ fn show_controls(s: &State) {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
-    });
+    show_rows(rows, s);
+}
+
+pub(super) fn playtime_line(s: &State) -> Option<String> {
+    let minutes = s.menu.playtime?;
+    let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
+    let total = minutes.total.map_or_else(|| "?".to_owned(), time);
+    Some(larp_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]))
+}
+
+fn show_rows(mut rows: Vec<Row>, s: &State) {
+    if let Some(line) = playtime_line(s) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Dim)]));
+    }
+    overlay::show(Panel { columns: COLUMNS, rows });
 }
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &mut State) {
+    s.menu.playtime = crate::playtime::minutes(Instant::now());
     if s.menu.review.is_some() {
         super::recommend::show(s);
         return;
@@ -1426,10 +1442,7 @@ fn show_classic(s: &State) {
         larp_core::i18n::text("menu.hints.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
-    });
+    show_rows(rows, s);
 }
 
 #[cfg(test)]

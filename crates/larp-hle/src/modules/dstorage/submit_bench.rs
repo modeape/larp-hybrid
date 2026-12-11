@@ -8,6 +8,7 @@ fn benchmark_submit_capacity_with_real_commands() {
             lanes: Mutex::new(test_lanes(32 << 20)),
             work: Condvar::new(),
             finished: Condvar::new(),
+            workers_started: AtomicUsize::new(1),
         };
         scheduler.lock().lanes.insert(1, Lane::new(0, 4160));
         let mut growth = 0usize;

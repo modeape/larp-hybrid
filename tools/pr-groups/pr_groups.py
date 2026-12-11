@@ -13,6 +13,8 @@ BIG_PR_FILES = 40
 MIN_GRAPHQL_POINTS = 100
 REF_LIMIT = 8
 MAX_ROWS = 15
+# The keys --save-json writes (see normalize) and --from-json therefore expects.
+FETCHED_PR_KEYS = {"number", "title", "body", "author", "draft", "base", "additions", "deletions", "labels", "files", "commits"}
 
 QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
@@ -36,7 +38,8 @@ REF_WORDS = (
     r"duplicate of|follow[- ]up (?:to|of)|stacked on|depends on|based on"
 )
 SUPERSEDES_WORDS = r"supersede[sd]?|replace[sd]?"
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+# An unterminated comment runs to the end of the body, as it does when GitHub renders it.
+HTML_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 
 
 def number_re(words, repo=REPO):
@@ -73,22 +76,47 @@ def fetch_open_prs(repo):
         prs.extend(normalize(node) for node in page["nodes"])
         if not page["pageInfo"]["hasNextPage"]:
             return prs
-        cursor = page["pageInfo"]["endCursor"]
+        next_cursor = page["pageInfo"]["endCursor"]
+        if not next_cursor or next_cursor == cursor:
+            # Refetching the same page would loop forever, growing prs without bound.
+            sys.exit(f"gh api graphql pagination for {repo} did not advance (endCursor={next_cursor!r})")
+        cursor = next_cursor
+
+
+def _connection_nodes(connection):
+    # The labels/files connections are nullable in the GraphQL schema, and a
+    # connection's `nodes` may be null or contain nulls for deleted objects.
+    if not isinstance(connection, dict):
+        return []
+    return connection.get("nodes") or []
 
 
 def normalize(node):
+    author = node.get("author")
     return {
         "number": node["number"],
-        "title": node["title"] or "",
-        "body": node["body"] or "",
-        "author": (node.get("author") or {}).get("login", "ghost"),
+        "title": node.get("title") or "",
+        "body": node.get("body") or "",
+        "author": (author.get("login") if isinstance(author, dict) else None) or "ghost",
         "draft": node["isDraft"],
         "base": node["baseRefName"],
         "additions": node["additions"],
         "deletions": node["deletions"],
-        "labels": [label["name"] for label in node["labels"]["nodes"]],
-        "files": [f["path"] for f in node["files"]["nodes"]],
-        "commits": [c["commit"]["oid"] for c in node["commits"]["nodes"]],
+        "labels": [
+            label["name"]
+            for label in _connection_nodes(node.get("labels"))
+            if isinstance(label, dict) and label.get("name")
+        ],
+        "files": [
+            f["path"]
+            for f in _connection_nodes(node.get("files"))
+            if isinstance(f, dict) and f.get("path")
+        ],
+        "commits": [
+            c["commit"]["oid"]
+            for c in _connection_nodes(node.get("commits"))
+            if isinstance(c, dict) and isinstance(c.get("commit"), dict) and c["commit"].get("oid")
+        ],
     }
 
 
@@ -113,6 +141,14 @@ def supersedes(pr, repo=REPO):
     return {int(n) for n in pattern.findall(text(pr))} - {pr["number"]}
 
 
+def unique_prs(prs):
+    """One entry per PR number, later entries winning (as the by_number dicts already assumed).
+
+    Duplicate numbers arise when pagination overlaps a PR that changed between pages.
+    """
+    return list({p["number"]: p for p in prs}.values())
+
+
 def owners_by(prs, keys):
     owners = defaultdict(set)
     for p in prs:
@@ -129,6 +165,7 @@ def pairs(numbers):
 
 
 def find_links(prs, hub_limit=HUB_LIMIT, ref_limit=REF_LIMIT, big_pr_files=BIG_PR_FILES, repo=REPO):
+    prs = unique_prs(prs)
     by_number = {p["number"]: p for p in prs}
     base = {p["number"]: p["base"] for p in prs}
     links = defaultdict(lambda: {"files": set(), "refs": set(), "stack": False, "supersedes": False})
@@ -166,6 +203,7 @@ def is_strong(info, min_files):
 
 
 def find_groups(prs, links, min_files=2):
+    prs = unique_prs(prs)
     parent = {p["number"]: p["number"] for p in prs}
 
     def root(n):
@@ -197,6 +235,11 @@ def score(info):
     return 100 * info["stack"] + 50 * info["supersedes"] + 10 * len(info["refs"]) + len(info["files"])
 
 
+def code_span(path):
+    """A path in backticks that cannot break out of its own span."""
+    return "`" + path.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("`", "'") + "`"
+
+
 def reason(info):
     parts = []
     if info["stack"]:
@@ -207,29 +250,41 @@ def reason(info):
         parts.append("refs " + ", ".join(f"#{r}" for r in sorted(info["refs"])))
     if info["files"]:
         files = sorted(info["files"])
-        shown = ", ".join(f"`{f}`" for f in files[:3])
+        shown = ", ".join(code_span(f) for f in files[:3])
         parts.append(f"files {shown}" + (f" (+{len(files) - 3})" if len(files) > 3 else ""))
     return "; ".join(parts)
 
 
 def cell(text):
-    return text.replace("|", "\\|").replace("@", "@​").replace("<", "&lt;").replace("\n", " ")
+    # Backslash first: an existing `\|` must not turn into `\\|`, which Markdown
+    # reads as a literal backslash followed by a cell break. \r is a line
+    # ending too, alone or as part of \r\n, so it cannot survive into a row.
+    return (
+        text.replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("@", "@​")
+        .replace("<", "&lt;")
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
 
 def goal(pr):
-    goals = [label for label in pr["labels"] if label.startswith("goal:")]
+    goals = [label for label in pr["labels"] if isinstance(label, str) and label.lower().startswith("goal:")]
     return goals[0] if goals else "no goal"
 
 
 def state(pr):
+    labels = [label for label in pr["labels"] if isinstance(label, str)]
     flags = ["draft"] if pr["draft"] else []
-    flags += [label for label in pr["labels"] if label.startswith("pr:") or label in ("parked", "declined", "reviewed-ready")]
+    flags += [label for label in labels if label.lower().startswith("pr:") or label.lower() in ("parked", "declined", "reviewed-ready")]
     return ", ".join(flags) or "open"
 
 
 def row(pr, extra=""):
     size = f"+{pr['additions']}/-{pr['deletions']}"
-    return f"| #{pr['number']} | {cell(pr['title'][:80])} | {cell(pr['author'])} | {goal(pr)} | {state(pr)} | {size} |{extra}"
+    return f"| #{pr['number']} | {cell(pr['title'][:80])} | {cell(pr['author'])} | {cell(goal(pr))} | {cell(state(pr))} | {size} |{extra}"
 
 
 def group_reason(group, links):
@@ -243,7 +298,7 @@ def group_reason(group, links):
     if refs_seen:
         parts.append("refs " + ", ".join(f"#{r}" for r, _ in refs_seen.most_common(4)))
     if files:
-        parts.append("files " + ", ".join(f"`{f}`" for f, _ in files.most_common(4)))
+        parts.append("files " + ", ".join(code_span(f) for f, _ in files.most_common(4)))
     return "; ".join(parts)
 
 
@@ -254,6 +309,7 @@ def hub_files(prs, hub_limit=HUB_LIMIT, limit=15):
 
 
 def render_report(prs, links, groups):
+    prs = unique_prs(prs)
     by_number = {p["number"]: p for p in prs}
     grouped = sum(len(g) for g in groups)
     lines = [
@@ -266,7 +322,7 @@ def render_report(prs, links, groups):
     for i, group in enumerate(groups, 1):
         goals = Counter(goal(by_number[n]) for n in group)
         lines += [
-            f"## Group {i}: {len(group)} PRs ({', '.join(g for g, _ in goals.most_common(3))})",
+            f"## Group {i}: {len(group)} PRs ({', '.join(cell(g) for g, _ in goals.most_common(3))})",
             "",
             f"Linked by: {group_reason(group, links)}",
             "",
@@ -281,7 +337,7 @@ def render_report(prs, links, groups):
         f"Changed by more than {HUB_LIMIT} open PRs, so they don't group PRs. Check them by hand.",
         "",
     ]
-    lines += [f"- `{path}` ({len(nums)}): " + " ".join(f"#{n}" for n in nums) for path, nums in hub_files(prs)]
+    lines += [f"- {code_span(path)} ({len(nums)}): " + " ".join(f"#{n}" for n in nums) for path, nums in hub_files(prs)]
     return "\n".join(lines)
 
 
@@ -335,13 +391,19 @@ def main(argv=None):
         parser.error("--post needs --pr")
 
     if args.from_json:
-        with open(args.from_json, encoding="utf-8") as f:
-            prs = json.load(f)
+        try:
+            with open(args.from_json, encoding="utf-8") as f:
+                prs = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit(f"failed to read PRs from {args.from_json}: {e}")
+        if not isinstance(prs, list) or not all(isinstance(p, dict) and FETCHED_PR_KEYS <= p.keys() for p in prs):
+            sys.exit(f"expected a JSON list of PR objects in {args.from_json}")
     elif args.post and graphql_remaining() < MIN_GRAPHQL_POINTS:
         print(f"Skipped #{args.pr}: GraphQL rate limit is nearly used up; the next CI run refreshes it.")
         return 0
     else:
         prs = fetch_open_prs(args.repo)
+    prs = unique_prs(prs)
     if args.save_json:
         with open(args.save_json, "w", encoding="utf-8") as f:
             json.dump(prs, f)

@@ -36,10 +36,35 @@ static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64
 fn on_demand(frame: u64) -> bool {
     static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
-        std::env::var("LARP_CAPTURE_FRAMES").ok().and_then(|n| n.parse().ok()).filter(|&n| n != 0).unwrap_or(1)
+        parse_capture_frames(std::env::var("LARP_CAPTURE_FRAMES").ok().as_deref())
     });
     let now = NOW.load(std::sync::atomic::Ordering::Relaxed);
     now != u64::MAX && frame >= now && frame - now < frames
+}
+
+/// `LARP_CAPTURE_FRAMES` as the run of frames asked for on demand ([`on_demand`]),
+/// 1 when unset, not a number or 0. Trimmed like the other env numbers:
+/// `set LARP_CAPTURE_FRAMES=8 ` in cmd keeps the space, and a padded number
+/// must still be read.
+fn parse_capture_frames(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n != 0).unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_capture_frames;
+
+    #[test]
+    fn parse_capture_frames_reads_a_padded_number_and_defaults_to_1() {
+        assert_eq!(parse_capture_frames(None), 1);
+        assert_eq!(parse_capture_frames(Some("8")), 8);
+        assert_eq!(parse_capture_frames(Some(" 8 ")), 8);
+        assert_eq!(parse_capture_frames(Some("8 ")), 8);
+        assert_eq!(parse_capture_frames(Some("0")), 1);
+        assert_eq!(parse_capture_frames(Some("0 ")), 1);
+        assert_eq!(parse_capture_frames(Some("soon")), 1);
+        assert_eq!(parse_capture_frames(Some("-1")), 1);
+    }
 }
 
 /// The capture key was pressed (`larp_hle`'s input: F7, in builds with
@@ -463,11 +488,13 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Read `LARP_DUMP_TARGETS` first: behind `||` (and behind `recorded`
+    // and `folder`) it was never read -- and never warned on an unknown
+    // word -- while no frame was recorded, no folder was set, or a frame
+    // was asked for on demand.
+    let all = *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS"));
     // `recorded` first: its `listed` is what finds the file.
-    recorded(window).is_some_and(|frame| {
-        folder().is_some()
-            && (on_demand(frame) || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
-    })
+    recorded(window).is_some_and(|frame| folder().is_some() && (on_demand(frame) || all))
 }
 
 #[cfg(feature = "diagnostics")]

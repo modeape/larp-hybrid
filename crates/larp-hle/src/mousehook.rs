@@ -40,9 +40,10 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 
-const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
-const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
-const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+/// The weapon / equipment / radio wheel.
+const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
+const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
+const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -396,6 +397,14 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::parse_direct_camera;
+
+    /// The HUD names hash to the values the title's HUD manager keys by.
+    #[test]
+    fn hud_names_hash_to_the_titles_keys() {
+        assert_eq!(super::HUD_QUICK_SELECT, 0x2c79_0e9c);
+        assert_eq!(super::HUD_PAUSE_MENU, 0x01c4_6ad2);
+        assert_eq!(super::HUD_SHOP_MENU, 0x4ce0_2008);
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

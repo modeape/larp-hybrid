@@ -330,7 +330,7 @@ impl Drs {
         if !same_profile {
             eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
         }
-        Ok((bytes.map(|b| b >> 20), same_profile))
+        Ok((bytes.map(heap_mib), same_profile))
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
@@ -417,9 +417,31 @@ impl Drop for Drs {
     }
 }
 
+/// Bytes to MiB, rounded to nearest, so a heap the driver reports at a size
+/// that is not a whole MiB shows the closest MiB instead of a truncated one.
+fn heap_mib(bytes: u32) -> u32 {
+    // u32 bytes + half a MiB cannot overflow u64; the result fits u32.
+    // Nearest-rounding can move a non-MiB-granular size across a whole MiB
+    // (1023.5 -> 1024); driver DRS sizes are MiB-granular in practice, so
+    // this is informational only.
+    (((bytes as u64) + (1 << 19)) >> 20) as u32
+}
+
 fn describe(value: Option<u32>) -> String {
     match value {
-        Some(bytes) => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
+        Some(bytes) if bytes % (1 << 20) == 0 => {
+            format!("{} MiB (0x{bytes:08X})", bytes >> 20)
+        }
+        Some(bytes) => {
+            // 2 decimals, trailing zeros trimmed: a driver value one byte off
+            // a round MiB shows "1.75", not 17 digits of f64 noise.
+            let mib = bytes as f64 / (1u64 << 20) as f64;
+            let text = format!("{mib:.2}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned();
+            format!("{text} MiB (0x{bytes:08X})")
+        }
         None => "not set (the driver's 512 MiB)".to_owned(),
     }
 }
@@ -427,8 +449,27 @@ fn describe(value: Option<u32>) -> String {
 pub fn status(extra: &[String]) -> Result<()> {
     let names = status_names(&own_path()?, extra)?;
     let drs = Drs::open()?;
-    for exe in names {
-        drs.report_heap(&exe, None)?;
+    report_each(&names, |exe| drs.report_heap(exe, None).map(drop), |row| println!("{row}"))
+}
+
+/// Runs `report` for every exe of `larp nv-profile --status`. A query that
+/// fails for one exe becomes that exe's row and the loop moves on, so the
+/// driver refusing one answer does not hide the exes after it. The command
+/// still fails if any query failed, so scripts keep a non-zero exit.
+fn report_each(
+    exes: &[String],
+    mut report: impl FnMut(&str) -> Result<()>,
+    mut emit: impl FnMut(&str),
+) -> Result<()> {
+    let mut failed = 0usize;
+    for exe in exes {
+        if let Err(problem) = report(exe) {
+            failed += 1;
+            emit(&format!("{exe}: could not be read ({problem})"));
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} profile queries failed", exes.len());
     }
     Ok(())
 }
@@ -530,6 +571,27 @@ mod tests {
     }
 
     #[test]
+    fn describe_keeps_whole_mib_reports_byte_identical() {
+        // The only values `larp nv-profile` itself writes (SIZES_MB).
+        assert_eq!(describe(Some(1024 << 20)), "1024 MiB (0x40000000)");
+        assert_eq!(describe(Some(2048 << 20)), "2048 MiB (0x80000000)");
+        assert_eq!(describe(None), "not set (the driver's 512 MiB)");
+    }
+
+    #[test]
+    fn describe_shows_a_fractional_heap_exactly() {
+        // 1_835_008 = 0x1C0000 = 1.75 MiB exactly. Pre-fix this truncated to
+        // "1 MiB (0x001C0000)"; the driver's real size must not be understated.
+        assert_eq!(describe(Some(1_835_008)), "1.75 MiB (0x001C0000)");
+        // One byte off: capped at 2 decimals, not 17 digits of f64 noise.
+        assert_eq!(describe(Some(1_835_009)), "1.75 MiB (0x001C0001)");
+        // The startup advisor's value rounds to nearest MiB, not truncates.
+        assert_eq!(heap_mib(1_835_008), 2);
+        assert_eq!(heap_mib(1024 << 20), 1024);
+        assert_eq!(heap_mib(2048 << 20), 2048);
+    }
+
+    #[test]
     fn the_effective_match_is_not_replaced_by_the_install_targets_match() {
         let path = r"C:\Games\larp.exe";
         let app = |id, name: &str| MatchedApp { profile: std::ptr::without_provenance_mut(id), name: name.to_owned() };
@@ -556,5 +618,63 @@ mod tests {
         assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn status_reads_every_exe_when_all_queries_succeed() {
+        let (mut queried, mut emitted) = (Vec::new(), Vec::<String>::new());
+        report_each(
+            &names(&["larp.exe", "other.exe"]),
+            |exe| {
+                queried.push(exe.to_string());
+                Ok(())
+            },
+            |row| emitted.push(row.to_string()),
+        )
+        .unwrap();
+        assert_eq!(queried, ["larp.exe", "other.exe"]);
+        assert!(emitted.is_empty(), "{emitted:?}");
+    }
+
+    #[test]
+    fn a_failed_query_is_reported_and_the_exes_after_it_are_still_read() {
+        let (mut queried, mut emitted) = (Vec::new(), Vec::<String>::new());
+        let err = report_each(
+            &names(&["larp.exe", "other.exe", "third.exe"]),
+            |exe| {
+                queried.push(exe.to_string());
+                if exe == "other.exe" {
+                    bail!("NvAPI_DRS_FindApplicationByName(other.exe) failed (-1)");
+                }
+                Ok(())
+            },
+            |row| emitted.push(row.to_string()),
+        )
+        .expect_err("a failed query must fail the command");
+        assert_eq!(queried, ["larp.exe", "other.exe", "third.exe"]);
+        assert_eq!(
+            emitted,
+            ["other.exe: could not be read (NvAPI_DRS_FindApplicationByName(other.exe) failed (-1))"]
+        );
+        assert_eq!(err.to_string(), "1 of 3 profile queries failed");
+    }
+
+    #[test]
+    fn every_failed_query_gets_a_row() {
+        let mut emitted = Vec::<String>::new();
+        let err = report_each(
+            &names(&["larp.exe", "other.exe"]),
+            |exe| bail!("NvAPI_DRS_GetSetting({exe}) failed (-160)"),
+            |row| emitted.push(row.to_string()),
+        )
+        .expect_err("all failed");
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted[0].starts_with("larp.exe: could not be read ("), "{emitted:?}");
+        assert!(emitted[1].starts_with("other.exe: could not be read ("), "{emitted:?}");
+        assert_eq!(err.to_string(), "2 of 2 profile queries failed");
     }
 }

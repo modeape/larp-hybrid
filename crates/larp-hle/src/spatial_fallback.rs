@@ -6,12 +6,11 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return, with one log line (no behavior change on working
-//! setups).
+//! A successful default initialization clears any previous warning streak and
+//! logs the success without probing the endpoint.
 //!
 //! Failure path (`ret == 0`):
-//! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
+//! 1. Probes the failed `IMMDevice` and reports changes or periodic counts,
 //!    naming the failing read-only COM step and `HRESULT` when
 //!    `Activate(ISpatialAudioClient)`, `GetSupportedAudioObjectFormatEnumerator`,
 //!    `GetCount`, `GetFormat(0)`, or `IsAudioObjectFormatSupported` fails, or
@@ -188,6 +187,8 @@ unsafe extern "system" fn hook_spatial_init(
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
+    #[cfg(windows)]
+    let ret = win_probe::DEFAULT_WARNINGS.finish_init(ret);
     if ret & 0xFF != 0 {
         // Said each time (the start, and each change of playback device): a
         // report of missing sounds otherwise cannot tell this path from the
@@ -211,7 +212,7 @@ unsafe extern "system" fn hook_spatial_init(
             // SAFETY: inside the title's audio init call with valid arguments.
             unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
         })) {
-            Ok(recovered) => recovered,
+            Ok(recovered) => win_probe::DEFAULT_WARNINGS.finish_init(recovered),
             Err(_) => {
                 tracing::warn!("audio: panic during spatial audio fallback recovery");
                 0
@@ -272,7 +273,9 @@ impl SpatialStep {
 mod win_probe {
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
+    use std::sync::{Mutex, OnceLock};
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
@@ -301,7 +304,7 @@ mod win_probe {
         pid: 0,
     };
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct MixFormatInfo {
         channels: u16,
         sample_rate: u32,
@@ -309,12 +312,85 @@ mod win_probe {
         format_tag: u16,
     }
 
+    #[derive(Clone, PartialEq, Eq)]
     struct DeviceProbe {
         id: Option<String>,
         friendly_name: Option<String>,
         form_factor: Option<u32>,
         mix_format: Option<MixFormatInfo>,
         spatial: SpatialStep,
+    }
+
+    struct LastWarning {
+        probe: DeviceProbe,
+        emitted_at: Instant,
+        pending: u32,
+    }
+
+    #[derive(Default)]
+    pub(super) struct FailureWarnings(OnceLock<Mutex<Option<LastWarning>>>);
+
+    pub(super) static DEFAULT_WARNINGS: FailureWarnings = FailureWarnings(OnceLock::new());
+
+    impl FailureWarnings {
+        fn count(&self, probe: &DeviceProbe, now: Instant) -> Option<u32> {
+            let state = self.0.get_or_init(Mutex::default);
+            let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(last) = state.as_mut()
+                && last.probe == *probe
+            {
+                last.pending = last.pending.saturating_add(1);
+                if now.saturating_duration_since(last.emitted_at) < Duration::from_secs(30) {
+                    return None;
+                }
+                last.emitted_at = now;
+                return Some(std::mem::take(&mut last.pending));
+            }
+            *state = Some(LastWarning {
+                probe: probe.clone(),
+                emitted_at: now,
+                pending: 0,
+            });
+            Some(1)
+        }
+
+        pub(super) fn finish_init(&self, result: u32) -> u32 {
+            if result & 0xFF != 0
+                && let Some(state) = self.0.get()
+            {
+                state.lock().unwrap_or_else(|err| err.into_inner()).take();
+            }
+            result
+        }
+    }
+
+    fn warn_default_failure(probe: &DeviceProbe) {
+        let Some(attempts) = DEFAULT_WARNINGS.count(probe, Instant::now()) else {
+            return;
+        };
+        let (failing_step, hr, fmt_count) = probe.spatial.summary();
+        let mix_desc = match probe.mix_format {
+            Some(m) => format!(
+                "{}ch {}Hz {}bit tag=0x{:04x}",
+                m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
+            ),
+            None => "unavailable".to_string(),
+        };
+        let hr_desc = match hr {
+            Some(code) => format!("0x{code:08x}"),
+            None => "unavailable".to_string(),
+        };
+        tracing::warn!(
+            endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+            endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
+            form_factor = ?probe.form_factor,
+            mix_format = %mix_desc,
+            failing_step,
+            hresult = %hr_desc,
+            spatial_formats = fmt_count,
+            attempts_since_report = attempts,
+            "audio: spatial init failed on default endpoint"
+        );
     }
 
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
@@ -441,28 +517,7 @@ mod win_probe {
             let borrowed: ManuallyDrop<IMMDevice> =
                 ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
             let probe = unsafe { probe_device(&borrowed) };
-            let (failing_step, hr, fmt_count) = probe.spatial.summary();
-            let mix_desc = match probe.mix_format {
-                Some(m) => format!(
-                    "{}ch {}Hz {}bit tag=0x{:04x}",
-                    m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
-                ),
-                None => "unavailable".to_string(),
-            };
-            let hr_desc = match hr {
-                Some(code) => format!("0x{code:08x}"),
-                None => "unavailable".to_string(),
-            };
-            tracing::warn!(
-                endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
-                endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
-                form_factor = ?probe.form_factor,
-                mix_format = %mix_desc,
-                failing_step,
-                hresult = %hr_desc,
-                spatial_formats = fmt_count,
-                "audio: spatial init failed on default endpoint"
-            );
+            warn_default_failure(&probe);
 
             // (b) Same-device stereo retry if ISpatialAudioClient itself works.
             if probe.spatial.ready() {
@@ -565,6 +620,58 @@ mod win_probe {
         }
 
         0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn counts_identical_warnings_and_reports_changed_probes_immediately() {
+            let warnings = FailureWarnings::default();
+            let start = Instant::now();
+            let mut probe = DeviceProbe {
+                id: Some("headset".into()),
+                friendly_name: None,
+                form_factor: None,
+                mix_format: None,
+                spatial: SpatialStep::PostFormatStage { format_count: 1 },
+            };
+            assert_eq!(warnings.count(&probe, start), Some(1));
+            let before = start + Duration::from_secs(29);
+            for _ in 0..99 {
+                assert_eq!(warnings.count(&probe, before), None);
+            }
+            let next = start + Duration::from_secs(30);
+            assert_eq!(warnings.count(&probe, next), Some(100));
+            assert_eq!(warnings.count(&probe, next), None);
+            let later = next + Duration::from_secs(60);
+            assert_eq!(warnings.count(&probe, later), Some(2));
+            probe.id = Some("speakers".into());
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.spatial = SpatialStep::ActivateFailed(1);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.spatial = SpatialStep::ActivateFailed(2);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            probe.mix_format = Some(MixFormatInfo {
+                channels: 2,
+                sample_rate: 48000,
+                bits_per_sample: 32,
+                format_tag: 3,
+            });
+            assert_eq!(warnings.count(&probe, later), Some(1));
+            assert_eq!(warnings.finish_init(0x100), 0x100);
+            assert_eq!(warnings.count(&probe, later), None);
+            assert_eq!(warnings.finish_init(0x101), 0x101);
+            assert_eq!(warnings.count(&probe, later), Some(1));
+        }
+
+        #[test]
+        fn successful_default_init_does_not_create_warning_state() {
+            let warnings = FailureWarnings::default();
+            assert_eq!(warnings.finish_init(1), 1);
+            assert!(warnings.0.get().is_none());
+        }
     }
 }
 

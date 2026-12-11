@@ -446,13 +446,17 @@ impl Global {
     /// alone, and NO_ACCESS is no global barrier's.
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
-        }
         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
             return false;
         }
-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
+        if before == ACCESS_COMMON {
+            return after == ACCESS_COMMON;
+        }
+        let all_textures = LAYOUTS.iter().fold(0, |all, l| all | l);
+        if after == ACCESS_COMMON {
+            return (before & all_textures) & !LAYOUTS[0] == 0;
+        }
+        let textures = (before | after) & all_textures;
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
@@ -460,6 +464,18 @@ impl Global {
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
+    }
+
+    /// Whether `self` enforces every synchronization and cache-visibility edge
+    /// that `other` enforces when both appear in the same `Barrier` call (after
+    /// [`Read::host_access`] has normalized access pairs).
+    fn subsumes(self, other: Global) -> bool {
+        let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
+        let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
     }
 
     #[cfg(feature = "diagnostics")]
@@ -744,6 +760,41 @@ impl Read {
         }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
+    }
+
+    /// Removes duplicate and strictly subsumed global barriers within a single
+    /// `Barrier` call in place.
+    ///
+    /// Title `GROUP_BUFFER` batches commonly carry many per-buffer barriers with
+    /// identical `(sync, access)` masks, all of which map to global barriers on
+    /// the host. Coalescing them after [`Self::widen`] and [`Self::host_access`]
+    /// sends only the minimal incomparable set to `ID3D12GraphicsCommandList7::Barrier`.
+    fn coalesce_globals(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        if self.kept.contains(&FULL) {
+            self.kept.clear();
+            self.kept.push(FULL);
+            return;
+        }
+        let mut write = 0usize;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if self.kept[..write].iter().any(|prev| prev.subsumes(g)) {
+                continue;
+            }
+            let mut keep = 0usize;
+            for i in 0..write {
+                if !g.subsumes(self.kept[i]) {
+                    self.kept[keep] = self.kept[i];
+                    keep += 1;
+                }
+            }
+            self.kept[keep] = g;
+            write = keep + 1;
+        }
+        self.kept.truncate(write);
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -1035,6 +1086,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1393,6 +1445,101 @@ pub(crate) fn sync_seen(list: &HostList, cache: bool, flags: u32, control: u32, 
     });
 }
 
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{
+        ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT,
+        ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, FULL, Global, Read, SYNC_ALL,
+        SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_EXECUTE_INDIRECT,
+    };
+
+    #[test]
+    fn duplicate_global_barriers_collapse_to_one() {
+        let g = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut read = Read { kept: vec![g; 32], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![g]);
+    }
+
+    #[test]
+    fn full_barrier_subsumes_all_others() {
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        let mut read = Read { kept: vec![narrow, FULL, narrow], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn broader_barrier_subsumes_narrower_in_either_order() {
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let broad = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+
+        let mut forward = Read { kept: vec![broad, narrow], ..Default::default() };
+        forward.coalesce_globals();
+        assert_eq!(forward.kept, vec![broad]);
+
+        let mut reverse = Read { kept: vec![narrow, broad], ..Default::default() };
+        reverse.coalesce_globals();
+        assert_eq!(reverse.kept, vec![broad]);
+    }
+
+    #[test]
+    fn incomparable_barriers_are_both_preserved() {
+        let a = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        let mut read = Read { kept: vec![a, b, a, b], ..Default::default() };
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![a, b]);
+    }
+
+    #[test]
+    fn specific_access_never_subsumes_access_common_and_widen_coalesces() {
+        let specific = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let common = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert!(!specific.subsumes(common));
+        assert!(common.subsumes(specific));
+
+        // After widen(), an execute-indirect barrier and an already-widened one match and merge.
+        let raw_indirect = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let pre_widened = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        };
+        let mut read = Read { kept: vec![raw_indirect, pre_widened], ..Default::default() };
+        read.widen();
+        read.host_access();
+        read.coalesce_globals();
+        assert_eq!(read.kept, vec![pre_widened]);
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats {
     use std::collections::HashMap;
@@ -1657,5 +1804,38 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn global_takes_rejects_non_common_layout_transitions_to_common() {
+        const ACCESS_RENDER_TARGET: u32 = 0x8;
+        const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+        const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+        let g = |access| Global { sync: [SYNC_ALL, SYNC_ALL], access };
+
+        assert!(!g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_DEPTH_STENCIL_READ, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_RENDER_TARGET, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_RESOLVE_DEST, ACCESS_COMMON]).global_takes());
+        assert!(!g([ACCESS_COMMON, ACCESS_COPY_SOURCE]).global_takes());
+
+        assert!(g([ACCESS_COMMON, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]).global_takes());
+        assert!(g([ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]).global_takes());
+        assert!(g([0x2, ACCESS_COMMON]).global_takes());
+    }
+
+    #[test]
+    fn host_access_rewrites_depth_stencil_write_to_common_global_barrier() {
+        let mut r = Read::default();
+        r.take(Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
+        });
+        r.host_access();
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert_eq!(r.any_access, 1);
     }
 }

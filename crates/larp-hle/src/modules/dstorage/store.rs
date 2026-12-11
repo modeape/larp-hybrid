@@ -165,7 +165,9 @@ struct Loc {
 
 impl Loc {
     fn record_len(&self) -> u64 {
-        (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
+        // In u64, not usize: a corrupt index record's `path_len` and `len`
+        // must not wrap the sum (and thus the bounds check) on 32-bit.
+        RECORD_HEAD as u64 + u64::from(self.path_len) + u64::from(self.len)
     }
 }
 
@@ -1163,6 +1165,52 @@ mod tests {
         assert!(w_a.get_from(&store).is_none());
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
+    }
+
+    #[test]
+    fn record_len_sums_in_u64_so_corrupt_lengths_cannot_wrap_the_bounds_check() {
+        // A corrupt index record with valid own-CRC but u32::MAX lengths.
+        let loc = Loc {
+            offset: HEADER,
+            path_len: u32::MAX,
+            len: u32::MAX,
+            crc: 0,
+        };
+        // The pre-fix sum in usize wrapped on 32-bit (56 + u32::MAX + u32::MAX
+        // is 54 mod 2^32), making `offset + record_len()` fit inside a small
+        // data file.
+        assert_eq!(loc.record_len(), RECORD_HEAD as u64 + 2 * u64::from(u32::MAX));
+        assert!(loc.offset.saturating_add(loc.record_len()) > 1024);
+
+        // End to end: load() must reject the record regardless of pointer width.
+        let dir = TempDir::new("record-len-u64");
+        let store = Store::new(&dir.0, 16 << 20);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let file = fake_file("G:\\data\\wrap.rpf");
+        let payload = vec![0x7Eu8; 256];
+        let entry = make_entry(&file, 0x100, payload.clone());
+        let mut write_buf = Vec::new();
+        append_entry(&store, &mut files, &entry, &mut write_buf).expect("write entry");
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+
+        // Rewrite the single index record with the corrupt lengths, keeping a
+        // valid own-CRC over record[..INDEX_RECORD - 4].
+        let mut record = vec![0u8; INDEX_RECORD];
+        read_all_at(&OpenOptions::new().read(true).open(dir.0.join("index.bin")).expect("open index"), &mut record, HEADER).expect("read record");
+        record[KEY + 8..KEY + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        record[KEY + 12..KEY + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+        record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
+        write_all_at(&OpenOptions::new().write(true).open(dir.0.join("index.bin")).expect("open index"), &record, HEADER).expect("write record");
+
+        let reloaded = Store::new(&dir.0, 16 << 20);
+        let files = load(&reloaded, &dir.0).expect("reload store");
+        // The corrupt record is rejected: the index holds no entry at all.
+        assert!(reloaded.index.read().unwrap().is_empty());
+        // The only record was rejected, so the data was cut back to the
+        // header: a wrapped `data_end` would have left bytes past it.
+        assert_eq!(files.data_end, HEADER);
     }
 
     #[test]

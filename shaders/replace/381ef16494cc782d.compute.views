@@ -3,7 +3,7 @@
 # All three are loaded from the table at root parameter 1; the translation's address words of each are its
 # user data dwords Other(257) and Other(258) at 1/<dword>.
 # `positions`: the top levels' instance arrays of views 0 and 1 are bound at u248 and u249 and the pool of the
-# copies at u254 (and the counters at u252), which the program reads; sites 1-6 read positions, site 7 none.
+# copies at u254 (and, in a diagnostics build, the counters at u252), which the program reads; sites 1-6 read positions, site 7 none.
 # view 0 (t248): +0x40 (console s_load_dwordx4 s[24:27] at 0x6D4), sites 1, 2, 4 and 6.
 0 1 16 positions
 # view 1 (t249): +0x60 (s_load_dwordx4 s[28:31] at 0x6DC), sites 3 and 5.

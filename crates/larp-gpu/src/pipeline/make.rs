@@ -649,6 +649,22 @@ fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
 }
 
+/// The pipeline worker count asked for in the settings file's `[layer]`
+/// `preload_threads`, set once at startup (`larp run` reads it there, as it
+/// reads `keep_graphics_pipelines`). `LARP_PRELOAD_THREADS` (or
+/// `LARP_PRELOAD_CPU`) still wins over it in [`worker_count`].
+static PRELOAD_THREADS: OnceLock<Option<String>> = OnceLock::new();
+
+/// Sets the settings file's pipeline worker count before any host pipelines
+/// are created, as [`configure_graphics_pipeline_residency`] sets residency.
+pub fn configure_preload_threads(value: Option<String>) {
+    let _ = PRELOAD_THREADS.set(value);
+}
+
+fn configured_preload_threads() -> Option<&'static str> {
+    PRELOAD_THREADS.get().and_then(|v| v.as_deref())
+}
+
 struct SystemCommit {
     used: u64,
     limit: u64,
@@ -1888,6 +1904,27 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// When the menu's hold ended ([`holding_input`]); unset until then. Set
+/// once and never cleared: the title is held once a process.
+static INPUT_GIVEN: OnceLock<Instant> = OnceLock::new();
+
+/// Ends the menu's hold: opens the world-load window ([`note_hold_ended`]),
+/// gives the title its input, and only then publishes the moment
+/// ([`input_given_at`]), so whoever sees the moment also sees the hold over.
+fn end_hold() {
+    note_hold_ended();
+    HOLD.store(false, Ordering::Relaxed);
+    let _ = INPUT_GIVEN.set(Instant::now());
+}
+
+/// When the title got its input: the end of the menu's hold
+/// ([`holding_input`]), however long the pipelines took. `None` while the
+/// hold has not ended, or not begun; it begins at the title's first
+/// creation of a pipeline. Once `Some`, [`holding_input`] reads `false`.
+pub fn input_given_at() -> Option<Instant> {
+    INPUT_GIVEN.get().copied()
+}
+
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
@@ -1943,6 +1980,106 @@ fn finished() {
     }
 }
 
+/// Whether a startup is warming from the blobs on disk or rebuilding them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmKind {
+    /// At least a quarter of all completed pipelines were created from their
+    /// blobs (or none had to be made: everything asked for was loaded).
+    WarmReuse,
+    /// Nothing was made and nothing was loaded: every listed pipeline's entry
+    /// was already on disk and the manifest passed it over undescribed. A
+    /// fully warm start, though `loaded` is 0.
+    ManifestSkip,
+    /// Almost nothing was loaded from a blob for this build, driver or shader
+    /// set: the pipelines are being made again, as after a one-time
+    /// invalidation.
+    ColdRebuild,
+}
+
+impl WarmKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WarmReuse => "warm reuse",
+            Self::ManifestSkip => "manifest skip",
+            Self::ColdRebuild => "cold rebuild",
+        }
+    }
+}
+
+/// Classifies a start by `loaded` successful creations from blobs, `skipped`
+/// entries the manifest passed over because their file was already on disk,
+/// and `compiled` made without one. A cold rebuild makes nearly everything
+/// without a blob, as after a one-time blob-identity change; a warm start
+/// loads at least a quarter of all completed pipelines (`loaded + compiled`)
+/// from blobs, so `3 * loaded >= compiled`. Making nothing is warm too: a
+/// listed start whose entries were all on disk compiles nothing, and no load
+/// is needed when nothing is drawn or prefetched.
+fn warm_kind(loaded: u64, skipped: u64, compiled: u64) -> WarmKind {
+    if compiled == 0 {
+        return if loaded > 0 {
+            WarmKind::WarmReuse
+        } else if skipped > 0 {
+            WarmKind::ManifestSkip
+        } else {
+            WarmKind::ColdRebuild
+        };
+    }
+    if loaded > 0 && loaded.saturating_mul(3) >= compiled {
+        WarmKind::WarmReuse
+    } else {
+        WarmKind::ColdRebuild
+    }
+}
+
+/// The fields and message of the warm-start INFO line. `loaded` is successful
+/// `create(Some(&blob))` calls; `skipped` is entries found on disk and passed
+/// over without being created, which is not a reuse of the blob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WarmReport {
+    loaded: u64,
+    skipped: u64,
+    compiled: u64,
+    kind: WarmKind,
+}
+
+impl WarmReport {
+    fn new(loaded: u64, skipped: u64, compiled: u64) -> Self {
+        Self {
+            loaded,
+            skipped,
+            compiled,
+            kind: warm_kind(loaded, skipped, compiled),
+        }
+    }
+
+    /// `pipelines: warm start reusing N blobs, K made without (...); S
+    /// already on disk and skipped`.
+    fn message(self) -> String {
+        format!(
+            "pipelines: warm start reusing {} blobs, {} made without ({}); {} already on disk and skipped",
+            self.loaded,
+            self.compiled,
+            self.kind.as_str(),
+            self.skipped
+        )
+    }
+}
+
+/// Whether the progress thread may publish the warm-start line. The listed
+/// scan runs in the background while the first created pipelines can already
+/// be made, so wait for it before classifying the whole start; after that,
+/// say it at the first drain or at most every 30 s while a long rebuild runs.
+fn should_say_warm_start(
+    hold: bool,
+    made: u64,
+    listed: bool,
+    due: bool,
+    drained: bool,
+    said: bool,
+) -> bool {
+    hold && made > 0 && listed && (due || (drained && !said))
+}
+
 /// Starts the thread that shows the queue's progress across the top of
 /// the picture while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
@@ -1951,6 +2088,8 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
+    /// How often the warm-start line may repeat while a long rebuild runs.
+    const WARM_EVERY: Duration = Duration::from_secs(30);
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1958,6 +2097,8 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let started = Instant::now();
+        let mut warm_at: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
         loop {
@@ -1992,11 +2133,36 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            // Say once whether this start is reusing the blobs on disk, so a
+            // long queue from a one-time rebuild is not mistaken for a hang:
+            // at the first drain, or every 30 s while a long rebuild runs,
+            // but only once the whole listed queue has been published.
+            let drained = waiting == 0 && made > 0;
+            let due = warm_at.map_or(
+                started.elapsed() >= WARM_EVERY,
+                |at| at.elapsed() >= WARM_EVERY,
+            );
+            let listed = LISTED_QUEUED.load(Ordering::Relaxed);
+            if should_say_warm_start(hold, made, listed, due, drained, warm_at.is_some()) {
+                warm_at = Some(Instant::now());
+                let report = WarmReport::new(
+                    super::blobs::LOADED.load(Ordering::Relaxed),
+                    super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                    super::blobs::MADE.load(Ordering::Relaxed),
+                );
+                tracing::info!(
+                    loaded_from_blob = report.loaded,
+                    already_on_disk_skipped = report.skipped,
+                    made_without_blob = report.compiled,
+                    warm = report.kind.as_str(),
+                    "{}",
+                    report.message()
+                );
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
+                    end_hold();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -2050,8 +2216,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        end_hold();
     }
 }
 
@@ -2084,6 +2249,10 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The frame a wait budget belongs to (none before the first wait) and what
+/// was waited of it, or is taken by a thread waiting now.
+type FrameSpent = (Option<u64>, Duration);
+
 /// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
 ///
 /// The frame's budget is one for all threads together: a thread that
@@ -2093,20 +2262,32 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+///
+/// The budget is the newest frame's: a thread still recording an older
+/// frame when a newer one has begun gets nothing. Reset for it, the count
+/// went back to that older frame, the next thread on the newer frame reset
+/// it again, and each of them waited a whole budget (#4270).
 fn run_with_frame_budget(
-    spent_lock: &Mutex<(u64, Duration)>,
+    spent_lock: &Mutex<FrameSpent>,
     budget: Duration,
     frame: u64,
     f: impl FnOnce(Duration),
 ) {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
+        match spent.0 {
+            Some(newest) if frame < newest => Duration::ZERO,
+            Some(newest) if frame == newest => {
+                let left = budget.saturating_sub(spent.1);
+                spent.1 += left;
+                left
+            }
+            // No frame yet, or a newer one: its budget begins, taken whole.
+            _ => {
+                *spent = (Some(frame), budget);
+                budget
+            }
         }
-        let left = budget.saturating_sub(spent.1);
-        spent.1 += left;
-        left
     };
     if left.is_zero() {
         return;
@@ -2119,7 +2300,7 @@ fn run_with_frame_budget(
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
+        if spent.0 == Some(frame) {
             spent.1 = spent.1.saturating_sub(left - waited);
         }
     }
@@ -2131,7 +2312,7 @@ fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
@@ -2147,7 +2328,7 @@ fn wait(p: &Pending, frame: u64) {
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
         until_made(p, left);
     });
@@ -2312,6 +2493,28 @@ fn next(worker: usize) -> Arc<Pending> {
     }
 }
 
+/// The worker count one asked-for value names, on `logical` processors:
+/// `low`, `medium`, `high`, `max` scale with them (the environment
+/// variables' modes, see [`worker_count`]), a number is clamped to 1–32,
+/// and anything else — including `default` — names no count.
+fn asked_workers(value: Option<&str>, logical: usize) -> Option<usize> {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => Some((logical / 4).max(1)),
+        Some("medium" | "med") => Some((logical / 2).max(2)),
+        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
+        Some("max" | "full") => Some(logical.clamp(2, 32)),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+        None => None,
+    }
+}
+
+/// The asked-for worker count: the environment's value when it names one,
+/// else the settings file's (`preload_threads`, set by `larp run` before the
+/// title starts; see [`configure_preload_threads`]).
+fn resolve_asked_workers(env: Option<&str>, setting: Option<&str>, logical: usize) -> Option<usize> {
+    asked_workers(env, logical).or_else(|| asked_workers(setting, logical))
+}
+
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
@@ -2329,7 +2532,9 @@ fn next(worker: usize) -> Arc<Pending> {
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
-/// `low`, `medium`, `high`, `max` or a number.
+/// `low`, `medium`, `high`, `max` or a number; where neither variable names
+/// a count, the settings file's `preload_threads` ([`resolve_asked_workers`])
+/// does, and where that asks for none the counts above stand.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2337,14 +2542,7 @@ fn worker_count() -> (usize, usize) {
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => Some((logical / 4).max(1)),
-        Some("medium" | "med") => Some((logical / 2).max(2)),
-        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
-        None => None,
-    };
+    let asked = resolve_asked_workers(env_val.as_deref(), configured_preload_threads(), logical);
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
@@ -2960,6 +3158,73 @@ mod tests {
     }
 
     #[test]
+    fn warm_kind_separates_reuse_from_a_cold_rebuild() {
+        // Nothing compiled and nothing loaded: either a cold rebuild with
+        // nothing done yet, or a fully manifest-warm start.
+        assert_eq!(warm_kind(0, 0, 0), WarmKind::ColdRebuild);
+        assert_eq!(warm_kind(0, 88_000, 0), WarmKind::ManifestSkip);
+        assert_eq!(warm_kind(0, 1, 0), WarmKind::ManifestSkip);
+        assert_eq!(warm_kind(5, 88_000, 0), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(0, 0, 88_000), WarmKind::ColdRebuild);
+        assert_eq!(warm_kind(0, 2, 88_000), WarmKind::ColdRebuild);
+        // A quarter of all completed pipelines (loaded + compiled) is warm;
+        // one in five is not, even though it is one load per four compiles.
+        assert_eq!(warm_kind(1, 0, 3), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(1, 0, 4), WarmKind::ColdRebuild);
+        assert_eq!(warm_kind(1, 0, 5), WarmKind::ColdRebuild);
+        assert_eq!(warm_kind(88_000, 0, 0), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(88_000, 0, 4_000), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(u64::MAX, 0, 0), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(u64::MAX, u64::MAX, u64::MAX), WarmKind::WarmReuse);
+    }
+
+    #[test]
+    fn warm_report_keeps_loads_separate_from_skipped_entries() {
+        // Successful blob loads with few compiles are warm reuse.
+        let warm = WarmReport::new(880, 1, 20);
+        assert_eq!((warm.loaded, warm.skipped, warm.compiled), (880, 1, 20));
+        assert_eq!(warm.kind, WarmKind::WarmReuse);
+        assert_eq!(
+            warm.message(),
+            "pipelines: warm start reusing 880 blobs, 20 made without (warm reuse); 1 already on disk and skipped"
+        );
+
+        // Many entries on disk, nothing made and nothing loaded: the best
+        // possible warm start, not the cold rebuild this line exists to flag.
+        let skipped_only = WarmReport::new(0, 88_000, 0);
+        assert_eq!(skipped_only.kind, WarmKind::ManifestSkip);
+        assert_eq!(
+            skipped_only.message(),
+            "pipelines: warm start reusing 0 blobs, 0 made without (manifest skip); 88000 already on disk and skipped"
+        );
+
+        // No loads and many compiles is a cold rebuild.
+        let cold = WarmReport::new(0, 2, 88_000);
+        assert_eq!((cold.loaded, cold.skipped, cold.compiled), (0, 2, 88_000));
+        assert_eq!(cold.kind, WarmKind::ColdRebuild);
+        assert_eq!(
+            cold.message(),
+            "pipelines: warm start reusing 0 blobs, 88000 made without (cold rebuild); 2 already on disk and skipped"
+        );
+    }
+
+    #[test]
+    fn warm_start_waits_for_the_listed_scan_before_any_verdict() {
+        // `made` can be nonzero before `listed()` publishes its queue, and
+        // the 30 s due branch must not classify those partial counters.
+        assert!(!should_say_warm_start(true, 10, false, true, false, false));
+        assert!(!should_say_warm_start(true, 10, false, false, true, false));
+        // Once the list is published, the first drain or the 30 s tick says it.
+        assert!(should_say_warm_start(true, 10, true, true, false, false));
+        assert!(should_say_warm_start(true, 10, true, false, true, false));
+        // Only once at the first drain, and never without work or the hold.
+        assert!(!should_say_warm_start(true, 10, true, false, true, true));
+        assert!(!should_say_warm_start(true, 10, true, false, false, false));
+        assert!(!should_say_warm_start(false, 10, true, true, false, false));
+        assert!(!should_say_warm_start(true, 0, true, true, true, false));
+    }
+
+    #[test]
     fn a_warmed_pipeline_is_queued_again_only_for_the_world_load() {
         assert!(!queue_skips_warmed(false, false));
         assert!(!queue_skips_warmed(false, true));
@@ -2982,6 +3247,31 @@ mod tests {
         // Past the time limit: closed.
         assert!(in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS - 1));
         assert!(!in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
+    }
+
+    #[test]
+    fn asked_workers_names_the_modes_and_clamps_a_number() {
+        assert_eq!(asked_workers(Some("low"), 16), Some(4));
+        assert_eq!(asked_workers(Some(" LOW "), 16), Some(4));
+        assert_eq!(asked_workers(Some("medium"), 16), Some(8));
+        assert_eq!(asked_workers(Some("med"), 16), Some(8));
+        assert_eq!(asked_workers(Some("high"), 16), Some(12));
+        assert_eq!(asked_workers(Some("max"), 16), Some(16));
+        assert_eq!(asked_workers(Some("full"), 16), Some(16));
+        assert_eq!(asked_workers(Some("3"), 16), Some(3));
+        assert_eq!(asked_workers(Some("0"), 16), Some(1));
+        assert_eq!(asked_workers(Some("99"), 16), Some(32));
+        assert_eq!(asked_workers(Some("default"), 16), None);
+        assert_eq!(asked_workers(Some("garbage"), 16), None);
+        assert_eq!(asked_workers(None, 16), None);
+    }
+
+    #[test]
+    fn the_environment_wins_over_the_settings_file_asked_workers() {
+        assert_eq!(resolve_asked_workers(Some("low"), Some("max"), 16), Some(4));
+        assert_eq!(resolve_asked_workers(Some("garbage"), Some("low"), 16), Some(4));
+        assert_eq!(resolve_asked_workers(None, Some("3"), 16), Some(3));
+        assert_eq!(resolve_asked_workers(None, None, 16), None);
     }
 
     #[test]
@@ -3491,7 +3781,7 @@ mod tests {
         // A title thread making a pipeline itself does not stop at `left`:
         // the counter keeps the compile past the budget, which the clamped
         // value used for the give-back would drop.
-        static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+        static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
         let before = BLOCKED_US.load(Ordering::Relaxed);
         run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
             assert!(left <= Duration::from_millis(2));
@@ -3499,6 +3789,51 @@ mod tests {
         });
         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    fn a_thread_still_on_an_older_frame_takes_none_of_a_newer_frames_budget() {
+        let budget = Duration::from_millis(500);
+        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        // Frame 11 waits and uses nearly nothing: all but that is given back.
+        let mut ran = 0;
+        run_with_frame_budget(&spent, budget, 11, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+        });
+        let after_11 = *spent.lock().unwrap();
+        assert_eq!(after_11.0, Some(11));
+        assert!(after_11.1 < budget);
+        // A late thread of frame 10 gets no wait and leaves frame 11's
+        // count as it is (it used to reset it and wait a whole budget).
+        run_with_frame_budget(&spent, budget, 10, |_| ran += 1);
+        assert_eq!(ran, 1, "the older frame waited");
+        assert_eq!(*spent.lock().unwrap(), after_11);
+        // Frame 11 goes on with what it has left, not a fresh budget.
+        run_with_frame_budget(&spent, budget, 11, |left| {
+            assert_eq!(left, budget - after_11.1);
+            ran += 1;
+        });
+        assert_eq!(ran, 2);
+        // A newer frame begins with a whole budget.
+        run_with_frame_budget(&spent, budget, 12, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+        });
+        assert_eq!(ran, 3);
+        assert_eq!(spent.lock().unwrap().0, Some(12));
+    }
+
+    #[test]
+    fn a_frame_whose_budget_is_taken_gives_a_second_thread_nothing() {
+        let budget = Duration::from_millis(500);
+        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        // While one thread waits with the whole budget, another of the same
+        // frame finds none left and does not wait.
+        run_with_frame_budget(&spent, budget, 7, |left| {
+            assert_eq!(left, budget);
+            run_with_frame_budget(&spent, budget, 7, |_| panic!("a second budget in one frame"));
+        });
     }
 
     #[test]

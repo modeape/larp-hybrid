@@ -45,8 +45,8 @@
 // sign, the result carried on. Stays: the forms of v_sin and v_cos (the reduction to a turn, the exact zeros at a
 // quarter and a half turn), where the host's sin and cos give other values; the NaN tests before each trace, the
 // trace's guard (the ray's components come from title memory and are not shown ordered); the conversion to half
-// before a store, written out as the console's v_cvt_f16_f32 at 0x82c0 computes it (round to nearest even, set at
-// 0x82b8).
+// before a store, float16_t(), which rounds as the console's v_cvt_f16_f32 at 0x82c0 does (round to nearest even, set at
+// 0x82b8) for every input but a NaN (the host gives one NaN for all).
 // Bounds, by kind of access (the translation's, larp-shader emit/shader.rs heap_handle, op; emit/lower.rs heap_slot):
 // - the reads of the table lists (t252) at ((ud + K) >> 5) << 2: no bound, below 2^29 by their arithmetic (23);
 // - buffer offsets the listing bounds: their clamp (2^31 - 64) gone, and the translation's test that the offset
@@ -222,14 +222,14 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _67[512];
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1058;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1198;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1845;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _2284;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _2912;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _3431;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _3569;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _5707;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1058;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1198;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1845;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _2284;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _2912;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _3431;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _3569;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _5707;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
@@ -768,7 +768,7 @@ void comp_main()
                         {
                             RayDesc _16ident = {float3(_408, _406, _410), 0.0f, float3(_689, _699, _656), _2283};
                             // Site 1 (console entry 0xd80): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                            _2284.TraceRayInline(_48, 2u, 88u, _16ident);
+                            _2284.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _16ident);
                         }
                         uint _2320;
                         uint _2322;
@@ -1893,7 +1893,7 @@ void comp_main()
                             {
                                 RayDesc _17ident = {float3(_408, _406, _410), 0.0f, float3(_689, _699, _656), _1844};
                                 // Site 2 (console entry 0x1b38): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1845.TraceRayInline(_49, 2u, 88u, _17ident);
+                                _1845.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _17ident);
                             }
                             uint _1881;
                             uint _1883;
@@ -2858,7 +2858,7 @@ void comp_main()
                             {
                                 RayDesc _18ident = {float3(_408, _406, _410), 0.0f, float3(_689, _699, _656), _1055};
                                 // Site 5 (console entry 0x4570): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                _1058.TraceRayInline(_48, 2u, 88u, _18ident);
+                                _1058.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _18ident);
                             }
                             uint _1095;
                             uint _1097;
@@ -3272,7 +3272,7 @@ void comp_main()
                                         {
                                             RayDesc _19ident = {float3(_1184, _1188, _1186), 0.0f, float3(_689, _699, _656), _1178};
                                             // Site 8 (console entry 0x84f0): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                            _1198.TraceRayInline(_49, 2u, 88u, _19ident);
+                                            _1198.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _19ident);
                                         }
                                         uint _1222;
                                         uint _1224;
@@ -4494,7 +4494,7 @@ void comp_main()
                                 {
                                     RayDesc _20ident = {float3(_2726, _2724, _2728), 0.0f, float3(_689, _699, _656), _2911};
                                     // Site 3 (console entry 0x2a68): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                    _2912.TraceRayInline(_49, 2u, 88u, _20ident);
+                                    _2912.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _20ident);
                                 }
                                 uint _2948;
                                 uint _2950;
@@ -5323,7 +5323,7 @@ void comp_main()
                                     {
                                         RayDesc _21ident = {float3(_3284, _3261, _3307), 0.0f, float3(_689, _699, _656), _3430};
                                         // Site 4 (console entry 0x3970): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                        _3431.TraceRayInline(_48, 2u, 88u, _21ident);
+                                        _3431.TraceRayInline(_48, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _21ident);
                                     }
                                     uint _3467;
                                     uint _3469;
@@ -5725,7 +5725,7 @@ void comp_main()
                                                 {
                                                     RayDesc _22ident = {float3(_3558, _3555, _3556), 0.0f, float3(_689, _699, _656), _3550};
                                                     // Site 6 (console entry 0x5178): structure view 1, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x58; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                                    _3569.TraceRayInline(_49, 2u, 88u, _22ident);
+                                                    _3569.TraceRayInline(_49, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 88u, _22ident);
                                                 }
                                                 uint _3593;
                                                 uint _3595;
@@ -7416,7 +7416,7 @@ void comp_main()
                         {
                             RayDesc _23ident = {float3(_5701, _5702, _5703), 0.0f, float3(_5704, _5705, _5706), 10000.0f};
                             // Site 7 (console entry 0x7050): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop.
-                            _5707.TraceRayInline(_54, 2u, 255u, _23ident);
+                            _5707.TraceRayInline(_54, 2u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _23ident);
                         }
                         uint _5741;
                         _5741 = 1176256512u;
@@ -8124,15 +8124,6 @@ void comp_main()
                     }
                     float _6936 = asfloat(_4101);
                     precise float _6937 = 2047.0f * _6936;
-                    uint _6950 = _4113 & 2147483647u;
-                    uint _6951 = _6950 - 939524096u;
-                    uint _6958 = ((_6951 + 4095u) + ((_6951 >> 13u) & 1u)) >> 13u;
-                    uint _6965 = _6950 >> 23u;
-                    uint _6966 = 126u - _6965;
-                    uint _6969 = (_6966 > 31u) ? 31u : _6966;
-                    uint _6974 = (_6965 == 0u) ? 0u : ((_6950 & 8388607u) | 8388608u);
-                    uint _6975 = _6974 >> _6969;
-                    uint _6976 = _6969 - 1u;
                     float _7002 = asfloat(_4099);
                     precise float _7003 = 2047.0f * _7002;
                     uint _7024 = (_262 << 6u) + _142;
@@ -8144,7 +8135,7 @@ void comp_main()
                     uint slot_5_224 = asuint(asfloat(table_lists.Load<uint>(((_97 + 224u) >> 5u) << 2u)));
                     uint hslot_5_224 = min(slot_5_224, NULL_SLOT);
                     RWBuffer<float4> rwbuf_5_224 = heap_RWBuffer_float4(hslot_5_224);
-                    rwbuf_5_224[min(_7036, 134217727u)] = asfloat((((_4087 << 27u) | ((0u != _4089) ? 32768u : 0u)) | (uint(_7003) << 16u)) | (32767u & ((_6889 & 4294901760u) | ((((_6950 > 2139095040u) ? (((_6950 >> 13u) & 1023u) | 32256u) : ((_6950 < 947912704u) ? (_6975 + (((_6974 >> _6976) & 1u) & (uint((_6974 & ((1u << _6976) - 1u)) != 0u) | (_6975 & 1u)))) : ((_6950 == 2139095040u) ? 31744u : ((_6958 >= 31744u) ? 31744u : _6958)))) | ((_4113 >> 16u) & 32768u)) & 65535u)))).xxxx;
+                    rwbuf_5_224[min(_7036, 134217727u)] = asfloat((((_4087 << 27u) | ((0u != _4089) ? 32768u : 0u)) | (uint(_7003) << 16u)) | (32767u & ((_6889 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_4113)))) & 65535u)))).xxxx;
                     rwbuf_5_224[min((1u + _7036), 134217727u)] = asfloat(((_4098 << 17u) | (130048u & (_4090 << 10u))) | (1023u & _4095)).xxxx;
                     float _7062 = asfloat(_6888);
                     uint slot_5_480 = asuint(asfloat(table_lists.Load<uint>(((_97 + 480u) >> 5u) << 2u)));

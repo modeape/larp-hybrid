@@ -461,6 +461,18 @@ fn end_other_threads(keep: &[u32]) {
     }
 }
 
+/// Whether the `len` bytes at `at` lie in a code section of a title image.
+/// None when the list is in use: the exception handler asks, and must not
+/// wait.
+pub(crate) fn in_title_code(at: usize, len: u32) -> Option<bool> {
+    let images = match IMAGES.try_lock() {
+        Ok(images) => images,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(images.iter().any(|m| m.image.holds_code(at, len)))
+}
+
 pub(crate) fn unmapped(base: usize) {
     images().retain(|m| m.image.base() != base);
 }

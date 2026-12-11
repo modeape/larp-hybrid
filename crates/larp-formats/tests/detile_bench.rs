@@ -44,6 +44,10 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 #[ignore = "benchmark"]
 fn detile_tile_medians() {
     let cases: &[(&str, Desc, Mips, usize)] = &[
+        ("64x256 RGBA8 linear", desc([64, 256], 1, 4, 1, Swizzle::LINEAR), Mips::First, 1024),
+        ("256x256 RGBA8 linear", desc([256, 256], 1, 4, 1, Swizzle::LINEAR), Mips::First, 512),
+        ("1920x1080 RGBA8 linear", desc([1920, 1080], 1, 4, 1, Swizzle::LINEAR), Mips::First, 16),
+        ("63x256 RGBA8 linear padded", desc([63, 256], 1, 4, 1, Swizzle::LINEAR), Mips::First, 1024),
         ("4K BC7 64KB_S mip0", desc([4096, 4096], 1, 16, 4, Swizzle::SW_64KB_S), Mips::First, 8),
         ("4K BC1 64KB_S mip0", desc([4096, 4096], 1, 8, 4, Swizzle::SW_64KB_S), Mips::First, 16),
         ("2K RGBA8 64KB_S mip0", desc([2048, 2048], 1, 4, 1, Swizzle::SW_64KB_S), Mips::First, 8),

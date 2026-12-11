@@ -86,9 +86,9 @@ RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 48; sites 2, 3).
 RaytracingAccelerationStructure scene1 : register(t249, space1);
 // The queries of sites 1, 2 and 3.
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q1;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _q2;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _q3;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q1;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q2;
+static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q3;
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -743,7 +743,7 @@ void comp_main()
                                     {
                                         RayDesc _q1_ray = {float3(_1197, _1196, _1194), 0.0f, float3(_463, _474, _479), _q1_tmax};
                                         // site 1
-                                        _q1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 218u, _q1_ray);
+                                        _q1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 218u, _q1_ray);
                                     }
                                     // The body's accumulators, their values at E (0x7b0-0x878): v15 nearest bit-9 t, v24 its
                                     // instance, v26 least 0x1000 t, v31 0x800 instance + 1, v32 nearest 0x800 t, v35 nearest
@@ -1297,7 +1297,7 @@ void comp_main()
                                 {
                                     RayDesc _q2_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                     // site 2
-                                    _q2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, _q2_ray);
+                                    _q2.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _q2_ray);
                                 }
                                 // The body's accumulator v27, the nearest front face's t: 10000.0 at E.
                                 uint _6529 = 1176256512u;
@@ -1489,7 +1489,7 @@ void comp_main()
                                     {
                                         RayDesc _q3_ray = {float3(_660, _663, _666), 0.0f, float3(_463, _474, _479), 10000.0f};
                                         // site 3
-                                        _q3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE, 255u, _q3_ray);
+                                        _q3.TraceRayInline(scene1, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, _q3_ray);
                                     }
                                     // The body's accumulator v29, the nearest front face's t: 10000.0 at E.
                                     uint _9390 = 1176256512u;
@@ -2742,22 +2742,13 @@ void comp_main()
             _11895 = _13165;
             _11896 = _13174;
         }
-        uint _11906 = _11892 & 2147483647u;
-        uint _11907 = _11906 - 939524096u;
-        uint _11913 = ((_11907 + 4095u) + ((_11907 >> 13u) & 1u)) >> 13u;
-        uint _11919 = _11906 >> 23u;
-        uint _11920 = 126u - _11919;
-        uint _11923 = (_11920 > 31u) ? 31u : _11920;
-        uint _11928 = (_11919 == 0u) ? 0u : ((_11906 & 8388607u) | 8388608u);
-        uint _11929 = _11928 >> _11923;
-        uint _11930 = _11923 - 1u;
         float _11956 = asfloat(_11888);
         precise float _11957 = 2047.0f * _11956;
         float _11961 = asfloat(_11891);
         precise float _11962 = 2047.0f * _11961;
         uint _11981 = min(asuint(asfloat(table_lists.Load<uint>((min((((_81 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
         uint _12017 = (_182 << 1u) + _182;
-        heap_RWBuffer_float4(_11981)[min(_12017, 134217727u)] = asfloat((((_11884 << 27u) | ((0u != _11893) ? 32768u : 0u)) | (uint((_11956 == 0.0f) ? 0.0f : _11957) << 16u)) | (32767u & ((_11882 & 4294901760u) | ((((_11906 > 2139095040u) ? (((_11906 >> 13u) & 1023u) | 32256u) : ((_11906 < 947912704u) ? (_11929 + (((_11928 >> _11930) & 1u) & (uint((_11928 & ((1u << _11930) - 1u)) != 0u) | (_11929 & 1u)))) : ((_11906 == 2139095040u) ? 31744u : ((_11913 >= 31744u) ? 31744u : _11913)))) | ((_11892 >> 16u) & 32768u)) & 65535u)))).xxxx;
+        heap_RWBuffer_float4(_11981)[min(_12017, 134217727u)] = asfloat((((_11884 << 27u) | ((0u != _11893) ? 32768u : 0u)) | (uint((_11956 == 0.0f) ? 0.0f : _11957) << 16u)) | (32767u & ((_11882 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_11892)))) & 65535u)))).xxxx;
         heap_RWBuffer_float4(_11981)[min((1u + _12017), 134217727u)] = asfloat(((130048u & (_11886 << 10u)) | (_11887 << 17u)) | (1023u & _11885)).xxxx;
         heap_RWBuffer_float4(_11981)[min((2u + _12017), 134217727u)] = asfloat((((((0u != _11895) ? 268435456u : 0u) | ((0u != _11890) ? 1073741824u : 0u)) | ((0u != _11896) ? 2147483648u : 0u)) | uint((_11961 == 0.0f) ? 0.0f : _11962)) | (268433408u & (_11889 << 11u))).xxxx;
         heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_81 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[_183] = asfloat(_11883).xxxx;

@@ -502,6 +502,13 @@ pub fn load_all(host: crate::host_name::Guard) {
     drop(host);
 }
 
+/// Whether `path` lives under the system directory `system`. An empty
+/// `system` (e.g. `GetSystemDirectoryW` failed) is unknown, so nothing
+/// is classified as a system path.
+fn is_system_path(path: &str, system: &str) -> bool {
+    !system.is_empty() && path.to_ascii_lowercase().starts_with(&system.to_ascii_lowercase())
+}
+
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
 /// `larp.exe`, loaded by its full path, or Windows' own. Skips loading if
 /// an external MFG Unlocker already loaded.
@@ -557,8 +564,8 @@ fn load_winmm(host_name: Option<&str>) {
     let mut system = [0u16; 260];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
-    let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
-    let is_system = path.to_ascii_lowercase().starts_with(&system);
+    let system = String::from_utf16_lossy(&system[..n as usize]);
+    let is_system = is_system_path(&path, &system);
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
@@ -853,6 +860,23 @@ mod fg_choice_tests {
         assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
+    }
+
+    #[test]
+    fn is_system_path_classifies_the_system_dir_and_rejects_other_paths() {
+        assert!(is_system_path(
+            r"c:\windows\system32\winmm.dll",
+            r"c:\windows\system32"
+        ));
+        assert!(!is_system_path(
+            r"c:\games\larp\bin\winmm.dll",
+            r"c:\windows\system32"
+        ));
+    }
+
+    #[test]
+    fn an_empty_system_directory_classifies_nothing_as_a_system_path() {
+        assert!(!is_system_path(r"c:\games\larp\bin\winmm.dll", ""));
     }
 
     #[test]

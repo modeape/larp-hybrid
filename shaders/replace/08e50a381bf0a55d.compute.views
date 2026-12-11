@@ -2,8 +2,8 @@
 # k  root parameter  dword  [positions]
 # Both are loaded from the table at root parameter 1; the translation's address words of each are its
 # user data dwords Other(257) and Other(258) at 1/<dword>.
-# `positions`: view 0's top level's instance array is bound at u248 and the pool of the copies at u254 (and
-# the counters at u252), which the program reads; sites 1 and 2 read positions, site 3 none.
+# `positions`: view 0's top level's instance array is bound at u248 and the pool of the copies at u254 (and,
+# in a diagnostics build, the counters at u252), which the program reads; sites 1 and 2 read positions, site 3 none.
 # view 0 (t248): +0x80 (console s_load_dwordx4 s[24:27] at 0x600), sites 1 and 2.
 0 1 32 positions
 # view 1 (t249): +0xE0 (s_load_dwordx4 s[12:15] at 0x560C), site 3.

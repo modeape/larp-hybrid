@@ -55,6 +55,18 @@ pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Opti
     found
 }
 
+/// Read an opt-in switch that is enabled only by `word`. The usual off words
+/// disable it; case and surrounding whitespace are ignored, and unknown
+/// values are ignored with a warning.
+pub fn exact_on(name: &str, word: &str) -> bool {
+    exact_on_in(name, std::env::var_os(name).as_deref(), word)
+}
+
+fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
+    let accepted = [word, "0", "off", "false", "no"];
+    word_in(name, value, &accepted).is_some_and(|found| found.eq_ignore_ascii_case(word))
+}
+
 /// What a switch's raw value says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said<'a> {
@@ -78,7 +90,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, exact_on_in, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -129,6 +141,25 @@ mod tests {
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn exact_on_only_accepts_its_word_and_trims_cmd_padding() {
+        let on = |value: Option<&str>| exact_on_in("LARP_TEST", value.map(OsStr::new), "1");
+        assert!(on(Some("1")));
+        assert!(on(Some(" 1 ")));
+        for value in [
+            None,
+            Some(""),
+            Some("0 "),
+            Some("off"),
+            Some("false"),
+            Some("true"),
+            Some("yes"),
+            Some("2"),
+        ] {
+            assert!(!on(value), "{value:?} must not enable an exact-word switch");
+        }
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

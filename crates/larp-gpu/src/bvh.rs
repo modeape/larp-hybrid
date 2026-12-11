@@ -72,8 +72,10 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the
 /// length of a packed index buffer with header dwords `d0`, `d1` and its
-/// block records read (empty where there are none or they could not be
-/// read, in which case the furthest placement is the format's maximum).
+/// block records read (empty where they could not be read, in which case —
+/// with blocks or triangle dwords present — the furthest placement is the
+/// format's maximum, keeping the old bound `DECODE` reads within; with
+/// neither there are no records and nothing is placed furthest).
 fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
@@ -84,7 +86,7 @@ fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
         let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
         furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
     }
-    if records.is_empty() {
+    if records.is_empty() && (blocks > 0 || d1 > 0) {
         furthest = 0x1FFFF;
     }
     indices + 2 * furthest + 256 + 4
@@ -110,6 +112,18 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
     (at != 0).then_some(at)
 }
 
+/// Writes the 24-byte prebuild answer to the title's `info` out-parameter
+/// when it gave one; a null `info` writes nothing. Used for both the host
+/// answer and the zero sizes answered on the unbound path, so a caller
+/// reading `info` always gets a definite answer instead of whatever bytes
+/// were already in its output.
+fn write_info(info: *mut u8, sizes: [u64; 3]) {
+    if !info.is_null() {
+        // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
+        unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
+    }
+}
+
 /// In place of `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo(inputs,
 /// stream, info)`: `info` (result, scratch and update scratch sizes, 24 bytes) is the host's
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
@@ -117,16 +131,26 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
-        Some(sizes) if !info.is_null() => {
-            // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
-            unsafe { info.cast::<[u64; 3]>().write_unaligned(sizes) };
-        }
-        Some(_) => {}
+        Some(sizes) => write_info(info, sizes),
         None => {
-            // SAFETY: the DLL's function as the title's import was bound (set before any call
-            // reaches this hook), called as the title calls it.
+            // The DLL's function as the title's import was bound (recorded by
+            // `now_hooked` when the hooks went in, after the imports were
+            // written), called as the title calls it. A call that reaches
+            // this hook with nothing bound — only possible in the window
+            // between detour placement and `now_hooked`, or after a partial
+            // install — must not transmute a null address into a function
+            // pointer: there is no console answer to fall back to, so the
+            // hook just returns (with zero sizes written below).
+            let addr = CONSOLE_PREBUILD.load(Ordering::Acquire);
+            if addr == 0 {
+                // The ABI returns no status: answer zero sizes (see
+                // write_info) instead of leaving the caller's bytes.
+                write_info(info, [0; 3]);
+                return;
+            }
+            // SAFETY: `addr` is the bound import address `now_hooked` stored.
             let console: extern "system" fn(usize, *const u8, *const u8, *mut u8) =
-                unsafe { std::mem::transmute(CONSOLE_PREBUILD.load(Ordering::Acquire)) };
+                unsafe { std::mem::transmute(addr) };
             console(this, inputs, stream, info);
         }
     }
@@ -333,7 +357,7 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::packed_indices_len;
+    use super::{packed_indices_len, write_info};
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
@@ -375,5 +399,54 @@ mod tests {
         let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(d1) + 2 * 0xFFFF + 256 + 4;
         assert_eq!(expected, 251342);
         assert_eq!(packed_indices_len(blocks, d1, &records), expected);
+    }
+
+    #[test]
+    fn write_info_zeroes_all_three_words_on_the_unbound_path() {
+        // The addr == 0 fallback answers zero sizes: a non-null info buffer
+        // pre-filled with garbage must come back all-zero in every word.
+        let mut buf = [0xFFu8; 24];
+        write_info(buf.as_mut_ptr(), [0; 3]);
+        assert_eq!(buf, [0u8; 24]);
+    }
+
+    #[test]
+    fn prebuild_with_nothing_bound_zeroes_info() {
+        // No host ray tracing in the test environment, so rt::prebuild
+        // answers None and nothing was ever bound (CONSOLE_PREBUILD is 0):
+        // the hook must zero the caller's 24-byte out-parameter instead of
+        // transmuting a null address, and accept a null out-parameter.
+        let mut buf = [0xAAu8; 24];
+        super::prebuild(0, std::ptr::null(), std::ptr::null(), buf.as_mut_ptr());
+        assert_eq!(buf, [0u8; 24]);
+        super::prebuild(0, std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
+    }
+
+    #[test]
+    fn write_info_writes_sizes_and_tolerates_null() {
+        let mut buf = [0u8; 24];
+        write_info(buf.as_mut_ptr(), [7, 8, 9]);
+        // SAFETY: buf is a live 24-byte buffer.
+        let words = unsafe { buf.as_ptr().cast::<[u64; 3]>().read_unaligned() };
+        assert_eq!(words, [7, 8, 9]);
+        // Null info (the title gave no out-parameter) writes nothing.
+        write_info(std::ptr::null_mut(), [0; 3]);
+        write_info(std::ptr::null_mut(), [7, 8, 9]);
+    }
+
+    /// An empty buffer (no blocks and no triangle dwords): no records exist
+    /// to read, so nothing is placed furthest. Before the fix the
+    /// read-failed maximum sized ~256 KiB of nothing here; blocks (or
+    /// triangle dwords) whose records could not be read still fall back to
+    /// that maximum.
+    #[test]
+    fn packed_indices_len_of_an_empty_buffer_places_nothing_furthest() {
+        assert_eq!(packed_indices_len(0, 0, &[]), 12 + 256 + 4);
+        let expected = 12 + 16 + 2 * 0x1FFFF + 256 + 4;
+        assert_eq!(packed_indices_len(1, 0, &[]), expected);
+        // No blocks but triangle dwords present: `DECODE` would read a
+        // block record past the shorter copy, so keep the old bound.
+        let expected = 12 + 4 * 5 + 2 * 0x1FFFF + 256 + 4;
+        assert_eq!(packed_indices_len(0, 5, &[]), expected);
     }
 }

@@ -74,7 +74,7 @@ Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = Resource
 
 // The host top level of structure view 0 (table at root parameter 1, dword 8: console table +0x20; site 1).
 RaytracingAccelerationStructure _scene0 : register(t248, space1);
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q1;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q1;
 // The committed hit's fields the code after site 1 reads (set on a hit only; read only then).
 static uint _geometry1;
 static uint _instance1;
@@ -596,7 +596,7 @@ void comp_main()
                                 bool _5158 = false;
                                 if (ray_valid(_ray1))
                                 {
-                                    _q1.TraceRayInline(_scene0, 17u, 192u, _ray1);
+                                    _q1.TraceRayInline(_scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, _ray1);
                                     while (_q1.Proceed())
                                     {
                                     }
@@ -1908,15 +1908,6 @@ void comp_main()
             _4440 = 0u;
             _4441 = 3212836864u;
         }
-        uint _4447 = _4441 & 2147483647u;
-        uint _4448 = _4447 - 939524096u;
-        uint _4454 = ((_4448 + 4095u) + ((_4448 >> 13u) & 1u)) >> 13u;
-        uint _4460 = _4447 >> 23u;
-        uint _4461 = 126u - _4460;
-        uint _4464 = (_4461 > 31u) ? 31u : _4461;
-        uint _4469 = (_4460 == 0u) ? 0u : ((_4447 & 8388607u) | 8388608u);
-        uint _4470 = _4469 >> _4464;
-        uint _4471 = _4464 - 1u;
         float _4497 = asfloat(_4439);
         precise float _4498 = 2047.0f * _4497;
         float _4506 = mad(_135, _93, _92);
@@ -1925,7 +1916,7 @@ void comp_main()
         precise float _4514 = 3.0f * _4506;
         uint _4525 = uint((_4506 == 0.0f) ? 0.0f : _4514);
         uint _4540 = min(asuint(asfloat(table_lists.Load<uint>((min((((_87 + 192u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-        heap_RWBuffer_float4(_4540)[min(_4525, 134217727u)] = asfloat(((uint((_4507 == 0.0f) ? 0.0f : _4508) << 16u) | (32767u & ((_4433 & 4294901760u) | ((((_4447 > 2139095040u) ? (((_4447 >> 13u) & 1023u) | 32256u) : ((_4447 < 947912704u) ? (_4470 + (((_4469 >> _4471) & 1u) & (uint((_4469 & ((1u << _4471) - 1u)) != 0u) | (_4470 & 1u)))) : ((_4447 == 2139095040u) ? 31744u : ((_4454 >= 31744u) ? 31744u : _4454)))) | ((_4441 >> 16u) & 32768u)) & 65535u)))) | 4160749568u).xxxx;
+        heap_RWBuffer_float4(_4540)[min(_4525, 134217727u)] = asfloat(((uint((_4507 == 0.0f) ? 0.0f : _4508) << 16u) | (32767u & ((_4433 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_4441)))) & 65535u)))) | 4160749568u).xxxx;
         heap_RWBuffer_float4(_4540)[min((1u + _4525), 134217727u)] = asfloat((_4434 & 1023u) | (_4435 << 17u)).xxxx;
         heap_RWBuffer_float4(_4540)[min((2u + _4525), 134217727u)] = asfloat(((((0u != _4440) ? 2147483648u : 0u) | ((0u != _4438) ? 1073741824u : 0u)) | uint((_4497 == 0.0f) ? 0.0f : _4498)) | (268433408u & (_4437 << 11u))).xxxx;
     }

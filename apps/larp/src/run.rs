@@ -43,6 +43,8 @@ pub fn run(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    let threads = larp_hle::settings::layer_value(&settings, "preload_threads");
+    larp_hle::modules::d3d12x::configure_preload_threads(preload_threads_setting(threads.as_deref()));
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
@@ -334,6 +336,7 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    larp_hle::playtime::track(&main, settings.with_file_name("playtime.txt"));
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -422,6 +425,16 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
     }
 }
 
+/// The pipeline worker count `preload_threads` in settings.ini asks for:
+/// its trimmed value, or none where it is empty or `default` (the count by
+/// processors and memory). Read here, before the title starts, as
+/// `keep_graphics_pipelines` is; `LARP_PRELOAD_THREADS` (else
+/// `LARP_PRELOAD_CPU`) still wins over it in `larp_gpu`.
+fn preload_threads_setting(setting: Option<&str>) -> Option<String> {
+    let value = setting?.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case("default")).then(|| value.to_owned())
+}
+
 #[cfg(test)]
 mod pipeline_residency_tests {
     use super::keep_graphics_pipelines;
@@ -446,6 +459,21 @@ mod pipeline_residency_tests {
         assert!(!keep_graphics_pipelines(Some(OsStr::new("0 ")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("")), Some("on")));
         assert!(!keep_graphics_pipelines(Some(OsStr::new("11")), None));
+    }
+}
+
+#[cfg(test)]
+mod preload_threads_tests {
+    use super::preload_threads_setting;
+
+    #[test]
+    fn the_settings_value_is_asked_for_unless_it_is_default() {
+        assert_eq!(preload_threads_setting(None), None);
+        assert_eq!(preload_threads_setting(Some("default")), None);
+        assert_eq!(preload_threads_setting(Some(" DEFAULT ")), None);
+        assert_eq!(preload_threads_setting(Some("")), None);
+        assert_eq!(preload_threads_setting(Some("low")), Some("low".to_owned()));
+        assert_eq!(preload_threads_setting(Some(" 3 ")), Some("3".to_owned()));
     }
 }
 

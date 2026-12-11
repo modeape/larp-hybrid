@@ -145,6 +145,15 @@ impl ImageInfo {
 
         let size_of_image = opt.size_of_image();
 
+        // 0 means "no entry point" (the loader clears it for patched images);
+        // a nonzero entry RVA must lie strictly inside the image.
+        let entry_rva = opt.address_of_entry_point();
+        if entry_rva != 0 && entry_rva >= size_of_image {
+            return Err(PeError::Malformed(format!(
+                "entry point RVA {entry_rva:#x} is outside the image (SizeOfImage {size_of_image:#x})"
+            )));
+        }
+
         let sections: Vec<SectionInfo> = file
             .section_table()
             .iter()
@@ -185,7 +194,7 @@ impl ImageInfo {
             dll_characteristics: opt.dll_characteristics().0,
             image_base: opt.image_base(),
             size_of_image,
-            entry_rva: opt.address_of_entry_point(),
+            entry_rva,
             stack_reserve: opt.size_of_stack_reserve(),
             stack_commit: opt.size_of_stack_commit(),
             sections,
@@ -522,6 +531,44 @@ mod tests {
         data
     }
 
+    /// Builds a minimal PE32+ image: DOS header, NT headers (machine 0x8664,
+    /// one `.text` section) and an optional header with the given
+    /// `size_of_image` and `address_of_entry_point`. All data directories are
+    /// empty, so parsing exercises only the header path.
+    fn minimal_image(size_of_image: u32, address_of_entry_point: u32) -> Vec<u8> {
+        let mut data = vec![0u8; 0x300];
+
+        // DOS header: "MZ" + e_lfanew at 0x3C pointing at the NT headers.
+        data[0] = b'M';
+        data[1] = b'Z';
+        data[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+
+        // NT headers at 0x40: signature + file header.
+        data[0x40..0x44].copy_from_slice(b"PE\0\0");
+        data[0x44..0x46].copy_from_slice(&MACHINE_AMD64.to_le_bytes()); // Machine
+        data[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        data[0x54..0x56].copy_from_slice(&0x00F0u16.to_le_bytes()); // SizeOfOptionalHeader
+        data[0x56..0x58].copy_from_slice(&0u16.to_le_bytes()); // Characteristics
+
+        // Optional header at 0x58 (PE32+).
+        data[0x58..0x5A].copy_from_slice(&0x020bu16.to_le_bytes()); // Magic
+        data[0x68..0x6C].copy_from_slice(&address_of_entry_point.to_le_bytes());
+        data[0x70..0x78].copy_from_slice(&0x140000000u64.to_le_bytes()); // ImageBase
+        data[0x78..0x7C].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        data[0x7C..0x80].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        data[0x90..0x94].copy_from_slice(&size_of_image.to_le_bytes()); // SizeOfImage
+        data[0x94..0x98].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        data[0x9C..0x9E].copy_from_slice(&3u16.to_le_bytes()); // Subsystem: CUI
+        data[0xC4..0xC8].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+        // One section at 0x148: .text at RVA 0x1000, no raw data.
+        data[0x148..0x150].copy_from_slice(b".text\0\0\0");
+        data[0x150..0x154].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        data[0x154..0x158].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+
+        data
+    }
+
     #[test]
     fn tls_callback_rva_outside_image_is_rejected() {
         let data = build_pe_with_tls_callback(IMAGE_BASE + 0xF000_0000);
@@ -711,5 +758,49 @@ mod tests {
         assert_eq!(info.exports[0].name.as_deref(), Some("f"));
         assert_eq!(info.exports[0].rva, Some(0x1100));
         assert!(info.exports[0].forward.is_none());
+    }
+
+    #[test]
+    fn entry_rva_inside_image_parses() {
+        // A nonzero entry RVA strictly inside the image is accepted.
+        let info = ImageInfo::parse(&minimal_image(0x2000, 0x1200)).expect("valid image");
+        assert_eq!(info.entry_rva, 0x1200);
+        assert_eq!(info.size_of_image, 0x2000);
+
+        // An entry RVA of 0 means "no entry point" (the loader clears it) and
+        // must stay accepted.
+        let info = ImageInfo::parse(&minimal_image(0x2000, 0x0)).expect("cleared entry point");
+        assert_eq!(info.entry_rva, 0);
+    }
+
+    /// Parses a `minimal_image` whose only fault is `entry_rva`, and returns the
+    /// malformed-image message. SizeOfImage stays 0x2000 so the `.text` section
+    /// [0x1000, 0x2000) is valid: only the entry-point check can reject it.
+    fn entry_rva_error(entry_rva: u32) -> String {
+        match ImageInfo::parse(&minimal_image(0x2000, entry_rva)) {
+            Err(PeError::Malformed(msg)) => msg,
+            other => panic!("entry RVA {entry_rva:#x}: expected Malformed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entry_rva_last_byte_of_image_parses() {
+        // 0x1FFF is the last mapped byte of a 0x2000 image.
+        let info = ImageInfo::parse(&minimal_image(0x2000, 0x1fff)).expect("entry inside image");
+        assert_eq!(info.entry_rva, 0x1fff);
+    }
+
+    #[test]
+    fn entry_rva_equal_to_size_of_image_is_rejected() {
+        let msg = entry_rva_error(0x2000);
+        assert!(msg.contains("entry point RVA 0x2000"), "{msg}");
+        assert!(msg.contains("SizeOfImage 0x2000"), "{msg}");
+    }
+
+    #[test]
+    fn entry_rva_past_size_of_image_is_rejected() {
+        let msg = entry_rva_error(0x2001);
+        assert!(msg.contains("entry point RVA 0x2001"), "{msg}");
+        assert!(msg.contains("SizeOfImage 0x2000"), "{msg}");
     }
 }

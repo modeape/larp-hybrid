@@ -506,9 +506,9 @@ void comp_main()
                         float rq1_t = 0.0f;
                         if (!any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
-                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE> rq1;
+                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
                             RayDesc rq1_ray = { rq1_origin, 0.0f, rq1_direction, 20.0f };
-                            rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE, 0x10u, rq1_ray);
+                            rq1.TraceRayInline(scene_c, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0x10u, rq1_ray);
                             while (rq1.Proceed())
                             {
                             }
@@ -668,9 +668,9 @@ void comp_main()
                             if ((_3962 < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
+                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
                                 RayDesc rq2_ray = { rq2_origin, _3962, rq2_direction, _4058 };
-                                rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
+                                rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq2_ray);
                                 while (rq2.Proceed())
                                 {
                                     // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when
@@ -735,27 +735,9 @@ void comp_main()
                                         Texture2D<float4> rq2_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_6786).Load<uint>(shifted(_6786, (min((_6778 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
                                         float4 _6873 = rq2_alpha.SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min(_6804, 2147483584u) >> 2u) * 4 + 0))), _6735, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 4u), 2147483584u) >> 2u) * 4 + 0))), _6777, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 8u), 2147483584u) >> 2u) * 4 + 0))), _6803, asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 16u), 2147483584u) >> 2u) * 4 + 0))), _6735, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 20u), 2147483584u) >> 2u) * 4 + 0))), _6777, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 24u), 2147483584u) >> 2u) * 4 + 0))), _6803, asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                         uint _6876 = asuint(_6873.x);
-                                        uint _6880 = _6876 & 2147483647u;
-                                        uint _6881 = _6880 - 939524096u;
-                                        uint _6887 = ((_6881 + 4095u) + ((_6881 >> 13u) & 1u)) >> 13u;
-                                        uint _6893 = _6880 >> 23u;
-                                        uint _6895 = 126u - _6893;
-                                        uint _6898 = (_6895 > 31u) ? 31u : _6895;
-                                        uint _6904 = (_6893 == 0u) ? 0u : ((_6880 & 8388607u) | 8388608u);
-                                        uint _6905 = _6904 >> _6898;
-                                        uint _6906 = _6898 - 1u;
                                         uint _6929 = asuint(_6873.y);
-                                        uint _6932 = _6929 & 2147483647u;
-                                        uint _6933 = _6932 - 939524096u;
-                                        uint _6938 = ((_6933 + 4095u) + ((_6933 >> 13u) & 1u)) >> 13u;
-                                        uint _6943 = _6932 >> 23u;
-                                        uint _6944 = 126u - _6943;
-                                        uint _6946 = (_6944 > 31u) ? 31u : _6944;
-                                        uint _6950 = (_6943 == 0u) ? 0u : ((_6932 & 8388607u) | 8388608u);
-                                        uint _6951 = _6950 >> _6946;
-                                        uint _6952 = _6946 - 1u;
                                         uint _6982 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
-                                        uint _6990 = (((((_6880 > 2139095040u) ? (((_6880 >> 13u) & 1023u) | 32256u) : ((_6880 < 947912704u) ? (_6905 + (((_6904 >> _6906) & 1u) & (uint((_6904 & ((1u << _6906) - 1u)) != 0u) | (_6905 & 1u)))) : ((_6880 == 2139095040u) ? 31744u : ((_6887 >= 31744u) ? 31744u : _6887)))) | ((_6876 >> 16u) & 32768u)) | ((((_6932 > 2139095040u) ? (((_6932 >> 13u) & 1023u) | 32256u) : ((_6932 < 947912704u) ? (_6951 + (((_6950 >> _6952) & 1u) & (uint((_6950 & ((1u << _6952) - 1u)) != 0u) | (_6951 & 1u)))) : ((_6932 == 2139095040u) ? 31744u : ((_6938 >= 31744u) ? 31744u : _6938)))) | ((_6929 >> 16u) & 32768u)) << 16u)) >> 16u) & 65535u;
+                                        uint _6990 = ((uint(asuint16(float16_t(asfloat(_6876)))) | (uint(asuint16(float16_t(asfloat(_6929)))) << 16u)) >> 16u) & 65535u;
                                         _6998 = (_6524 && (_6525 && (_6527 && (spvUnpackHalf2x16(_6990).x >= asfloat(heap_srv_raw(_6982).Load<uint>(shifted(_6982, (min(((_6724 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
                                     }
                                     bool _7002 = _6524 && (_6525 && (_6527 && (4294967295u == _6998)));
@@ -904,9 +886,9 @@ void comp_main()
                                     if ((_4045 < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
+                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
                                         RayDesc rq3_ray = { rq3_origin, _4045, rq3_direction, _7492 };
-                                        rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq3_ray);
+                                        rq3.TraceRayInline(scene_q, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq3_ray);
                                         while (rq3.Proceed())
                                         {
                                             // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when
@@ -970,27 +952,9 @@ void comp_main()
                                                 Texture2D<float4> rq3_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_10256).Load<uint>(shifted(_10256, (min((_10248 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
                                                 float4 _10342 = rq3_alpha.SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min(_10274, 2147483584u) >> 2u) * 4 + 0))), _10207, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 4u), 2147483584u) >> 2u) * 4 + 0))), _10247, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 8u), 2147483584u) >> 2u) * 4 + 0))), _10273, asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 16u), 2147483584u) >> 2u) * 4 + 0))), _10207, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 20u), 2147483584u) >> 2u) * 4 + 0))), _10247, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 24u), 2147483584u) >> 2u) * 4 + 0))), _10273, asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                                 uint _10345 = asuint(_10342.x);
-                                                uint _10348 = _10345 & 2147483647u;
-                                                uint _10349 = _10348 - 939524096u;
-                                                uint _10354 = ((_10349 + 4095u) + ((_10349 >> 13u) & 1u)) >> 13u;
-                                                uint _10359 = _10348 >> 23u;
-                                                uint _10360 = 126u - _10359;
-                                                uint _10362 = (_10360 > 31u) ? 31u : _10360;
-                                                uint _10366 = (_10359 == 0u) ? 0u : ((_10348 & 8388607u) | 8388608u);
-                                                uint _10367 = _10366 >> _10362;
-                                                uint _10368 = _10362 - 1u;
                                                 uint _10389 = asuint(_10342.y);
-                                                uint _10392 = _10389 & 2147483647u;
-                                                uint _10393 = _10392 - 939524096u;
-                                                uint _10398 = ((_10393 + 4095u) + ((_10393 >> 13u) & 1u)) >> 13u;
-                                                uint _10403 = _10392 >> 23u;
-                                                uint _10404 = 126u - _10403;
-                                                uint _10406 = (_10404 > 31u) ? 31u : _10404;
-                                                uint _10410 = (_10403 == 0u) ? 0u : ((_10392 & 8388607u) | 8388608u);
-                                                uint _10411 = _10410 >> _10406;
-                                                uint _10412 = _10406 - 1u;
                                                 uint _10441 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
-                                                uint _10449 = (((((_10348 > 2139095040u) ? (((_10348 >> 13u) & 1023u) | 32256u) : ((_10348 < 947912704u) ? (_10367 + (((_10366 >> _10368) & 1u) & (uint((_10366 & ((1u << _10368) - 1u)) != 0u) | (_10367 & 1u)))) : ((_10348 == 2139095040u) ? 31744u : ((_10354 >= 31744u) ? 31744u : _10354)))) | ((_10345 >> 16u) & 32768u)) | ((((_10392 > 2139095040u) ? (((_10392 >> 13u) & 1023u) | 32256u) : ((_10392 < 947912704u) ? (_10411 + (((_10410 >> _10412) & 1u) & (uint((_10410 & ((1u << _10412) - 1u)) != 0u) | (_10411 & 1u)))) : ((_10392 == 2139095040u) ? 31744u : ((_10398 >= 31744u) ? 31744u : _10398)))) | ((_10389 >> 16u) & 32768u)) << 16u)) >> 16u) & 65535u;
+                                                uint _10449 = ((uint(asuint16(float16_t(asfloat(_10345)))) | (uint(asuint16(float16_t(asfloat(_10389)))) << 16u)) >> 16u) & 65535u;
                                                 _10457 = (_10000 && (_10001 && (_10003 && (spvUnpackHalf2x16(_10449).x >= asfloat(heap_srv_raw(_10441).Load<uint>(shifted(_10441, (min(((_10197 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
                                             }
                                             bool _10461 = _10000 && (_10001 && (_10003 && (4294967295u == _10457)));

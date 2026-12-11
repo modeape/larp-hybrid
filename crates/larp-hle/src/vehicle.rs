@@ -386,7 +386,14 @@ pub fn playing() -> bool {
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
+    let reason;
+    let mut ped_handle = 0u32;
+    let mut vehicle_handle = 0u32;
+    let seat = if base == 0 {
+        reason = "hook_not_installed";
+        Seat::None
+    } else if !in_play(base) {
+        reason = "not_in_play";
         Seat::None
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
@@ -394,26 +401,42 @@ pub fn seat() -> Seat {
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
+                reason = "invalid_local_player";
                 Seat::None
             } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
+                ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+                match vehicle_ped_is_in(base, player, ped_handle) {
+                    None => {
+                        reason = "no_vehicle_component_or_invalid_ped_handle";
+                        Seat::None
+                    }
+                    Some(veh) => {
+                        vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+                        if is_driver_of(base, veh, player) {
+                            reason = "driver";
+                            if is_aircraft(veh) {
+                                Seat::AircraftPilot
+                            } else {
+                                Seat::Driver
+                            }
                         } else {
-                            Seat::Driver
+                            reason = "not_driver_or_seat_component_unavailable";
+                            Seat::Passenger
                         }
                     }
-                    Some(_) => Seat::Passenger,
                 }
             }
         }
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        tracing::debug!(
+            ?seat,
+            reason,
+            ped_handle = %format!("{ped_handle:#010x}"),
+            vehicle_handle = %format!("{vehicle_handle:#010x}"),
+            "vehicle controls: seat changed"
+        );
     }
     seat
 }

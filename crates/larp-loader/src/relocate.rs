@@ -266,18 +266,18 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
                 let offsets = decoder.get_constant_offsets(ins);
                 if ins.is_ip_rel_memory_operand() {
                     let to = ins.ip_rel_memory_address().wrapping_sub(base as u64);
-                    if let Some(range) = u32::try_from(to).ok().and_then(|to| holder(&ranges, to)) {
-                        if offsets.displacement_size() == 4 {
-                            sites.push(Site { field: rva + offsets.displacement_offset() as u32, range });
-                            counts[range] += 1;
-                        }
+                    if let Some(range) = u32::try_from(to).ok().and_then(|to| holder(&ranges, to))
+                        && offsets.displacement_size() == 4
+                    {
+                        sites.push(Site { field: rva + offsets.displacement_offset() as u32, range });
+                        counts[range] += 1;
                     }
                 } else if ins.memory_base() != Register::None || ins.memory_index() != Register::None {
                     let displacement = ins.memory_displacement64();
-                    if offsets.displacement_size() == 4 {
-                        if let Some(range) = holder(&ranges, displacement as u32) {
-                            image_relative.get_or_insert((rva, range));
-                        }
+                    if offsets.displacement_size() == 4
+                        && let Some(range) = holder(&ranges, displacement as u32)
+                    {
+                        image_relative.get_or_insert((rva, range));
                     }
                 }
             });
@@ -524,5 +524,66 @@ mod tests {
         // the phantom pointer at 0x2000, whose value lands in the moved
         // range: a spurious `MoveError::Pointer` rejection.
         assert!(result.is_ok(), "spurious rejection: {result:?}");
+    }
+
+    /// A minimal PE32+ image with one executable section at `0x1000` holding `code`.
+    fn code_image(code: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x3000];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        let pe = 0x80usize;
+        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
+        bytes[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes()); // optional size
+        let optional = pe + 24;
+        bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+        let sec = optional + 240;
+        bytes[sec + 8..sec + 12].copy_from_slice(&(code.len() as u32).to_le_bytes()); // VirtualSize
+        bytes[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        bytes[sec + 36..sec + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // IMAGE_SCN_MEM_EXECUTE
+        bytes[0x1000..0x1000 + code.len()].copy_from_slice(code);
+        bytes
+    }
+
+    #[test]
+    fn search_records_rip_relative_disp32_site() {
+        // `mov rax, [rip + 0x0FF9]; ret` -> target 0x1007 + 0x0FF9 = 0x2000, disp32 at 0x1003.
+        let bytes = code_image(&[0x48, 0x8B, 0x05, 0xF9, 0x0F, 0x00, 0x00, 0xC3]);
+        let base = bytes.as_ptr() as usize;
+        let moved = [Moved {
+            rva: 0x2000,
+            len: 0x100,
+            room: 0x100,
+            sites: 1,
+            extra: &[],
+            fields: &[],
+        }];
+        // SAFETY: `bytes` holds a valid minimal PE32+ image with executable bytes at 0x1000.
+        let (sites, lowest, highest, _) = unsafe { search(base, &moved) }.expect("search");
+        assert_eq!((lowest, highest), (0x2000, 0x2100));
+        assert_eq!(sites.len(), 1);
+        assert_eq!((sites[0].field, sites[0].range), (0x1003, 0));
+    }
+
+    #[test]
+    fn search_rejects_image_relative_disp32_operand() {
+        // `mov rax, [rcx + 0x2000]; ret` -> disp32 0x2000 lands inside the moved range.
+        let bytes = code_image(&[0x48, 0x8B, 0x81, 0x00, 0x20, 0x00, 0x00, 0xC3]);
+        let base = bytes.as_ptr() as usize;
+        let moved = [Moved {
+            rva: 0x2000,
+            len: 0x100,
+            room: 0x100,
+            sites: 0,
+            extra: &[],
+            fields: &[],
+        }];
+        // SAFETY: `bytes` holds a valid minimal PE32+ image with executable bytes at 0x1000.
+        let result = unsafe { search(base, &moved) };
+        assert!(
+            matches!(result, Err(MoveError::ImageRelative(0x1000, 0))),
+            "expected MoveError::ImageRelative(0x1000, 0), got {result:?}"
+        );
     }
 }

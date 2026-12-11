@@ -301,13 +301,17 @@ struct InMemory<'a> {
 
 impl<'a> InMemory<'a> {
     /// `None` when the text names no movie, or one shorter than a movie's
-    /// header or larger than this module copies.
+    /// header or larger than this module copies, or one whose span starts
+    /// near the top of the address space and would wrap past its end.
     fn parse(text: &'a str) -> Option<Self> {
         let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        // The span is read as `address..address + len`, so one that wraps
+        // names bytes past the end of the address space.
+        let span_fits = address != 0 && address.checked_add(len).is_some();
+        (span_fits && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
             address,
             len,
             tag,
@@ -829,6 +833,21 @@ mod tests {
         let too_large = format!("memory:$00000000DEADBEEF,{},0:tag", LARGEST_MOVIE_BYTES + 1);
         assert_eq!(InMemory::parse(&too_large), None);
         assert!(InMemory::parse("memory:$00000000DEADBEEF,8,0:tag").is_some());
+    }
+
+    #[test]
+    fn an_address_whose_span_wraps_is_not_in_memory() {
+        // The span `address..address + len` is read, so one that wraps past
+        // the end of the address space names bytes that do not exist.
+        for text in [
+            "memory:$FFFFFFFFFFFFFFF0,300,0:tag",
+            "memory:$FFFFFFFFFFFFFFFF,8,0:tag",
+            "memory:$FFFFFFFFFFFFFFF8,8,0:tag",
+        ] {
+            assert_eq!(InMemory::parse(text), None, "{text}");
+        }
+        // The address whose span ends on the last byte is still accepted.
+        assert!(InMemory::parse("memory:$FFFFFFFFFFFFFFF7,8,0:tag").is_some());
     }
 
     #[test]

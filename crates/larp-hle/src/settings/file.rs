@@ -212,16 +212,35 @@ pub(super) fn when_localized(when: When) -> String {
     }
 }
 
-fn localize_start_reason(why: &str) -> &str {
+fn start_reason_key(why: &str) -> Option<&'static str> {
     let key = match why {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+        "the display is told to the title, and the swap chain's colour space chosen, once at start" => {
+            "setting.start_reason.hdr_output"
+        },
+        "the display is told to the title once, at start" => {
+            "setting.start_reason.hdr_peak_nits"
+        },
+        "the hook is placed once, before the title starts" => {
+            "setting.start_reason.weather_fix"
+        },
+        "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => {
+            "setting.start_reason.rt_local_shadows"
+        },
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
-        _ => return why,
+        _ => return None,
     };
-    larp_core::i18n::text(key)
+    Some(key)
+}
+
+fn localize_start_reason(why: &str) -> &str {
+    match start_reason_key(why) {
+        Some(key) => larp_core::i18n::text(key),
+        None => why,
+    }
 }
 
 /// The file as it is written when there is none: every option at its
@@ -273,7 +292,15 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Worker threads for background shader/pipeline compilation (the build at the menu,\n\
+         ; above all after an update). `low` compiles more slowly on fewer threads, for a cooler,\n\
+         ; quieter machine; a number sets the count.\n\
+         ; Values: default (by processors and memory), low, medium, high, max, or a number\n\
+         ; (1 to 32). Takes effect at the next start. LARP_PRELOAD_THREADS wins over it\n\
+         ; (LARP_PRELOAD_CPU when that is unset).\n\
+         preload_threads = default\n",
     );
     out
 }
@@ -437,6 +464,27 @@ mod tests {
             let out = when_localized(When::Start(why));
             let expected = larp_core::i18n::format("menu.effect.start", &[&larp_core::i18n::text(key)]);
             assert_eq!(out, expected);
+        }
+    }
+
+    /// Every start reason in the settings table must map to a catalogue key
+    /// that exists, and the overlay must use that translated sentence. Unlike
+    /// the pair lists above, this catches a new When::Start row automatically.
+    #[test]
+    fn every_start_reason_in_the_table_has_a_localised_sentence() {
+        for setting in SETTINGS {
+            let When::Start(why) = setting.when else {
+                continue;
+            };
+            let key = start_reason_key(why)
+                .unwrap_or_else(|| panic!("no locale key for start reason: {why}"));
+            assert!(
+                larp_core::i18n::lookup(key).is_some(),
+                "locale key {key} for start reason {why} is missing from the catalogues"
+            );
+            let expected =
+                larp_core::i18n::format("menu.effect.start", &[&larp_core::i18n::text(key)]);
+            assert_eq!(when_localized(When::Start(why)), expected, "{why}");
         }
     }
 }

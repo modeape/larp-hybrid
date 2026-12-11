@@ -347,8 +347,8 @@ void comp_main()
             if ((_687 <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
             {
                 RayDesc site1_ray = {site1_origin, _687, site1_direction, site1_tmax};
-                RayQuery<RAY_FLAG_CULL_NON_OPAQUE> site1_q;
-                site1_q.TraceRayInline(scene0, 128u, 213u, site1_ray);
+                RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
+                site1_q.TraceRayInline(scene0, 128u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 213u, site1_ray);
                 while (site1_q.Proceed())
                 {
                 }

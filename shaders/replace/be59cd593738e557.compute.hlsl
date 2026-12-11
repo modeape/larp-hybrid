@@ -161,9 +161,9 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _50[512];
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1538;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1868;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1956;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1538;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1868;
+static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1956;
 
 void comp_main()
 {
@@ -838,7 +838,7 @@ void comp_main()
                                         {
                                             RayDesc _6ident = {float3(_1521, _1519, _1517), 0.0f, float3(_757, _767, _773), _1535};
                                             // Site 1 (console entry 0xb98): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd8; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                            _1538.TraceRayInline(_35, 16u, 216u, _6ident);
+                                            _1538.TraceRayInline(_35, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 216u, _6ident);
                                         }
                                         uint site1_count = 0u;
                                         uint site1_cap = 0u;
@@ -1183,7 +1183,7 @@ void comp_main()
                                             {
                                                 RayDesc _7ident = {float3(_1845, _1844, _1843), 0.0f, float3(_757, _767, _773), _1867};
                                                 // Site 2 (console entry 0x1728): structure view 1, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd8; its candidate body runs in the Proceed() loop.
-                                                _1868.TraceRayInline(_36, 16u, 216u, _7ident);
+                                                _1868.TraceRayInline(_36, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 216u, _7ident);
                                             }
                                             uint site23_count = 0u;
                                             for (;;)
@@ -1329,7 +1329,7 @@ void comp_main()
                                                         {
                                                             RayDesc _8ident = {float3(_1944, _1945, _1946), 0.0f, float3(_757, _767, _773), _1941};
                                                             // Site 3 (console entry 0x2108): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd8; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
-                                                            _1956.TraceRayInline(_35, 16u, 216u, _8ident);
+                                                            _1956.TraceRayInline(_35, 16u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 216u, _8ident);
                                                         }
                                                         site23_count = 0u;
                                                         for (;;)

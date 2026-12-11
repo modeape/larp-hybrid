@@ -610,19 +610,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alias_share_override_accepts_switch_words_and_whitespace() {
-        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
-            assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
-        }
-        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
-            assert_eq!(parse_alias_share_override(Some(OsStr::new(off))), Some(false), "{off:?}");
-        }
-        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
-            assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
-        }
-    }
-
-    #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
         let gb = |n: u64| n << 30;
         // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
@@ -643,6 +630,19 @@ mod tests {
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
         assert!(!packs_on(true, true, gb(10) - 1));
         assert!(!packs_on(false, true, gb(6)));
+    }
+
+    #[test]
+    fn alias_share_override_accepts_switch_words_and_whitespace() {
+        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(off))), Some(false), "{off:?}");
+        }
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
+        }
     }
 
     const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };

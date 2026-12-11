@@ -42,3 +42,36 @@ fn a_full_listing_keeps_every_path() {
     let listed = shader_sources::collect_paths(sources, paths.clone().into_iter().map(Ok)).unwrap();
     assert_eq!(listed, paths);
 }
+
+#[test]
+fn a_define_is_found_through_quoted_includes_and_nowhere_else() {
+    use std::path::{Path, PathBuf};
+    let dir = Path::new("shaders/replace");
+    let files = [
+        (dir.join("counts.hlsli"), "#ifdef LARP_RT_COUNTS\nRWByteAddressBuffer c : register(u252, space1);\n#endif\n"),
+        (dir.join("outer.hlsli"), "  #include \"counts.hlsli\"\n"),
+        (dir.join("loop.hlsli"), "#include \"loop.hlsli\"\n"),
+        (dir.join("plain.hlsli"), "float f;\n"),
+    ];
+    let reads: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::default();
+    let mut read = |path: &Path| {
+        reads.borrow_mut().push(path.to_owned());
+        files.iter().find(|(p, _)| p == path).map(|(_, text)| (*text).to_owned())
+    };
+    let needle = "LARP_RT_COUNTS";
+    assert!(shader_sources::mentions("#ifdef LARP_RT_COUNTS\n#endif\n", dir, needle, &mut read));
+    assert!(shader_sources::mentions("#include \"counts.hlsli\"\nvoid main() {}\n", dir, needle, &mut read));
+    // Two levels down.
+    assert!(shader_sources::mentions("#include \"outer.hlsli\"\n", dir, needle, &mut read));
+    // An include of itself is read once, and a file that does not read holds nothing.
+    reads.borrow_mut().clear();
+    assert!(!shader_sources::mentions(
+        "#include \"loop.hlsli\"\n#include \"missing.hlsli\"\n#include \"plain.hlsli\"\n",
+        dir,
+        needle,
+        &mut read
+    ));
+    assert_eq!(*reads.borrow(), vec![dir.join("loop.hlsli"), dir.join("missing.hlsli"), dir.join("plain.hlsli")]);
+    // A system include (<...>) is not one of ours.
+    assert!(!shader_sources::mentions("#include <counts.hlsli>\n", dir, needle, &mut read));
+}

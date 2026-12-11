@@ -54,7 +54,9 @@ jobs:
               name.startsWith('shaders/') || name === 'crates/larp-gpu/src/shader_cache.rs';
             const touchesShader = reviewPaths.some(isShaderPath);
             const touchesBlobs = reviewPaths.some(n => n.includes('pipeline/blobs'));
-            const touchesLinux = reviewPaths.some(n => n.startsWith('linux/'));
+            // The Linux/Proton paths: the scripts, the Nix dev shell and the Linux guide.
+            const linuxFiles = ['flake.nix', 'flake.lock', 'devenv.nix', 'devenv.yaml', 'devenv.lock', '.envrc', 'docs/linux.md'];
+            const touchesLinux = reviewPaths.some(n => n.startsWith('linux/') || linuxFiles.includes(n));
             const touchesWorkflow = reviewPaths.some(n => n.startsWith('.github/'));
             const totalLines = (pr.additions || 0) + (pr.deletions || 0);
 
@@ -69,7 +71,7 @@ jobs:
             } else {
               toRemove.push('cache:none');
             }
-            if (touchesLinux || pr.base.ref === 'linux-test') toAdd.push('linux-proton');
+            if (touchesLinux) toAdd.push('linux-proton');
             if (pr.base.ref === 'amd-test') toAdd.push('amd');
             if (totalLines > 800) toAdd.push('size:XL');
 

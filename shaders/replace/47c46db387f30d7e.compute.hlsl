@@ -570,8 +570,8 @@ void comp_main()
                                 if ((0.0f <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
                                 {
                                     RayDesc site1_ray = {site1_origin, 0.0f, site1_direction, site1_tmax};
-                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> site1_q;
-                                    site1_q.TraceRayInline(scene0, 17u, 192u, site1_ray);
+                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
+                                    site1_q.TraceRayInline(scene0, 17u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 192u, site1_ray);
                                     while (site1_q.Proceed())
                                     {
                                     }
@@ -1927,22 +1927,13 @@ void comp_main()
         uint _5290 = min((_5286 ? HEAP_VIEW_SLOT : _5284), NULL_SLOT);
         float _5299 = asfloat(_5277);
         precise float _5300 = 2047.0f * _5299;
-        uint _5308 = _5279 & 2147483647u;
-        uint _5309 = _5308 - 939524096u;
-        uint _5315 = ((_5309 + 4095u) + ((_5309 >> 13u) & 1u)) >> 13u;
-        uint _5321 = _5308 >> 23u;
-        uint _5322 = 126u - _5321;
-        uint _5325 = (_5322 > 31u) ? 31u : _5322;
-        uint _5330 = (_5321 == 0u) ? 0u : ((_5308 & 8388607u) | 8388608u);
-        uint _5331 = _5330 >> _5325;
-        uint _5332 = _5325 - 1u;
         float _5361 = asfloat(_5274);
         precise float _5362 = 2047.0f * _5361;
         float _5377 = mad(asfloat(heap_ByteAddressBuffer(_5290).Load<uint>((min((_5286 ? (_5284 << 4u) : 0u), 2147483584u) >> 2u) * 4 + 0)), _86, _85);
         precise float _5378 = 3.0f * _5377;
         uint _5387 = uint((_5377 == 0.0f) ? 0.0f : _5378);
         uint _5395 = min(asuint(asfloat(table_lists.Load<uint>((min((((_79 + 192u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-        heap_RWBuffer_float4(_5395)[min(_5387, 134217727u)] = asfloat(((uint((_5361 == 0.0f) ? 0.0f : _5362) << 16u) | (32767u & ((_5271 & 4294901760u) | ((((_5308 > 2139095040u) ? (((_5308 >> 13u) & 1023u) | 32256u) : ((_5308 < 947912704u) ? (_5331 + (((_5330 >> _5332) & 1u) & (uint((_5330 & ((1u << _5332) - 1u)) != 0u) | (_5331 & 1u)))) : ((_5308 == 2139095040u) ? 31744u : ((_5315 >= 31744u) ? 31744u : _5315)))) | ((_5279 >> 16u) & 32768u)) & 65535u)))) | 4160749568u).xxxx;
+        heap_RWBuffer_float4(_5395)[min(_5387, 134217727u)] = asfloat(((uint((_5361 == 0.0f) ? 0.0f : _5362) << 16u) | (32767u & ((_5271 & 4294901760u) | (uint(asuint16(float16_t(asfloat(_5279)))) & 65535u)))) | 4160749568u).xxxx;
         heap_RWBuffer_float4(_5395)[min((1u + _5387), 134217727u)] = asfloat((_5272 & 1023u) | (_5273 << 17u)).xxxx;
         heap_RWBuffer_float4(_5395)[min((2u + _5387), 134217727u)] = asfloat(((((0u != _5278) ? 2147483648u : 0u) | ((0u != _5276) ? 1073741824u : 0u)) | uint((_5299 == 0.0f) ? 0.0f : _5300)) | (268433408u & (_5275 << 11u))).xxxx;
     }

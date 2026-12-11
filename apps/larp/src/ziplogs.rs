@@ -555,10 +555,15 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-/// Whether a file in a logs folder goes into the zip: the logs, and the
-/// text files diagnostics leave there (`*.txt`).
+/// Whether a file in a logs folder goes into the zip: the logs, text files
+/// diagnostics leave there (`*.txt`), and the launcher's separate stderr
+/// sidecar (`play.log.err`).
 fn is_log_text(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("play.log.err"))
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
 }
 
 /// The text files the layer keeps beside its compiled pipelines, which a
@@ -706,6 +711,57 @@ pub fn run() -> Result<()> {
     println!("Logs zipped ({kb} KB): {}", zip_path.display());
     println!("Review the ZIP before sharing. File names and other personal information may remain.");
     Ok(())
+}
+
+#[cfg(test)]
+mod launcher_stderr_tests {
+    use super::add_logs;
+
+    #[test]
+    fn collects_separate_launcher_stderr_and_preserves_each_log_directory() {
+        let root = std::env::temp_dir().join(format!("larp-zip-stderr-{}", std::process::id()));
+        let bin = root.join("bin");
+        let root_logs = root.join("logs");
+        let bin_logs = bin.join("logs");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root_logs).unwrap();
+        std::fs::create_dir_all(&bin_logs).unwrap();
+
+        std::fs::write(root_logs.join("play.log"), b"stdout\n").unwrap();
+        std::fs::write(root_logs.join("PLAY.LOG.ERR"), b"stderr\n").unwrap();
+        std::fs::write(root_logs.join("unrelated.err"), b"not a log\n").unwrap();
+        std::fs::write(root_logs.join("other.log.err"), b"not the launcher sidecar\n").unwrap();
+        std::fs::write(bin_logs.join("play.log.err"), b"bin stderr\n").unwrap();
+
+        let mut entries = Vec::new();
+        add_logs(&mut entries, &root, &bin);
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            entries,
+            vec![
+                ("bin/logs/play.log.err".to_owned(), b"bin stderr\n".to_vec()),
+                ("logs/PLAY.LOG.ERR".to_owned(), b"stderr\n".to_vec()),
+                ("logs/play.log".to_owned(), b"stdout\n".to_vec()),
+            ]
+        );
+
+        // After the launcher merges stderr into stdout, the ordinary log is
+        // still collected and the now-absent sidecar contributes no entry.
+        std::fs::write(root_logs.join("play.log"), b"stdout\nstderr\n").unwrap();
+        std::fs::remove_file(root_logs.join("PLAY.LOG.ERR")).unwrap();
+        entries.clear();
+        add_logs(&mut entries, &root, &bin);
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            entries,
+            vec![
+                ("bin/logs/play.log.err".to_owned(), b"bin stderr\n".to_vec()),
+                ("logs/play.log".to_owned(), b"stdout\nstderr\n".to_vec()),
+            ]
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]
