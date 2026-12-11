@@ -8157,6 +8157,8 @@ impl<'a> Lower<'a> {
             if let Some((v, k1, k2, x, y)) = ordered
                 && !x.is_nan()
                 && !y.is_nan()
+                // A native clamp can pick +0 instead of the minimum -0 for a NaN input.
+                && !(x == 0.0 && y == 0.0 && x.to_bits() != y.to_bits())
             {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);

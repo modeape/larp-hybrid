@@ -1401,7 +1401,7 @@ mod gpu {
                                 // For med3(NaN, lo, hi), clamp yields lo (the non-NaN minimum), matching RDNA2.
                                 assert_eq!(
                                     g1, lo_bits,
-                                    "{backend} med3 {label} NaN input {a:#010x}: expected lo={lo_bits:#010x}, got {g1:#010x}"
+                                    "{backend} med3 {label} NaN input {a:#010x}: expected lo={lo_bits:#010x}, got {g1:#010x}, baseline={g0:#010x}"
                                 );
                             }
                         } else if (g0 & 0x7FFF_FFFF) == 0
@@ -2517,7 +2517,7 @@ mod gpu {
 
     #[test]
     fn a4_provably_finite_legacy_mul_and_const_max_min() {
-        // 1. Provably-finite non-negative legacy_mul: UIToFP(v1) * UIToFP(v2) -> byte-exact plain fmul even at bits=0!
+        // 1. Unsigned inputs reduce to a plain product even at bits=0.
         // v_cvt_f32_u32 v3, v1; v_cvt_f32_u32 v4, v2; v_mul_legacy_f32 / v_mul_f32 v0, v3, v4
         let finite_legacy = [
             vop1(0x006, 3, 256 + 1),
@@ -2529,9 +2529,18 @@ mod gpu {
             vop1(0x006, 4, 256 + 2),
             host_float_tests::vop2(0x08, 0, 4, 256 + 3), // v_mul_f32
         ];
-        let d_legacy = host_float_tests::with_float_bits(0, || build_valu_cs(&finite_legacy).dxil);
-        let d_plain = host_float_tests::with_float_bits(0, || build_valu_cs(&finite_plain).dxil);
-        assert_eq!(d_legacy, d_plain, "UIToFP * UIToFP legacy_mul must emit identical DXIL to plain v_mul_f32");
+        if crate::emit::fast_math() == 0 {
+            let d_legacy = host_float_tests::with_float_bits(0, || build_valu_cs(&finite_legacy).dxil);
+            let d_plain = host_float_tests::with_float_bits(0, || build_valu_cs(&finite_plain).dxil);
+            assert_eq!(d_legacy, d_plain, "UIToFP * UIToFP legacy_mul must emit identical DXIL to plain v_mul_f32");
+        } else {
+            // Only the plain product carries fast-math flags. Compare the results on the device.
+            let cases = [[0, u32::MAX, 0, 0], [7, 11, 0, 0], [u32::MAX, u32::MAX, 0, 0]];
+            assert_eq!(
+                host_float_tests::eval_shader(0, &finite_legacy, &cases),
+                host_float_tests::eval_shader(0, &finite_plain, &cases),
+            );
+        }
 
         // 2. Provably-finite signed legacy_mul under bit 1: SIToFP(v1) * SIToFP(v2) keeps its
         // compares, as `-3 * 0` is -0 where the legacy product is +0
@@ -2596,21 +2605,25 @@ mod gpu {
                 "v_mbcnt(-1) (wave64={wave64}) must not emit countbits (unaryBits.i32): {ops:?}"
             );
         }
-        // Live RTX 5080 hardware execution check (WaveSize(32) compute shaders):
-        // lane 0 has 0 bits below it -> v_mbcnt_lo(-1, 5) == 5, v_mbcnt_hi(-1, 7) == 7.
+        // Store one result per lane. A single shared output would read whichever lane wrote last.
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Ok(host) = device(false) {
-            let lo_body = [0xD765_0000u32, 193 | ((128 + 5) << 9)];
-            let lo_shader = build_cs_with(&lo_body, false, [32, 1, 1], false, false);
-            let got = run(&host, &lo_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_lo");
-            assert_eq!(got[0], 5, "hardware v_mbcnt_lo(-1, 5) on lane 0 must be 5");
-
-            let hi_body = [0xD766_0000u32, 193 | ((128 + 7) << 9)];
-            let hi_shader = build_cs_with(&hi_body, false, [32, 1, 1], false, false);
-            let got = run(&host, &hi_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_hi");
-            assert_eq!(got[0], 7, "hardware v_mbcnt_hi(-1, 7) on lane 0 must be 7");
+            for (op, add) in [(0xD765_0002, 5), (0xD766_0002, 7)] {
+                let shader = build_two_view_cs(&[
+                    op, 193 | ((128 + add) << 9), // v_mbcnt_lo/hi v2, -1, add
+                    0x1A << 25 | 1 << 17 | (128 + 2), // v_lshlrev_b32 v1, 2, v0
+                    // buffer_store_dword v2, v1, s[8:11], 0 offen
+                    0x38 << 26 | 0x1C << 18 | 1 << 12,
+                    0x80 << 24 | (8 >> 2) << 16 | 2 << 8 | 1,
+                ]);
+                let got = run_two_views(&host, &shader).expect("hardware mbcnt");
+                for lane in 0..32 {
+                    let count = if op == 0xD765_0002 { lane as u32 } else { 0 };
+                    assert_eq!(got[lane], add + count, "mbcnt {op:#x} lane {lane}");
+                }
+            }
         }
     }
 
