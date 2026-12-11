@@ -5009,7 +5009,7 @@ mod tests {
 
     #[test]
     fn scope_zoom_aim_edges_drop_the_waiting_wheel_notches() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         discard_motion();
