@@ -1338,7 +1338,27 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
+        let analog_toggle_vk = match custom.get("analog_trigger_toggle").map(|s| s.trim()) {
+            Some(s)
+                if s.is_empty()
+                    || s.eq_ignore_ascii_case("none")
+                    || s.eq_ignore_ascii_case("unbound")
+                    || s.eq_ignore_ascii_case("off")
+                    || s == "0" =>
+            {
+                0
+            }
+            Some(s) => parse_vk(s).unwrap_or(DEFAULT_ANALOG_TRIGGER_TOGGLE_VK),
+            None => DEFAULT_ANALOG_TRIGGER_TOGGLE_VK,
+        };
+        let analog_ms = custom
+            .get("analog_trigger_ms")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_ANALOG_TRIGGER_MS)
+            .clamp(150, 5000);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
+        ANALOG_TRIGGER_TOGGLE_VK.store(analog_toggle_vk, Ordering::Relaxed);
+        ANALOG_TRIGGER_MS.store(analog_ms, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
@@ -2213,6 +2233,12 @@ pub(super) fn discard_motion() {
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
+    {
+        let mut at = ANALOG_TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+        at.reset();
+        ANALOG_TRIGGERS_ACTIVE.store(false, Ordering::Relaxed);
+        sync_analog_trigger_hud(&mut at);
+    }
     crate::mousehook::clear_motion();
     reset_look_filter();
 }
@@ -3484,6 +3510,177 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
+/// `analog_trigger_toggle` in `controls.ini` (default `F11` = `0x7A`; `0` disables).
+const DEFAULT_ANALOG_TRIGGER_TOGGLE_VK: u8 = 0x7A;
+/// `analog_trigger_ms` in `controls.ini`: full 0%..100% ramp time with arrow keys.
+const DEFAULT_ANALOG_TRIGGER_MS: u32 = 1000;
+/// Fractional trigger step per standard 120-unit mouse-wheel detent (5%).
+const ANALOG_TRIGGER_WHEEL_STEP: f32 = 0.05;
+static ANALOG_TRIGGER_TOGGLE_VK: AtomicU8 = AtomicU8::new(DEFAULT_ANALOG_TRIGGER_TOGGLE_VK);
+static ANALOG_TRIGGER_MS: AtomicU32 = AtomicU32::new(DEFAULT_ANALOG_TRIGGER_MS);
+static ANALOG_TRIGGERS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// On-demand analog trigger mode (toggled with `F11`, always starts off).
+/// Lets keyboard/mouse players hold exact fractional `LT` and `RT` values
+/// independently for RPM-hold, safe-drilling, or any other partial-trigger
+/// minigame without altering normal driving or on-foot controls while off.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct AnalogTriggerState {
+    active: bool,
+    lt: f32,
+    rt: f32,
+    prev_toggle: bool,
+    last_us: u64,
+    shown_hud: Option<(u8, u8)>,
+}
+
+impl AnalogTriggerState {
+    fn reset(&mut self) {
+        self.active = false;
+        self.lt = 0.0;
+        self.rt = 0.0;
+        self.last_us = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        toggle_held: bool,
+        up: bool,
+        down: bool,
+        left: bool,
+        right: bool,
+        wheel_delta: i32,
+        shift_held: bool,
+        now_us: u64,
+        ramp_ms: u32,
+    ) -> (bool, f32, f32, bool) {
+        let toggled = toggle_held && !self.prev_toggle;
+        self.prev_toggle = toggle_held;
+        if toggled {
+            self.active = !self.active;
+            self.lt = 0.0;
+            self.rt = 0.0;
+            self.last_us = if self.active { now_us } else { 0 };
+            return (self.active, 0.0, 0.0, true);
+        }
+        if !self.active {
+            return (false, 0.0, 0.0, false);
+        }
+        let dt_s = if self.last_us == 0 {
+            0.0
+        } else {
+            now_us.saturating_sub(self.last_us).min(100_000) as f32 / 1_000_000.0
+        };
+        self.last_us = now_us;
+        let rate = 1000.0 / (ramp_ms.clamp(150, 5000) as f32);
+        let rt_dir = f32::from(up) - f32::from(down);
+        let lt_dir = f32::from(right) - f32::from(left);
+        self.rt = (self.rt + rt_dir * rate * dt_s).clamp(0.0, 1.0);
+        self.lt = (self.lt + lt_dir * rate * dt_s).clamp(0.0, 1.0);
+        if wheel_delta != 0 {
+            let delta = (wheel_delta as f32 / 120.0) * ANALOG_TRIGGER_WHEEL_STEP;
+            if shift_held {
+                self.lt = (self.lt + delta).clamp(0.0, 1.0);
+            } else {
+                self.rt = (self.rt + delta).clamp(0.0, 1.0);
+            }
+        }
+        (true, self.lt, self.rt, false)
+    }
+}
+
+static ANALOG_TRIGGERS: Mutex<AnalogTriggerState> = Mutex::new(AnalogTriggerState {
+    active: false,
+    lt: 0.0,
+    rt: 0.0,
+    prev_toggle: false,
+    last_us: 0,
+    shown_hud: None,
+});
+
+/// Compact top-center HUD panel shown only while Analog Trigger Mode (`F11`) is active.
+fn analog_trigger_panel(lt_pct: u8, rt_pct: u8) -> larp_gpu::overlay::Panel {
+    use larp_gpu::overlay::{Band, Panel, Row, Span, Tone};
+    const COLUMNS: u16 = 42;
+    let toggle_name = vk_name(ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed));
+    let title = format!("Analog Triggers ({toggle_name} off)");
+    let rt_val = format!("RT {rt_pct:>3}%");
+    let lt_val = format!("LT {lt_pct:>3}%");
+    let rt_fill = ((u32::from(rt_pct) * u32::from(u16::MAX)) / 100) as u16;
+    let lt_fill = ((u32::from(lt_pct) * u32::from(u16::MAX)) / 100) as u16;
+    Panel {
+        columns: COLUMNS,
+        rows: vec![
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span { column: 0, text: title, tone: Tone::Heading },
+                    Span {
+                        column: COLUMNS.saturating_sub(rt_val.len() as u16),
+                        text: rt_val,
+                        tone: Tone::Value,
+                    },
+                ],
+            },
+            Row {
+                band: Band::Meter {
+                    parts: vec![(rt_fill, [120, 170, 255])],
+                    mark: None,
+                    thick: 4,
+                },
+                spans: Vec::new(),
+            },
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span {
+                        column: 0,
+                        text: "Wheel/Up-Dn: RT  Shift+Wheel/Lt-Rt: LT".to_owned(),
+                        tone: Tone::Dim,
+                    },
+                    Span {
+                        column: COLUMNS.saturating_sub(lt_val.len() as u16),
+                        text: lt_val,
+                        tone: Tone::Value,
+                    },
+                ],
+            },
+            Row {
+                band: Band::Meter {
+                    parts: vec![(lt_fill, [120, 220, 160])],
+                    mark: None,
+                    thick: 4,
+                },
+                spans: Vec::new(),
+            },
+        ],
+    }
+    .fit(COLUMNS)
+}
+
+fn sync_analog_trigger_hud(state: &mut AnalogTriggerState) {
+    if state.active {
+        let lt_pct = (state.lt * 100.0).round().clamp(0.0, 100.0) as u8;
+        let rt_pct = (state.rt * 100.0).round().clamp(0.0, 100.0) as u8;
+        if state.shown_hud != Some((lt_pct, rt_pct)) {
+            state.shown_hud = Some((lt_pct, rt_pct));
+            larp_gpu::overlay::show_at_top(analog_trigger_panel(lt_pct, rt_pct));
+        }
+    } else if state.shown_hud.take().is_some() {
+        larp_gpu::overlay::hide_top();
+    }
+}
+
+/// Whether on-demand Analog Trigger Mode (`F11`) is currently active.
+pub(super) fn analog_triggers_active() -> bool {
+    ANALOG_TRIGGERS_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Virtual key configured to toggle Analog Trigger Mode (`0` if disabled).
+pub(super) fn analog_trigger_toggle_vk() -> u8 {
+    ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed)
+}
 
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
 /// and whether the right drag is the one pressed last.
@@ -3768,11 +3965,56 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         reset_look_filter();
     }
 
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    let mut buttons = if flying {
-        eval_flight_buttons(&cfg, keys, mb, direct_active)
+    // On-demand Analog Trigger Mode (default F11, off at launch): claims arrow keys
+    // (Up/Down -> RT, Left/Right -> LT) and wheel (when outside map/radial wheel)
+    // without touching normal driving or on-foot controls while off.
+    let toggle_vk = ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed);
+    let toggle_held = toggle_vk != 0 && key_held(keys, toggle_vk);
+    let (analog_active, analog_lt, analog_rt) = {
+        let mut at = ANALOG_TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
+        let wheel_delta = if at.active && !toggle_held && !map_open && !wheel_open {
+            WHEEL_GAP.store(false, Ordering::Relaxed);
+            WHEEL_ACCUM.swap(0, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let (active, lt, rt, toggled) = at.step(
+            toggle_held,
+            key_held(keys, 0x26),
+            key_held(keys, 0x28),
+            key_held(keys, 0x25),
+            key_held(keys, 0x27),
+            wheel_delta,
+            key_held(keys, 0x10),
+            super::now(),
+            ANALOG_TRIGGER_MS.load(Ordering::Relaxed),
+        );
+        if toggled {
+            WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            WHEEL_GAP.store(false, Ordering::Relaxed);
+        }
+        ANALOG_TRIGGERS_ACTIVE.store(active, Ordering::Relaxed);
+        sync_analog_trigger_hud(&mut at);
+        (active, lt, rt)
+    };
+    let filtered_keys: Vec<KeyState>;
+    let button_keys: &[KeyState] = if analog_active {
+        filtered_keys = keys
+            .iter()
+            .copied()
+            .filter(|k| !matches!(k.virtual_key, 0x25..=0x28))
+            .collect();
+        &filtered_keys
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        keys
+    };
+
+    let vehicle_ui = driving && crate::vehicle::is_ui_open();
+    let cinematic = driving && (vehicle_ui || crate::vehicle::is_cinematic_camera_active());
+    let mut buttons = if flying {
+        eval_flight_buttons(&cfg, button_keys, mb, direct_active)
+    } else {
+        eval_buttons(&cfg, button_keys, mb, driving && !vehicle_ui, cinematic, direct_active)
     };
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
@@ -3787,10 +4029,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if scroll_zoom_on {
         // The seat only where it is read anyway: elsewhere aiming counts as on foot here.
         note_scope_zoom_aim(
-            !wheel_open && !map_open && left_trigger > 0.5 && (!seat_queried || seat == crate::vehicle::Seat::None),
+            !analog_active
+                && !wheel_open
+                && !map_open
+                && left_trigger > 0.5
+                && (!seat_queried || seat == crate::vehicle::Seat::None),
         );
     }
-    let wheel = wheel_press();
+    let wheel = if analog_active && !map_open && !wheel_open { 0 } else { wheel_press() };
     if wheel != 0 {
         let zoom_seat = if scroll_zoom_on
             && !seat_queried
@@ -3864,6 +4110,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
     if map.right_trigger {
         right_trigger = 1.0;
+    }
+    if analog_active {
+        left_trigger = left_trigger.max(analog_lt);
+        right_trigger = right_trigger.max(analog_rt);
     }
 
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
@@ -6574,5 +6824,96 @@ mod tests {
         assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
         assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
         assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn vehicle_ui_open_yields_ctrl_shift_and_vehicle_buttons_while_keeping_gas() {
+        let mut custom = HashMap::new();
+        custom.insert("sprint".to_owned(), "SPACE".to_owned());
+        custom.insert("reload".to_owned(), "CTRL".to_owned());
+        custom.insert("crouch".to_owned(), "SHIFT".to_owned());
+        custom.insert("enter_vehicle".to_owned(), "F, E".to_owned());
+        custom.insert("interact".to_owned(), "none".to_owned());
+        custom.insert("cover".to_owned(), "Q".to_owned());
+        custom.insert("horn".to_owned(), "E".to_owned());
+        custom.insert("radio_wheel".to_owned(), "Q".to_owned());
+        custom.insert("headlights".to_owned(), "H".to_owned());
+        let cfg = build_bindings(&custom);
+
+        // Normal driving: Ctrl is stolen for bike lean (not B), E is horn (LS), Q is radio (LEFT).
+        assert_eq!(eval_buttons(&cfg, &[ks(0x11)], 0, true, false, false), 0);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'E')], 0, true, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'Q')], 0, true, false, false), LEFT);
+
+        // Phone / menu open in a vehicle (`driving && !vehicle_ui` == false, `cinematic` == true):
+        // Ctrl presses B (back), Shift presses LS, E/Q keep Y/RB, and LMB stays RT instead of RB.
+        assert_eq!(eval_buttons(&cfg, &[ks(0x11)], 0, false, true, false), B);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x10)], 0, false, true, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'E')], 0, false, true, false), Y);
+        assert_eq!(eval_buttons(&cfg, &[ks(b'Q')], 0, false, true, false), RIGHT_SHOULDER);
+
+        let mut buttons = 0;
+        let mut lt = 0.0;
+        let mut rt = 0.0;
+        let mut left_y = 0.0;
+        apply_driving_overrides(
+            &cfg,
+            &[ks(b'W'), ks(0x11)],
+            MB_LEFT,
+            false,
+            true,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut left_y,
+        );
+        assert_eq!(rt, 1.0, "W still drives gas while phone is open");
+        assert_eq!(buttons & RIGHT_SHOULDER, 0, "LMB does not fire drive-by RB while phone is open");
+        assert_eq!(left_y, 0.0, "Ctrl does not hijack left_y for bike lean while phone is open");
+    }
+
+    #[test]
+    fn analog_trigger_mode_toggles_ramps_wheels_and_resets_cleanly() {
+        let mut st = AnalogTriggerState::default();
+        // Inactive by default: wheel and arrows do nothing.
+        assert_eq!(
+            st.step(false, true, false, false, true, 240, false, 100_000, 1000),
+            (false, 0.0, 0.0, false)
+        );
+
+        // Toggle ON (rising edge).
+        assert_eq!(
+            st.step(true, false, false, false, false, 0, false, 200_000, 1000),
+            (true, 0.0, 0.0, true)
+        );
+        // Holding toggle key does not re-toggle.
+        let (active, lt, rt, toggled) =
+            st.step(true, false, false, false, false, 120, false, 210_000, 1000);
+        assert!(active && !toggled);
+        assert!((lt - 0.0).abs() < 1e-6);
+        assert!((rt - 0.05).abs() < 1e-6);
+
+        // Wheel up 4 more notches -> RT 25%; Shift+wheel up 6 notches -> LT 30%.
+        let (_, _, rt, _) = st.step(false, false, false, false, false, 480, false, 220_000, 1000);
+        assert!((rt - 0.25).abs() < 1e-6);
+        let (_, lt, rt, _) = st.step(false, false, false, false, false, 720, true, 230_000, 1000);
+        assert!((lt - 0.30).abs() < 1e-6);
+        assert!((rt - 0.25).abs() < 1e-6);
+
+        // Arrow continuous ramp: 100 ms at 1000 ms full scale = +0.10 on both RT (Up) and LT (Right).
+        let (_, lt, rt, _) = st.step(false, true, false, false, true, 0, false, 330_000, 1000);
+        assert!((lt - 0.40).abs() < 1e-6);
+        assert!((rt - 0.35).abs() < 1e-6);
+
+        // Release arrows: both triggers hold their exact fractional levels.
+        let (_, lt, rt, _) = st.step(false, false, false, false, false, 0, false, 400_000, 1000);
+        assert!((lt - 0.40).abs() < 1e-6);
+        assert!((rt - 0.35).abs() < 1e-6);
+
+        // Toggle OFF resets both triggers to 0.0 immediately.
+        assert_eq!(
+            st.step(true, false, false, false, false, 0, false, 410_000, 1000),
+            (false, 0.0, 0.0, true)
+        );
     }
 }

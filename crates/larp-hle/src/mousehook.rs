@@ -44,6 +44,7 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
 const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
 const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
+const HUD_CELLPHONE: u32 = crate::namehash::joaat("cellphone");
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -352,6 +353,31 @@ pub fn is_radial_wheel_active() -> bool {
         }
     }
     false
+}
+
+/// Whether an in-game menu or the cellphone is open (`UI_FRONTEND_ACTIVE`,
+/// pause flags, `cellphone`, `shop_menu`, or `pause_menu`). Used to yield
+/// vehicle-only overrides (Shift/Ctrl lean, Space handbrake, horn/radio/headlights,
+/// LMB->RB) back to normal menu/phone bindings while seated in a vehicle.
+///
+/// # Safety
+/// `base` is the mapped title image of build 1.0.2.1.
+pub(crate) unsafe fn is_vehicle_ui_open(base: usize) -> bool {
+    // SAFETY: `base` is verified build 1.0.2.1; RVAs lie in its `.data`.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+        {
+            return true;
+        }
+        hud_table(base).is_some_and(|(entries, count)| {
+            hud_comp_visible(base, entries, count, HUD_CELLPHONE)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+                || hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+        })
+    }
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is

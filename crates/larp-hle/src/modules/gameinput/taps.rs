@@ -28,6 +28,10 @@ pub(super) struct Taps {
     expires: [u64; 16],
 }
 
+const LEFT_TRIGGER_BIT: u16 = 1 << 14;
+const RIGHT_TRIGGER_BIT: u16 = 1 << 15;
+const TRIGGER_BITS: u16 = LEFT_TRIGGER_BIT | RIGHT_TRIGGER_BIT;
+
 fn bits(p: PadState) -> u16 {
     (p.buttons & 0x3fff) as u16
         | (u16::from(p.left_trigger > 0.5) << 14)
@@ -35,12 +39,28 @@ fn bits(p: PadState) -> u16 {
 }
 
 impl Taps {
-    pub(super) fn poll(&mut self, mut keys: PadState, active: bool, now: u64) -> PadState {
+    pub(super) fn poll(
+        &mut self,
+        mut keys: PadState,
+        active: bool,
+        now: u64,
+        live_triggers: bool,
+    ) -> PadState {
         if !active {
             *self = Taps::default();
             return keys;
         }
-        let down = bits(keys);
+        let mut down = bits(keys);
+        if live_triggers {
+            // Analog triggers must keep their exact fractional level and go
+            // idle immediately when lowered or turned off.
+            down &= !TRIGGER_BITS;
+            self.previous &= !TRIGGER_BITS;
+            self.shown &= !TRIGGER_BITS;
+            self.lifted &= !TRIGGER_BITS;
+            self.unread[14] = 0;
+            self.unread[15] = 0;
+        }
         let rising = down & !std::mem::replace(&mut self.previous, down);
         let (mut press, mut lift) = (0u16, 0u16);
         for (i, (unread, expires)) in self.unread.iter_mut().zip(&mut self.expires).enumerate() {
@@ -112,7 +132,7 @@ mod tests {
 
     /// What the title sees reading `t` after a poll with `keys` at `now` ms.
     fn read(t: &mut Taps, keys: PadState, now: u64) -> PadState {
-        let pad = t.poll(keys, true, now * 1000);
+        let pad = t.poll(keys, true, now * 1000, false);
         t.read(pad);
         pad
     }
@@ -127,15 +147,15 @@ mod tests {
         };
         let mut slots: [Taps; 2] = Default::default();
         for slot in &mut slots {
-            slot.poll(held, true, 8_000);
-            assert_eq!(slot.poll(neutral, true, 24_000), held);
+            slot.poll(held, true, 8_000, false);
+            assert_eq!(slot.poll(neutral, true, 24_000, false), held);
         }
         slots[1].read(held);
-        assert_eq!(slots[1].poll(neutral, true, 32_000), neutral);
-        let read = slots[0].poll(neutral, true, 32_000);
+        assert_eq!(slots[1].poll(neutral, true, 32_000, false), neutral);
+        let read = slots[0].poll(neutral, true, 32_000, false);
         assert_eq!(read, held);
         slots[0].read(read);
-        assert_eq!(slots[0].poll(neutral, true, 40_000), neutral);
+        assert_eq!(slots[0].poll(neutral, true, 40_000, false), neutral);
     }
 
     #[test]
@@ -143,17 +163,17 @@ mod tests {
         let rest = PadState::default();
         let jump = PadState { buttons: A, ..rest };
         let mut t = Taps::default();
-        t.poll(jump, true, 8_000);
+        t.poll(jump, true, 8_000, false);
         // Released 8 ms later; the title's next read comes after an 800 ms frame.
         for now in (16..800).step_by(8) {
-            t.poll(rest, true, now * 1000);
+            t.poll(rest, true, now * 1000, false);
         }
         assert_eq!(read(&mut t, rest, 808), jump);
         assert_eq!(read(&mut t, rest, 841), rest);
         // One the title does not read for longer than KEEP is gone.
-        t.poll(jump, true, 900_000);
-        t.poll(rest, true, 960_000);
-        assert_eq!(t.poll(rest, true, 1_890_000), jump);
+        t.poll(jump, true, 900_000, false);
+        t.poll(rest, true, 960_000, false);
+        assert_eq!(t.poll(rest, true, 1_890_000, false), jump);
         assert_eq!(read(&mut t, rest, 1_910), rest);
     }
 
@@ -167,8 +187,8 @@ mod tests {
         let mut t = Taps::default();
         // Three wheel notches, a press each, before the title reads once.
         for now in [8, 24, 40] {
-            t.poll(tap, true, now * 1000);
-            t.poll(rest, true, (now + 8) * 1000);
+            t.poll(tap, true, now * 1000, false);
+            t.poll(rest, true, (now + 8) * 1000, false);
         }
         let seen: Vec<bool> = (0..6)
             .map(|n| read(&mut t, rest, 60 + 33 * n).buttons & LEFT != 0)
@@ -187,7 +207,7 @@ mod tests {
         let mut t = Taps::default();
         assert_eq!(read(&mut t, crouch, 8), crouch);
         // Let go and pressed again, held, before the next read.
-        t.poll(rest, true, 16_000);
+        t.poll(rest, true, 16_000, false);
         assert_eq!(read(&mut t, crouch, 41), rest);
         assert_eq!(read(&mut t, crouch, 74), crouch);
         assert_eq!(read(&mut t, crouch, 107), crouch);
@@ -200,16 +220,16 @@ mod tests {
         let tap = PadState { buttons: A, ..rest };
         let mut t = Taps::default();
         for n in 0..10 {
-            t.poll(tap, true, (8 + 16 * n) * 1000);
-            t.poll(rest, true, (16 + 16 * n) * 1000);
+            t.poll(tap, true, (8 + 16 * n) * 1000, false);
+            t.poll(rest, true, (16 + 16 * n) * 1000, false);
         }
         let presses = (0..30)
             .filter(|n| read(&mut t, rest, 200 + 33 * n).buttons & A != 0)
             .count();
         assert_eq!(presses, usize::from(MOST));
-        t.poll(tap, true, 2_000_000);
-        assert_eq!(t.poll(rest, false, 2_008_000), rest);
-        assert_eq!(t.poll(rest, true, 2_016_000), rest);
+        t.poll(tap, true, 2_000_000, false);
+        assert_eq!(t.poll(rest, false, 2_008_000, false), rest);
+        assert_eq!(t.poll(rest, true, 2_016_000, false), rest);
     }
 
     // From larpcity/larp#3596 (mihalij).
@@ -218,15 +238,15 @@ mod tests {
         let neutral = PadState::default();
         let held = pad(A);
         let mut taps = Taps::default();
-        taps.poll(held, true, 8_000);
-        let press = taps.poll(held, true, 16_000);
+        taps.poll(held, true, 8_000, false);
+        let press = taps.poll(held, true, 16_000, false);
         taps.read(press);
 
-        taps.poll(neutral, true, 24_000);
-        let release = taps.poll(neutral, true, 32_000);
+        taps.poll(neutral, true, 24_000, false);
+        let release = taps.poll(neutral, true, 32_000, false);
         assert_eq!(release.buttons & A, 0);
         taps.read(held); // The physical pad still holds A, so the release was not observed.
-        let release = taps.poll(neutral, true, 40_000);
+        let release = taps.poll(neutral, true, 40_000, false);
         assert_eq!(release.buttons & A, 0);
         taps.read(release);
     }
@@ -242,7 +262,7 @@ mod tests {
             let mut was = false;
             for ms in (8..=pad_release_ms + 400).step_by(8) {
                 let key = if (200..216).contains(&ms) { A } else { 0 };
-                let keys = taps.poll(pad(key), true, ms * 1000);
+                let keys = taps.poll(pad(key), true, ms * 1000, false);
                 if ms % 32 == 0 {
                     let merged = pad(keys.buttons | physical(ms));
                     taps.read(merged);
@@ -255,5 +275,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn analog_triggers_bypass_digital_replay_without_affecting_buttons() {
+        let rest = PadState::default();
+        let mut taps = Taps::default();
+        let digital = PadState {
+            buttons: A,
+            left_trigger: 1.0,
+            right_trigger: 1.0,
+            ..rest
+        };
+        taps.poll(digital, true, 8_000, false);
+
+        let analog = PadState {
+            left_trigger: 0.35,
+            right_trigger: 0.65,
+            ..rest
+        };
+        let sampled = taps.poll(analog, true, 16_000, true);
+        assert_eq!(
+            sampled,
+            PadState {
+                buttons: A,
+                left_trigger: 0.35,
+                right_trigger: 0.65,
+                ..rest
+            }
+        );
+        taps.read(sampled);
+        assert_eq!(taps.poll(rest, true, 24_000, true), rest);
     }
 }

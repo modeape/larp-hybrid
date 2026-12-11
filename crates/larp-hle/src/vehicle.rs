@@ -198,6 +198,13 @@ pub fn set_keyboard_driving(on: bool) {
     KEYBOARD_DRIVING.store(on, Ordering::Relaxed);
 }
 
+/// Whether an in-game menu or the cellphone is currently open on build 1.0.2.1.
+pub fn is_ui_open() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is published only for verified build 1.0.2.1.
+    base != 0 && unsafe { crate::mousehook::is_vehicle_ui_open(base) }
+}
+
 /// Turns on what `controls.ini` / the environment ask for, if the image is
 /// build 1.0.2.1 (`blake3_hex`).
 ///

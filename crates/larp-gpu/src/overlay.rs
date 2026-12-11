@@ -235,12 +235,12 @@ pub(crate) fn hide_corner() {
 
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
+pub fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
 }
 
 /// Shows no panel at the top from the next present on.
-pub(crate) fn hide_top() {
+pub fn hide_top() {
     take_away(Place::Top);
 }
 

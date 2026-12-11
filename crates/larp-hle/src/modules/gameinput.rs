@@ -1172,6 +1172,7 @@ impl State {
             mouse::discard_motion();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let live_triggers = mapped && mouse::analog_triggers_active();
         let capture = mapped && mouse::mouse_captured();
         let map_active = hybrid && !blocked && crate::mapmouse::is_map_active();
         let map_pad = map_active.then(crate::mapmouse::pad);
@@ -1182,7 +1183,7 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now, live_triggers);
             let pad = pad.map(|mut p| {
                 if let Some(map) = map_pad {
                     // World map open: mapmouse drives cursor, drag, zoom, and clicks;
@@ -1226,6 +1227,10 @@ impl State {
                 }
             });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        }
+        let toggle_vk = mouse::analog_trigger_toggle_vk();
+        if toggle_vk != 0 {
+            keys.retain(|k| k.virtual_key != toggle_vk);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
