@@ -219,18 +219,30 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let method = text(method).unwrap_or_default();
+    let url = text(url).unwrap_or_default();
+    tracing::debug!(url, "token and signature: offline");
+    // An achievements progress update carries the progress in its body
+    // (`crate::achievements`); the reply to the title stays the same.
+    if crate::achievements::is_update(&method, &url)
+        && !body.is_null()
+        && (1..=crate::achievements::MAX_BODY).contains(&body_size)
+    {
+        // SAFETY: the title hands a body of `body_size` bytes, valid for the
+        // call; it is only read, and only here.
+        let body = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) };
+        crate::achievements::noted_update(body);
+    } else if crate::achievements::is_endpoint(&url) {
+        tracing::debug!(method, body_size, "achievements: update not read");
+    }
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

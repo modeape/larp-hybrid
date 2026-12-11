@@ -197,6 +197,20 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+/// Whether `LARP_WINE_NO_SPARSE`'s value `value` asks for no reserved
+/// buffers: any value other than `0` (the only off word this variable
+/// documents) once its surrounding whitespace is gone -- which cmd keeps,
+/// so `set LARP_WINE_NO_SPARSE=0 && ...` stores `"0 "` and must still undo
+/// the workaround. `None` -- unset, or not text, which `env::var` reports
+/// as `Err` too and the caller folds into `None` -- is the Wine default
+/// `on_wine`, as before: trimming touches only the readable value.
+fn wine_no_sparse(value: Option<&str>, on_wine: bool) -> bool {
+    match value {
+        Some(v) => v.trim() != "0",
+        None => on_wine,
+    }
+}
+
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
@@ -219,10 +233,10 @@ fn tier(device: &ID3D12Device) -> i32 {
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
     // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
-    };
+    let no_sparse = wine_no_sparse(
+        std::env::var("LARP_WINE_NO_SPARSE").ok().as_deref(),
+        crate::host::on_wine(),
+    );
     // Read `LARP_RT_WHOLE` before either early return below: behind them
     // it was never read (and never warned on an unknown word) when the
     // tier was below 1.0 or `no_sparse` already made the buffers whole.
@@ -667,7 +681,7 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks};
+    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks, wine_no_sparse};
 
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
@@ -704,5 +718,26 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn wine_no_sparse_is_off_only_for_trimmed_zero() {
+        // Unset (or not text: `env::var` errors there too, folded into
+        // `None` by the caller) keeps the Wine default, whatever it is.
+        assert!(wine_no_sparse(None, true), "unset on Wine");
+        assert!(!wine_no_sparse(None, false), "unset off Wine");
+        // The literal `0` -- with the trailing space cmd keeps
+        // (`set LARP_WINE_NO_SPARSE=0 && ...` stores `"0 "`) gone --
+        // undoes the workaround on either default.
+        for value in ["0", "0 ", " 0", " 0\r"] {
+            assert!(!wine_no_sparse(Some(value), true), "{value:?} on Wine");
+            assert!(!wine_no_sparse(Some(value), false), "{value:?} off Wine");
+        }
+        // `0` is the only off word here (see the variable's docs): any
+        // other set value asks for no reserved buffers, `off` included --
+        // the switch words are not widened to this variable.
+        for value in ["1", "", "00", "off"] {
+            assert!(wine_no_sparse(Some(value), false), "{value:?}");
+        }
     }
 }

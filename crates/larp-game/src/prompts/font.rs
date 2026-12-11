@@ -276,6 +276,15 @@ mod tests {
     use super::{EM_PIXELS, Fonts, contours};
 
     #[test]
+    fn the_host_font_has_every_nintendo_button_label() {
+        let fonts = Fonts::open();
+        for character in "BAYXLRZ+-".chars() {
+            let glyph = fonts.glyph(character).unwrap_or_else(|| panic!("{character}"));
+            assert!(!glyph.contours.is_empty(), "{character}");
+        }
+    }
+
+    #[test]
     fn the_host_font_outlines_every_label_character_within_its_advance() {
         let fonts = Fonts::open();
         let characters: Vec<char> = ICONS

@@ -68,13 +68,16 @@ pub fn wait_for_profiler() {
     }
 }
 
-/// `LARP_TRACY_WAIT`'s value in seconds; `None` when unset or not a number
-/// (then nothing waits). Trimmed like the other env numbers: `set
-/// LARP_TRACY_WAIT=30 ` in cmd keeps the space, and a padded number must
-/// still be read.
+/// `LARP_TRACY_WAIT`'s value in seconds; `None` when unset or not a finite,
+/// non-negative number (then nothing waits): Rust parses `inf` and `NaN` as
+/// numbers, but an infinite wait would hang the start until a profiler
+/// connects. Trimmed like the other env numbers: `set LARP_TRACY_WAIT=30 `
+/// in cmd keeps the space, and a padded number must still be read.
 #[cfg(any(feature = "tracy", test))]
 fn parse_tracy_wait(value: Option<&str>) -> Option<f64> {
-    value.and_then(|v| v.trim().parse().ok())
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 #[cfg(test)]
@@ -87,8 +90,17 @@ mod tests {
         assert_eq!(parse_tracy_wait(Some("30")), Some(30.0));
         assert_eq!(parse_tracy_wait(Some(" 30 ")), Some(30.0));
         assert_eq!(parse_tracy_wait(Some("30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("0")), Some(0.0));
+        assert_eq!(parse_tracy_wait(Some("1.5")), Some(1.5));
         assert_eq!(parse_tracy_wait(Some("soon")), None);
         assert_eq!(parse_tracy_wait(Some("")), None);
+    }
+
+    #[test]
+    fn parse_tracy_wait_rejects_infinite_nan_and_negative_values() {
+        assert_eq!(parse_tracy_wait(Some("inf")), None);
+        assert_eq!(parse_tracy_wait(Some("NaN")), None);
+        assert_eq!(parse_tracy_wait(Some("-1")), None);
     }
 }
 

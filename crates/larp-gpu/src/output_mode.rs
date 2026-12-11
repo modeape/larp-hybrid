@@ -6,6 +6,23 @@ type Size = (u32, u32);
 static SELECTED: OnceLock<Size> = OnceLock::new();
 static MAX_IMPLICIT: OnceLock<Size> = OnceLock::new();
 
+/// The output sizes the title's resolution setting offers (its choices,
+/// `LARP_RESOLUTION`'s and the F10 row's), set once at launch by the
+/// settings: what a message may tell a player to pick.
+static OFFERED: OnceLock<Vec<Size>> = OnceLock::new();
+
+/// Sets the sizes the resolution setting takes (once; later calls change
+/// nothing).
+pub fn set_output_sizes(sizes: &[(u32, u32)]) {
+    let _ = OFFERED.set(sizes.to_vec());
+}
+
+/// The sizes the resolution setting takes; empty until the settings set
+/// them.
+pub(crate) fn output_sizes() -> &'static [Size] {
+    OFFERED.get().map_or(&[], Vec::as_slice)
+}
+
 /// Set at launch only; the title's resolution setting requires a restart.
 pub fn set_present_size(width: u32, height: u32) {
     if width != 0 && height != 0 {

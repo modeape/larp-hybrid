@@ -36,7 +36,7 @@ Confidence: **high** = 6 or more independent reports or larp's own measurements;
 | **under 6 GB / 6 GB** (RTX 2060, 3060 laptop) | Series S — *low*, 3 reports + docs | 4K → 1080p | left at default (performance) | 2 levels down — *low* | left off (base rate under 20) | default — *high* | 1024 |
 | **8 GB** (RTX 3060 Ti, 3070, 4060, 5060, RX 6600, 9060 XT 8 GB) | Series S — *high*, 10+ reports; Series X gives 2 to 12 fps | 4K → 1080p — *medium* | balanced — *high*, pinned preset + 6 confirmations + 4 | 1 level down — *high* | left as it is (2 reports of a lower base rate with it) | default — *high* (larp findings) | 1024 — *high*, 5 reports, 2 fixed crashes |
 | **10–12 GB** (RTX 3080, 3080 Ti, 3060 12 GB, 4070, RX 6700 XT) | Series S — *medium*, 5 reports (2 run Series X on an RTX 4070) | 1440p on a 16:9 1440p+ display — *high*, 7 reports | quality — *high*, 8 reports | left as it is | 2x on RTX 40/50 and Radeon, if not set — *medium*, 6 reports | default if above half the card | 1024 under 11 GB, else 2048 — *low* |
-| **16 GB and more** (RTX 4070 Ti Super, 4080, 4090, 5070 Ti, 5080, RX 7800 XT, 9070 XT) | left as it is (reports split) | 1440p on a 16:9 1440p+ display | quality | left as it is | 2x on RTX 40/50 and Radeon, if not set | default if above half the card | 2048 — *low*, 2 reports |
+| **16 GB and more** (RTX 4070 Ti Super, 4080, 4090, 5070 Ti, 5080, RX 7800 XT, 9070 XT) | left as it is (reports split) | 1440p on a 16:9 1440p+ display (keeps explicit 4K on 4K displays; default still gets 1440p) | quality | left as it is | 2x on RTX 40/50 and Radeon, if not set | default if above half the card | 2048 — *low*, 2 reports |
 
 Rows that are the same for every class:
 

@@ -515,7 +515,7 @@ fn is_system_path(path: &str, system: &str) -> bool {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if larp_hle::mfg::external_loaded() {
@@ -524,9 +524,7 @@ fn load_winmm(host_name: Option<&str>) {
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if !module.is_null() {
             let mut path = [0u16; 520];
-            // SAFETY: our own buffer and its length.
-            let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-            let path = String::from_utf16_lossy(&path[..n as usize]);
+            let path = module_file_name_string(module, &mut path);
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
             println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
@@ -558,9 +556,7 @@ fn load_winmm(host_name: Option<&str>) {
         return;
     }
     let mut path = [0u16; 520];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..n as usize]);
+    let path = module_file_name_string(module, &mut path);
     let mut system = [0u16; 260];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
@@ -587,6 +583,53 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+/// The longest path Windows supports, in UTF-16 units: the cap for buffer growth.
+const MAX_PATH_UNITS: usize = 32_768;
+
+/// The full path of `module` as a `String`, starting with a buffer of `buf.len()` units.
+/// `GetModuleFileNameW` truncates a path that does not fit and returns the buffer size (with
+/// `ERROR_INSUFFICIENT_BUFFER`), so the result would silently be a cut-off path. On that, the
+/// buffer is grown until the whole path fits.
+#[cfg(windows)]
+fn module_file_name_string(module: windows_sys::Win32::Foundation::HMODULE, buf: &mut [u16]) -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    module_path_growing(buf, |b| {
+        // SAFETY: our own buffer and its length.
+        unsafe { GetModuleFileNameW(module, b.as_mut_ptr(), b.len() as u32) as usize }
+    })
+}
+
+/// The retry loop behind `module_file_name_string`, with the Win32 call injected as `get`.
+/// `get` fills the slice it is given and returns the units written: less than the slice length
+/// on success, exactly the slice length when the path was truncated, 0 on failure.
+///
+/// A truncated first result is returned only if growing fails (`get` returns 0) or the path is
+/// longer than `MAX_PATH_UNITS`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn module_path_growing(buf: &mut [u16], mut get: impl FnMut(&mut [u16]) -> usize) -> String {
+    let n = get(buf);
+    if n < buf.len() {
+        return String::from_utf16_lossy(&buf[..n]);
+    }
+    // n == buf.len(): the path was cut off at the buffer size, and Windows put a NUL in the
+    // buffer's last unit, which the fallback text must not keep.
+    let truncated = String::from_utf16_lossy(buf).trim_end_matches('\0').to_owned();
+    let mut cap = buf.len();
+    while cap < MAX_PATH_UNITS {
+        cap = (cap.max(1) * 2).min(MAX_PATH_UNITS);
+        let mut big = vec![0u16; cap];
+        let n = get(&mut big);
+        if n == 0 {
+            break;
+        }
+        if n < cap {
+            return String::from_utf16_lossy(&big[..n]);
+        }
+    }
+    truncated
+}
 
 #[cfg(test)]
 mod load_folders_tests {
@@ -890,5 +933,117 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod module_file_name_tests {
+    use super::module_file_name_string;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    /// The current module's handle (`GetModuleFileNameW(NULL)`).
+    fn current_module() -> windows_sys::Win32::Foundation::HMODULE {
+        std::ptr::null_mut()
+    }
+
+    /// With the normal 520-unit buffer the helper returns the same full path
+    /// the inline logic used to return: the whole path, no truncation.
+    #[test]
+    fn short_path_output_is_unchanged() {
+        let mut buf = [0u16; 520];
+        let via_helper = module_file_name_string(current_module(), &mut buf);
+        // The old inline logic, for comparison: slice the buffer to n.
+        // SAFETY: our own buffer and its length.
+        let n = unsafe { GetModuleFileNameW(current_module(), buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(n > 0 && (n as usize) < buf.len(), "test exe path must fit in 520 units");
+        let inline = String::from_utf16_lossy(&buf[..n as usize]);
+        assert_eq!(via_helper, inline);
+        assert!(!via_helper.is_empty());
+    }
+
+    /// A buffer too small for the path makes `GetModuleFileNameW` truncate and
+    /// return the buffer size; the helper must still return the complete path.
+    #[test]
+    fn small_buffer_returns_the_full_path_without_truncation() {
+        let mut small = [0u16; 8];
+        let via_helper = module_file_name_string(current_module(), &mut small);
+        // The complete path, from a buffer big enough to hold it.
+        let mut big = [0u16; 1024];
+        // SAFETY: our own buffer and its length.
+        let required = unsafe { GetModuleFileNameW(current_module(), big.as_mut_ptr(), big.len() as u32) };
+        assert!(required > 8, "test exe path must exceed the 8-unit buffer");
+        let full = String::from_utf16_lossy(&big[..required as usize]);
+        assert_eq!(via_helper, full);
+        assert_eq!(via_helper.encode_utf16().count(), required as usize);
+    }
+}
+
+#[cfg(test)]
+mod module_path_growing_tests {
+    use super::{MAX_PATH_UNITS, module_path_growing};
+
+    /// A fake `GetModuleFileNameW` for a path of `len` units: it needs `len + 1` units (the
+    /// NUL). When the buffer is smaller it truncates, NUL-terminates in the last unit and
+    /// returns the buffer size, like the real call. Records every buffer size it is called with.
+    fn fake(len: usize, sizes: &mut Vec<usize>) -> impl FnMut(&mut [u16]) -> usize + '_ {
+        move |buf| {
+            sizes.push(buf.len());
+            let n = len.min(buf.len());
+            buf[..n].fill(u16::from(b'a'));
+            if len + 1 > buf.len() {
+                buf[buf.len() - 1] = 0;
+                buf.len()
+            } else {
+                len
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_fits_is_returned_after_one_call() {
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(519, &mut sizes));
+        assert_eq!(path.len(), 519);
+        assert_eq!(sizes, [520]);
+    }
+
+    #[test]
+    fn a_truncated_path_grows_the_buffer_and_returns_the_whole_path() {
+        // 520 units is the first call's buffer: it truncates and returns 520 (== nSize).
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(520, &mut sizes));
+        assert_eq!(path.len(), 520);
+        assert_eq!(sizes, [520, 1040]);
+
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(3000, &mut sizes));
+        assert_eq!(path.len(), 3000);
+        assert_eq!(sizes, [520, 1040, 2080, 4160]);
+    }
+
+    #[test]
+    fn growth_stops_at_the_longest_windows_path_and_keeps_the_truncated_text() {
+        let mut sizes = Vec::new();
+        let mut buf = [0u16; 520];
+        let path = module_path_growing(&mut buf, fake(40_000, &mut sizes));
+        assert_eq!(path.len(), 519, "falls back to the first, truncated result");
+        assert!(!path.contains('\0'), "without the NUL Windows wrote in the last unit");
+        assert_eq!(*sizes.last().unwrap(), MAX_PATH_UNITS);
+        assert!(sizes.iter().all(|&n| n <= MAX_PATH_UNITS));
+    }
+
+    #[test]
+    fn a_failed_retry_keeps_the_truncated_text() {
+        let mut calls = 0;
+        let mut buf = [b'x' as u16; 4];
+        let path = module_path_growing(&mut buf, |b| {
+            calls += 1;
+            if calls == 1 { b.len() } else { 0 }
+        });
+        assert_eq!(path, "xxxx");
+        assert_eq!(calls, 2);
     }
 }

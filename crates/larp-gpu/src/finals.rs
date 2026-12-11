@@ -495,7 +495,7 @@ pub(crate) fn in_class(class: Class, at: usize) -> bool {
 /// The final ranges sharing a byte with `[from, to)`, in address order
 /// (diagnostics: the write-combined heap's refreshes are classified by
 /// them).
-#[cfg(feature = "diagnostics")]
+#[cfg(any(feature = "diagnostics", test))]
 pub(crate) fn meeting(from: usize, to: usize) -> Vec<Arc<Final>> {
     if !touches(from, to) {
         return Vec::new();

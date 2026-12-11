@@ -220,6 +220,9 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                 p95=number(timing, r"95th percentile ([\d.]+)"),
                 worst=number(timing, r"longest ([\d.]+)"),
             )
+            total = re.search(r"\btotal interval (\d+) us\b", line)
+            if total:
+                row["present_us"] = int(total[1])
         elif row and "dropped per frame:" in line:
             if "ms" in row:
                 # Another FPS report without a presents marker starts an untracked window.
@@ -263,6 +266,9 @@ def summarize(rows):
 
     changes = [r["interval_change_p95_ms"] for r in rows if r.get("interval_change_p95_ms") is not None]
     metrics = {k: average(k) for k in (*HOST, *CARD)}
+    measured = [r for r in rows if r.get("present_us", 0) > 0]
+    present_us = sum(r["present_us"] for r in measured)
+    present_frames = sum(r["frames"] for r in measured)
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
         peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
@@ -275,6 +281,8 @@ def summarize(rows):
         windows=len(rows),
         frames=sum(r["frames"] for r in rows),
         fps=round(1000 / metrics["ms"], 2),
+        present_fps=round(1_000_000 * present_frames / present_us, 2) if present_us else None,
+        present_frames=present_frames,
         median_window_p95=statistics.median(r["p95"] for r in rows),
         median_window_interval_change_p95_ms=statistics.median(changes) if changes else None,
         worst=max(r["worst"] for r in rows),

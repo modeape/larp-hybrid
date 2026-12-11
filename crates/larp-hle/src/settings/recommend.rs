@@ -132,6 +132,8 @@ pub enum Guard {
     AboveMb(u64),
     /// Only while this value is set.
     Is(&'static str),
+    /// Only while this value is not set.
+    Not(&'static str),
 }
 
 /// One recommended `key = value`.
@@ -211,7 +213,7 @@ const fn line(place: Place, key: &'static str, value: &'static str, guard: Guard
 ///
 /// Pure: the same PC gives the same lines, and nothing is read or changed.
 pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
-    use Guard::{AboveMb, Always, Is};
+    use Guard::{AboveMb, Always, Is, Not};
     use Place::{Menu, Settings};
     let (family, tier) = (family(hw), tier(hw.vram_mb));
     let mut lines = Vec::new();
@@ -259,7 +261,12 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         if tier <= Tier::Gb8 {
             lines.push(line(Settings, "resolution", "1920x1080", Is("3840x2160"), "recommend.why.resolution_1080", "settings-by-spec: Series X at 4K on 8-12 GB cards gives 2 to 12 fps (4 reports)"));
         } else if wide {
-            lines.push(line(Settings, "resolution", "2560x1440", Always, "recommend.why.resolution_1440", "settings-by-spec: 7 reports (RTX 3080, 4070, 4070 Super, 4070 Ti, 4070 Ti Super, RX 6700, RX 9060 XT 16 GB)"));
+            let guard = if tier >= Tier::Gb16 && hw.display.is_some_and(|d| d.height >= 2160) {
+                Not("3840x2160")
+            } else {
+                Always
+            };
+            lines.push(line(Settings, "resolution", "2560x1440", guard, "recommend.why.resolution_1440", "settings-by-spec: 7 reports (RTX 3080, 4070, 4070 Super, 4070 Ti, 4070 Ti Super, RX 6700, RX 9060 XT 16 GB)"));
         }
         // The upscaler's mode: it barely moves the frame rate (the processor
         // is the limit), so it follows the card's memory.
@@ -336,6 +343,7 @@ pub fn changes(p: &Proposal, current: &dyn Fn(Place, &str) -> String) -> Vec<Cha
                 Guard::Always => true,
                 Guard::AboveMb(mb) => from.parse::<u64>().is_ok_and(|now| now > mb),
                 Guard::Is(v) => from.eq_ignore_ascii_case(v),
+                Guard::Not(v) => !from.eq_ignore_ascii_case(v),
             };
             (applies && !from.eq_ignore_ascii_case(line.value)).then_some(Change { line, from, fixed: None })
         })
@@ -1025,6 +1033,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_16_gb_card_on_4k_keeps_explicit_4k_resolution() {
+        let mut hw = pc("NVIDIA GeForce RTX 5080", Vendor::Nvidia, 15977);
+        hw.display = Some(Display {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 160,
+            hdr: false,
+        });
+        let p = propose(&hw, Some(Some(2048)));
+        let fresh = changes(&p, &nothing_set);
+        assert!(
+            fresh.iter().any(|c| c.line.key == "resolution" && c.line.value == "2560x1440")
+        );
+        let kept = changes(&p, &|place, key| match (place, key) {
+            (Place::Settings, "resolution") => "3840x2160".to_owned(),
+            _ => nothing_set(place, key),
+        });
+        assert!(
+            kept.iter().all(|c| c.line.key != "resolution"),
+            "{kept:?}"
+        );
+
+        let mut hw12 = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
+        hw12.display = hw.display;
+        let p12 = propose(&hw12, Some(Some(2048)));
+        let down = changes(&p12, &|place, key| match (place, key) {
+            (Place::Settings, "resolution") => "3840x2160".to_owned(),
+            _ => nothing_set(place, key),
+        });
+        assert!(
+            down.iter().any(|c| c.line.key == "resolution" && c.line.value == "2560x1440")
+        );
+    }
     /// The question changes nothing by itself: the cursor starts on "Not
     /// now", Enter there and Escape leave every setting as it was, and only
     /// Apply writes. "Never ask" is remembered.

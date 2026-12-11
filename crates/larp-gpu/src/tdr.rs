@@ -7,8 +7,11 @@
 //! are set by hand (often to keep slow frames from being reset), so the log
 //! names them; raising `TdrDelay` is what gives slow frames room.
 
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegGetValueW,
+    RegSetKeyValueW,
+};
 
 /// Where Windows keeps the values.
 const KEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
@@ -81,6 +84,65 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn shown(value: Option<u32>) -> String {
     value.map_or_else(|| "default".to_owned(), |v| v.to_string())
+}
+
+/// The `TdrDelay`, seconds, from which no hint is given on a removal, and the
+/// value `larp tdr --delay` suggests.
+pub const ROOMY_DELAY: u32 = 10;
+
+/// Windows' own `TdrDdiDelay` when the value is not set, seconds.
+pub const DEFAULT_DDI_DELAY: u32 = 5;
+
+/// Called once when the host device is found removed: with a short
+/// `TdrDelay` (Windows' default is 2 s), says in the log how to give slow
+/// frames room. Reads only; never changes anything.
+pub(crate) fn note_removal() {
+    let tdr = Tdr::read();
+    if tdr.delay.unwrap_or(2) >= ROOMY_DELAY {
+        return;
+    }
+    tracing::error!(
+        delay = %shown(tdr.delay),
+        "device removal with a short GPU timeout (TdrDelay): a frame slower than that is \
+         reset by Windows; `larp tdr --delay {ROOMY_DELAY}` as Administrator raises it \
+         (takes effect after a restart)"
+    );
+}
+
+/// `TdrLevel`, `TdrDelay` and `TdrDdiDelay` as the registry has them (`None`:
+/// not set, Windows' default), for `larp tdr`.
+pub fn read_values() -> [Option<u32>; 3] {
+    let tdr = Tdr::read();
+    [tdr.level, tdr.delay, tdr.ddi_delay]
+}
+
+/// Writes the DWORD `name` under [`KEY`]. `Err` is the Win32 error
+/// (5: needs Administrator).
+pub fn set_value(name: &str, value: u32) -> Result<(), u32> {
+    let key = wide(KEY);
+    let name = wide(name);
+    // SAFETY: zero-ended UTF-16 strings and the DWORD live through the call.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            REG_DWORD,
+            (&raw const value).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if status == ERROR_SUCCESS { Ok(()) } else { Err(status) }
+}
+
+/// Deletes the value `name` under [`KEY`]; a value that is not there is not
+/// an error.
+pub fn delete_value(name: &str) -> Result<(), u32> {
+    let key = wide(KEY);
+    let name = wide(name);
+    // SAFETY: zero-ended UTF-16 strings that live through the call.
+    let status = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr()) };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(status) }
 }
 
 /// Logs the values, and warns when a GPU hang would freeze the PC or stop

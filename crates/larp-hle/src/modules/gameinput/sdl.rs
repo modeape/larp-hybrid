@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
+    A, B, DOWN, KeyState, LastInput, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
@@ -135,6 +135,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -207,10 +208,22 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+/// SDL_GamepadType from SDL 3.4 headers. Do not infer a family
+/// from a device name, or classify unrelated/unknown types as Nintendo.
+fn input_kind(gamepad_type: c_int) -> LastInput {
+    const NINTENDO_SWITCH_PRO: c_int = 7;
+    const NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
+    match gamepad_type {
+        NINTENDO_SWITCH_PRO | NINTENDO_SWITCH_JOYCON_PAIR => LastInput::NintendoPad,
+        _ => LastInput::Pad,
+    }
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
     state: PadState,
+    input: LastInput,
     /// What is down, in [`Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
@@ -237,7 +250,7 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets.read_as(slot, pad.changes, pad.down, &pad.state, pad.input);
         Some(pad.state)
     }
 
@@ -321,6 +334,7 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    input: LastInput,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -478,18 +492,23 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: this thread owns the opened SDL gamepad.
+            let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
+            let input = input_kind(gamepad_type);
+            tracing::info!(slot, gamepad_type, ?input, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                input,
                 raw,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
+                input,
                 down: raw.down(),
                 changes: self.changes[slot],
             });
@@ -509,6 +528,7 @@ impl Thread<'_> {
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     state: raw.state(),
+                    input: pad.input,
                     down: raw.down(),
                     changes: self.changes[slot],
                 });
@@ -615,5 +635,102 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    #[test]
+    fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
+        for kind in [7, 10] {
+            assert_eq!(input_kind(kind), LastInput::NintendoPad);
+        }
+        // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
+        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
+            assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
+        }
+    }
+
+
+    #[test]
+    fn nintendo_identity_follows_hotplug_state_changes_and_slot_reuse() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+            static LEFT_X: Cell<i16> = const { Cell::new(0) };
+        }
+        unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
+            CONNECTED.with_borrow_mut(|ids| {
+                // SAFETY: the wrapper passes valid space for the count.
+                unsafe { *count = ids.len() as c_int };
+                ids.as_mut_ptr()
+            })
+        }
+        unsafe extern "C" fn open(id: u32) -> Gamepad {
+            // Fake handles are IDs; no stub dereferences them.
+            std::ptr::without_provenance_mut(id as usize)
+        }
+        unsafe extern "C" fn connected(pad: Gamepad) -> bool {
+            CONNECTED.with_borrow(|ids| ids.contains(&(pad.addr() as u32)))
+        }
+        unsafe extern "C" fn gamepad_type(pad: Gamepad) -> c_int {
+            match pad.addr() { 20 => 7, 23 => 10, 21 => 3, _ => 0 }
+        }
+        unsafe extern "C" fn noop() {}
+        unsafe extern "C" fn version() -> c_int { 3_004_020 }
+        unsafe extern "C" fn hint(_: *const c_char, _: *const c_char) -> bool { true }
+        unsafe extern "C" fn init(_: u32) -> bool { true }
+        unsafe extern "C" fn text() -> *const c_char { std::ptr::null() }
+        // The test owns CONNECTED's storage; SDL's free must leave it intact.
+        unsafe extern "C" fn free(_: *mut c_void) {}
+        unsafe extern "C" fn events(_: bool) {}
+        unsafe extern "C" fn close(_: Gamepad) {}
+        unsafe extern "C" fn name(_: Gamepad) -> *const c_char { std::ptr::null() }
+        unsafe extern "C" fn button(_: Gamepad, button: c_int) -> bool { button == 0 }
+        unsafe extern "C" fn axis(_: Gamepad, axis: c_int) -> i16 {
+            if axis == 0 { LEFT_X.get() } else { 0 }
+        }
+        unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
+        let api = Api {
+            get_version: version, set_main_ready: noop, set_hint: hint, init,
+            quit: noop, get_error: text, free,
+            set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
+            update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
+            close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
+            get_gamepad_type: gamepad_type, get_gamepad_button: button,
+            get_gamepad_axis: axis, rumble_gamepad: rumble,
+        };
+        let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+        let mut thread = Thread {
+            api, shared: &shared, pads: [const { None }; PADS], changes: [0; PADS],
+            refused: Vec::new(), rumble_refused: false,
+        };
+        let connect = |ids: &[u32]| CONNECTED.with_borrow_mut(|v| *v = ids.to_vec());
+        connect(&[20, 21]); // Switch Pro alongside Xbox
+        thread.tick();
+        let first = *lock(&shared.pads);
+        assert_eq!(first[0].unwrap().input, LastInput::NintendoPad);
+        assert_eq!(first[1].unwrap().input, LastInput::Pad);
+        assert_eq!(first[0].unwrap().state.buttons, A, "south keeps its positional binding");
+        connect(&[21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none());
+        connect(&[23, 21]); // combined Joy-Con pair reuses the vacant slot
+        thread.tick();
+        let paired = *lock(&shared.pads);
+        assert_eq!(paired[0].unwrap().input, LastInput::NintendoPad);
+        assert_eq!(paired[0].unwrap().state.buttons, A);
+        assert_eq!(paired[1].unwrap().input, LastInput::Pad);
+        LEFT_X.set(16_000);
+        thread.tick(); // a changed state keeps the identity in the next snapshot
+        let moved = lock(&shared.pads)[0].unwrap();
+        assert!(moved.state.left_x > 0.4);
+        assert_eq!(moved.input, LastInput::NintendoPad);
+        assert!(moved.changes > paired[0].unwrap().changes);
+        connect(&[21]);
+        thread.tick();
+        assert!(lock(&shared.pads)[0].is_none());
+        connect(&[22]); // unknown replacement must not inherit Nintendo prompts
+        thread.tick();
+        assert_eq!(lock(&shared.pads)[0].unwrap().input, LastInput::Pad);
+        assert!(lock(&shared.pads)[1].is_none());
+        thread.stop();
     }
 }

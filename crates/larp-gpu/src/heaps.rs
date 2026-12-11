@@ -271,6 +271,9 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new(
     [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4],
 );
 
+#[cfg(test)]
+pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -734,6 +737,9 @@ mod tests {
     /// without a D3D12 device.
     #[test]
     fn uploaded_copies_are_card_heap_pieces_up_to_the_largest() {
+        let _card_pool = super::CARD_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice,

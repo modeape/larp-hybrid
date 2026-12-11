@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+mod achievements;
 pub mod firstperson;
 pub mod fov;
 mod host;
@@ -42,6 +43,7 @@ pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
 pub mod memcheck;
+pub mod scriptevents;
 pub mod settings;
 pub mod weather;
 pub mod spatial_fallback;

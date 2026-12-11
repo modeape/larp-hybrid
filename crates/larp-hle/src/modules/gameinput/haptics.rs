@@ -442,11 +442,22 @@ pub(super) fn player_started_for_test() -> bool {
     PLAYER_STARTED.load(Ordering::Acquire)
 }
 
+/// Returns the start/stop statics to their fresh-process values, so a test
+/// that started the player or captured frames leaves no latch behind:
+/// `PLAYER_STARTED` is `start_player`'s once-gate, `LOG` is the cached
+/// `LARP_HAPTICS_LOG` switch and `DESCRIBED` its one-shot first-frame
+/// latch, and the ring is dropped (not merely cleared as in `stop`) so
+/// its frame/drop/peak counters reset too. Hook-install state
+/// (`HOOKED`/`IMAGE`/`TRAMPOLINE`) is left alone: there is no unhook path.
 #[cfg(all(windows, test))]
 pub(super) fn reset_for_test() {
-    STOPPING.store(false, Ordering::Release);
+    PLAYER_STARTED.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     LIVE_DISABLED.store(false, Ordering::Release);
+    STOPPING.store(false, Ordering::Release);
+    LOG.store(false, Ordering::Release);
+    DESCRIBED.store(false, Ordering::Release);
+    *lock() = None;
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -969,5 +980,36 @@ mod tests {
         for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
             assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
         }
+    }
+
+    // No seam runs start_player without spawning the real WASAPI player
+    // thread (which enumerates audio endpoints and retries until STOPPING),
+    // so this drives the statics its start/stop/capture paths mutate
+    // directly, like live_gain_updates_linear_scale_and_clamps drives GAIN.
+    #[cfg(windows)]
+    #[test]
+    fn reset_for_test_clears_the_player_latch_log_latches_and_ring() {
+        PLAYER_STARTED.store(true, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+        LIVE_DISABLED.store(true, Ordering::Release);
+        STOPPING.store(true, Ordering::Release);
+        LOG.store(true, Ordering::Release);
+        DESCRIBED.store(true, Ordering::Release);
+        *lock() = Some(Ring::new(4));
+        lock().as_mut().unwrap().push(&[1.0], &[2.0]);
+
+        reset_for_test();
+
+        assert!(!player_started_for_test());
+        assert!(!ACTIVE.load(Ordering::Acquire));
+        assert!(!LIVE_DISABLED.load(Ordering::Acquire));
+        assert!(!STOPPING.load(Ordering::Acquire));
+        assert!(!LOG.load(Ordering::Acquire));
+        assert!(!DESCRIBED.load(Ordering::Acquire));
+        assert!(lock().is_none(), "the ring must return to its fresh None");
+        // start_player's once-gate swaps PLAYER_STARTED and early-returns
+        // when it was already true; after a reset it must admit a start.
+        assert!(!PLAYER_STARTED.swap(true, Ordering::AcqRel));
+        reset_for_test();
     }
 }

@@ -252,10 +252,37 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
         return Ok(());
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-    Ok(())
+    publish(path, bytes)
+}
+
+/// `<file-name>.<pid>.tmp` next to `path`. Only two larp processes can race on
+/// one image (loads inside a process run one after another), so the pid is
+/// enough. The name is appended to the whole file name, so `image.dll` and
+/// `image.exe` never share a staging file.
+fn staging_path(path: &Path, pid: u32) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    path.with_file_name(format!("{}.{pid}.tmp", name.unwrap_or_default()))
+}
+
+/// Stages `bytes` in [`staging_path`] and renames it over `path`. The staging
+/// file is removed on any failure. If the rename fails but `path` already
+/// holds exactly `bytes` (another launch published the same image and has it
+/// mapped), that copy is accepted.
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = staging_path(path, std::process::id());
+    let written = std::fs::write(&tmp, bytes)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+        });
+    let Err(error) = written else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
+        return Ok(());
+    }
+    Err(error)
 }
 
 /// Compare the cached image without allocating another executable-sized buffer.
@@ -732,8 +759,133 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_title_dir, normalize_title_dll_name, title_dll_file};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
+
+    use super::{
+        canonical_title_dir, normalize_title_dll_name, publish, staging_path, title_dll_file,
+        write_if_changed,
+    };
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-loader-write-if-changed-{tag}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pattern(seed: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+    }
+
+    fn tmp_siblings(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn write_if_changed_preserves_bytes() {
+        let dir = tmp_dir("preserves");
+        let path = dir.join("image.dll");
+        let bytes = pattern(7, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "temp files left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn staging_path_appends_pid_to_whole_file_name() {
+        let dll = staging_path(std::path::Path::new("image.dll"), 42);
+        let exe = staging_path(std::path::Path::new("image.exe"), 42);
+        assert_eq!(dll, PathBuf::from("image.dll.42.tmp"));
+        assert_ne!(dll, exe);
+    }
+
+    /// Main stages through `path.with_extension("tmp")`, so every writer of
+    /// `image.dll` (and of `image.exe`) uses `image.tmp`: a second writer
+    /// overwrites the first one's staging file and renames it away. The
+    /// staging name must leave another writer's file alone.
+    #[test]
+    fn write_if_changed_does_not_touch_other_images_staging_file() {
+        let dir = tmp_dir("neighbour");
+        let neighbour = dir.join("image.tmp");
+        std::fs::write(&neighbour, b"other writer, mid-write").unwrap();
+        let path = dir.join("image.dll");
+        let bytes = pattern(3, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(&neighbour).unwrap(),
+            b"other writer, mid-write",
+            "another writer's staging file was clobbered or renamed away"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_failure_removes_staging_file() {
+        let dir = tmp_dir("fail-cleanup");
+        let path = dir.join("image.dll");
+        // A directory at the destination makes the rename fail.
+        std::fs::create_dir(&path).unwrap();
+        publish(&path, &pattern(1, 4096)).unwrap_err();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_accepts_in_use_destination_with_same_bytes() {
+        let dir = tmp_dir("in-use-same");
+        let path = dir.join("image.dll");
+        let bytes = pattern(5, 4096);
+        std::fs::write(&path, &bytes).unwrap();
+        // Like a mapped DLL: open without FILE_SHARE_DELETE, so replacing it fails.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&path)
+            .unwrap();
+        publish(&path, &bytes).unwrap();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_rejects_in_use_destination_with_different_bytes() {
+        let dir = tmp_dir("in-use-diff");
+        let path = dir.join("image.dll");
+        let old = pattern(5, 4096);
+        std::fs::write(&path, &old).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        publish(&path, &pattern(9, 4096)).unwrap_err();
+        let left = tmp_siblings(&dir);
+        assert!(left.is_empty(), "staging file left behind: {left:?}");
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn accepts_flat_dll_names() {

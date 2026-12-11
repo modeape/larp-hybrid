@@ -291,28 +291,48 @@ def _gpu_info() -> tuple[str | None, str | None]:
     return None, None
 
 
-def _cpu_name() -> str | None:
-    """Return the real processor name; platform.processor() is generic on Windows."""
+def _single_cim_gpu(cards: object) -> tuple[str | None, str | None]:
+    if not isinstance(cards, list) or len(cards) != 1 or not isinstance(cards[0], dict):
+        return None, None
+    name, version = cards[0].get("Name"), cards[0].get("DriverVersion")
+    if not isinstance(name, str) or not name.strip():
+        return None, None
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+        version = None
+    return name.strip(), version
+
+
+def _host_hardware() -> tuple[str | None, str | None, str | None]:
+    gpu, driver = _gpu_info()
+    query = "[string](Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)"
+    probe_gpu = sys.platform == "win32" and not gpu
+    if probe_gpu:
+        query += (
+            "; ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_VideoController"
+            r" | Where-Object { $_.PNPDeviceID -like 'PCI\*' -and $_.ConfigManagerErrorCode -eq 0 }"
+            " | Select-Object Name,DriverVersion)"
+        )
+    cpu = None
     try:
         proc = subprocess.run(
-            [
-                "powershell", "-NoProfile", "-NonInteractive", "-Command",
-                "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)",
-            ],
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", query],
             capture_output=True,
             text=True,
             timeout=8,
             check=False,
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip().splitlines()[0].strip()
-    except (OSError, subprocess.SubprocessError):
+        if proc.returncode == 0:
+            first, _, rest = proc.stdout.partition("\n")
+            cpu = first.strip()
+            if probe_gpu and rest.strip():
+                gpu, driver = _single_cim_gpu(json.loads(rest))
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
-    return platform.processor() or None
+    return cpu or platform.processor() or None, gpu, driver
 
 
 def host_info() -> dict:
-    gpu, driver = _gpu_info()
+    cpu, gpu, driver = _host_hardware()
     windows_build = None
     try:
         windows_build = platform.version()
@@ -321,7 +341,7 @@ def host_info() -> dict:
     return {
         "gpu": gpu,
         "driver": driver,
-        "cpu": _cpu_name(),
+        "cpu": cpu,
         "ram_bytes": _windows_ram_bytes(),
         "os": platform.platform(),
         "windows_build": windows_build,
@@ -1052,6 +1072,8 @@ def _run(argv: list[str]) -> int:
     if csv_path.is_file():
         try:
             csv_error, intervals, times = parse_csv_text(read_text(csv_path))
+        except csv.Error:
+            csv_error = "csv_malformed"
         except OSError:
             csv_error = "csv_unreadable"
         if len(times) >= 2:

@@ -130,7 +130,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
-mod tdr;
+pub mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -149,7 +149,7 @@ pub use host::{
     on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
     presentation_hwnd, set_borderless, window_destroyed,
 };
-pub use output_mode::{set_default_present_cap, set_present_size};
+pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

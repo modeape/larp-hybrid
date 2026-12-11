@@ -246,14 +246,54 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     };
     // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
     // ALL to stand alone. Widen malformed title scopes conservatively.
-    let sync = if sync & SYNC_ALL != 0 {
-        SYNC_ALL
-    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) {
         SYNC_ALL
     } else {
         sync
     };
     (layout, access, sync)
+}
+
+/// The after-side of a title texture entry on the host.
+///
+/// `SyncAfter = NONE` forbids even a copy of the subresource later in the
+/// same `ExecuteCommandLists` call (Debug Layer ID 1417). Submission cuts can
+/// separate lists, not commands already recorded in one list: for example,
+/// [`title_groups`] records a depth-to-UAV twin copy *after* the title's
+/// barrier, reading the original depth texture. Keep a defined destination
+/// accessible to such work. Do not turn an UNDEFINED discard into an access.
+/// Return the terminal bit separately: allowing an in-list copy must not
+/// allow a later list to reuse this texture in the same execution scope.
+fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> ((u32, u32, u32), bool) {
+    let (layout, access, sync) = side(layout, access, sync, depth_unordered);
+    let terminal = sync == SYNC_NONE;
+    let native = if layout != LAYOUT_UNDEFINED && terminal {
+        (layout, ACCESS_COMMON, SYNC_ALL)
+    } else {
+        (layout, access, sync)
+    };
+    (native, terminal)
+}
+
+/// Whether the next list must start a new `ExecuteCommandLists` call (Debug
+/// Layer ID 1417). Each entry names a host copy and its before/after NONE
+/// sides; an ordinary access has neither. Compare the whole list against
+/// the *previous* lists before adding any of its own accesses. Texture uses
+/// need not specify a subresource, so the cut is conservative per host copy.
+/// The new scope remembers every access, including a read with no barrier.
+pub(crate) fn scope_cut(
+    scope: &mut std::collections::HashMap<usize, bool, impl std::hash::BuildHasher>,
+    named: impl IntoIterator<Item = (usize, bool, bool), IntoIter: Clone>,
+) -> bool {
+    let named = named.into_iter();
+    let cut = named.clone().any(|(t, before_none, _)| scope.get(&t).is_some_and(|after_none| *after_none || before_none));
+    if cut {
+        scope.clear();
+    }
+    for (t, _, after_none) in named {
+        *scope.entry(t).or_insert(false) |= after_none;
+    }
+    cut
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -294,13 +334,59 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether `D3D12_BARRIER_SUBRESOURCE_RANGE` `sub` covers flattened
+/// `subresource` on a texture of `shape = [mips, slices, planes]`.
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if subresource >= total {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == subresource;
+    }
+    let mip = subresource % mips;
+    let slice = (subresource / mips) % slices;
+    let plane = subresource / (mips * slices);
+    mip >= sub[0]
+        && mip < sub[0].saturating_add(sub[1])
+        && slice >= sub[2]
+        && slice < sub[2].saturating_add(sub[3])
+        && plane >= sub[4]
+        && plane < sub[4].saturating_add(sub[5])
+}
+
+/// Resolves the current host layout of flattened `subresource` starting from
+/// `initial` and applying barrier `(sub, layout)` entries in recording order.
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total {
+        return None;
+    }
+    let mut layout = initial;
+    for (sub, stated) in entries {
+        if subresource_in_range(shape, sub, subresource) {
+            layout = stated;
+        }
+    }
+    Some(layout)
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -596,10 +682,10 @@ pub(crate) struct Read {
     /// borrow.
     textures: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
-    /// What each of `textures` says of its texture to the list
-    /// (`crate::host::HostList::stated`): its place in `copies`, and
-    /// whether the entry goes to a layout the title writes it in.
-    says: Vec<(usize, bool)>,
+    /// Per texture barrier: its copy, whether the title may write it in
+    /// the new layout, and whether a later list must start a new scope
+    /// before naming it again ([`crate::host::HostList::stated`]).
+    says: Vec<(usize, bool, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -813,7 +899,8 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
+        let (after, terminal) = after_side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -822,10 +909,8 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
+            // The twin has its own transitions around the generated copy. A
+            // global barrier cannot express a depth-to-colour layout change.
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
@@ -842,7 +927,7 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        self.says.push((at, written_layout(r.layout[1]), terminal));
     }
 
     fn keep(&mut self, g: Global) {
@@ -1104,8 +1189,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
+            list.stated(&read.copies[at], texture, written, terminal);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1768,6 +1853,9 @@ pub(crate) mod stats {
 }
 
 #[cfg(test)]
+mod scope_hardware_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1837,5 +1925,125 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
+    }
+
+    #[test]
+    fn copy_source_holds_only_compatible_layouts() {
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout} should allow COPY_SOURCE");
+        }
+        for layout in [
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_COPY_DEST,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_UNDEFINED,
+        ] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
+        }
+    }
+
+    #[test]
+    fn multi_subresource_nonzero_mip_and_slice_layouts_require_copy_source_bracket() {
+        // 4 mips x 3 array slices x 1 plane (12 subresources total)
+        let shape = [4, 3, 1];
+        let mip2_slice0 = 2; // mip 2, slice 0
+        let mip1_slice2 = 1 + 2 * 4; // mip 1, slice 2 => flattened index 9
+
+        let entries = [
+            // Whole texture starts in shader resource
+            (WHOLE, LAYOUT_SHADER_RESOURCE),
+            // Transition mip 2, slice 0 (single-subresource index) to render target
+            ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            // Transition mips 1..3 of slices 1..3 (range) to UAV
+            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            // Unrelated transition on slice 0 mip 0 must not overwrite mip 2 or slice 2
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+
+        let rt_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip2_slice0).unwrap();
+        assert_eq!(rt_layout, LAYOUT_RENDER_TARGET);
+        assert!(!holds(rt_layout, ACCESS_COPY_SOURCE));
+
+        let uav_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip1_slice2).unwrap();
+        assert_eq!(uav_layout, LAYOUT_UNORDERED_ACCESS);
+        assert!(!holds(uav_layout, ACCESS_COPY_SOURCE));
+
+        // Mip 0, slice 0 was moved to COPY_SOURCE and needs no layout bracket
+        let copy_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0).unwrap();
+        assert_eq!(copy_layout, LAYOUT_COPY_SOURCE);
+        assert!(holds(copy_layout, ACCESS_COPY_SOURCE));
+
+        // Out-of-bounds subresource returns None
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
+    }
+
+    #[test]
+    fn defined_terminal_after_side_still_cuts_the_next_list() {
+        let cases = [
+            (LAYOUT_DEPTH_STENCIL_WRITE, false, LAYOUT_DEPTH_STENCIL_WRITE),
+            (LAYOUT_DEPTH_STENCIL_READ, false, LAYOUT_DEPTH_STENCIL_READ),
+            (LAYOUT_COMMON, false, LAYOUT_COMMON),
+            (LAYOUT_SHADER_RESOURCE, false, LAYOUT_GENERIC_READ),
+            (LAYOUT_UNORDERED_ACCESS, true, LAYOUT_COMMON),
+            (LAYOUT_RENDER_TARGET, false, LAYOUT_RENDER_TARGET),
+        ];
+        for (layout, depth_unordered, expected_layout) in cases {
+            let (native, terminal) = after_side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered);
+            assert_eq!(native, (expected_layout, ACCESS_COMMON, SYNC_ALL));
+            let mut scope = std::collections::HashMap::new();
+            assert!(!scope_cut(&mut scope, [(1, false, terminal)]));
+            assert!(!scope_cut(&mut scope, [(2, false, false)]));
+            assert!(scope_cut(&mut scope, [(1, false, false)]), "in-list work must not erase the title's scope end");
+        }
+    }
+
+    #[test]
+    fn undefined_discard_and_nonterminal_after_sides_stay_intact() {
+        assert_eq!(
+            after_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            ((LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), true),
+        );
+        assert_eq!(
+            after_side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, false),
+            ((LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL), false),
+        );
+        // A malformed NONE with a real access was already normalized by `side`.
+        assert_eq!(
+            after_side(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_NONE, false),
+            ((LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, SYNC_ALL), false),
+        );
+    }
+
+    #[test]
+    fn scope_ends_between_a_discard_and_the_next_use_of_the_texture() {
+        use std::collections::HashMap;
+        let mut scope = HashMap::new();
+        // A list that takes texture 1 out of UNDEFINED and leaves it
+        // UNDEFINED again (before and after SyncNONE) opens the scope.
+        assert!(!scope_cut(&mut scope, [(1, true, true)]));
+        // Another texture shares the scope.
+        assert!(!scope_cut(&mut scope, [(2, false, false)]));
+        // Texture 1 again: left with SyncAfter NONE, so a new scope.
+        assert!(scope_cut(&mut scope, [(1, true, true)]));
+        // The new scope holds only that list's textures.
+        assert_eq!(scope.len(), 1);
+        assert!(!scope_cut(&mut scope, [(3, true, false)]));
+    }
+
+    #[test]
+    fn scope_ends_before_sync_before_none_on_a_named_texture() {
+        use std::collections::HashMap;
+        let mut scope = HashMap::new();
+        assert!(!scope_cut(&mut scope, [(1, false, false)]));
+        // A barrier from UNDEFINED (SyncBefore NONE) on a texture the scope
+        // already named.
+        assert!(scope_cut(&mut scope, [(1, true, false)]));
+        // Plain uses of a named texture never end the scope.
+        assert!(!scope_cut(&mut scope, [(1, false, false)]));
+        assert!(!scope_cut(&mut scope, [(1, false, false), (2, false, false)]));
+        // But a use after a SyncAfter NONE does.
+        assert!(!scope_cut(&mut scope, [(2, false, true)]));
+        assert!(scope_cut(&mut scope, [(2, false, false)]));
     }
 }

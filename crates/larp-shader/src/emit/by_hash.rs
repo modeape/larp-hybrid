@@ -477,6 +477,15 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    rule_for_host(h, super::host_nvidia())
+}
+
+fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
+    // On NVIDIA keep both halves in that decision when targeting 32-lane waves.
+    if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
+        return Some(Rule::LanePairs);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -782,6 +791,7 @@ impl Feed {
                 self.u64(2);
                 self.u8(n);
             }
+            Reg::ModeIeee => self.u64(3),
         }
     }
 
@@ -1190,13 +1200,9 @@ mod tests {
 
 #[cfg(test)]
 mod tiled_shadow_tests {
-    use super::stripped_gone_of;
+    use super::{Rule, rule_for_host, stripped_gone_of};
 
-    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
-    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
-    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
-    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
-    /// program.
+    /// Keep the stripped forms' marks even for programs that try lane pairs first.
     const SHADOWS: [u64; 9] = [
         0xd7db57731ada919b,
         0xb4b0427232707598,
@@ -1208,6 +1214,16 @@ mod tiled_shadow_tests {
         0x922e1d0ee1e19a85,
         0xbe6ce5d849d51127,
     ];
+
+    #[test]
+    fn cascades_alpha_pairs_on_nvidia_only() {
+        let alpha = 0x922e_1d0e_e1e1_9a85;
+        assert_eq!(rule_for_host(alpha, true), Some(Rule::LanePairs));
+        assert_eq!(rule_for_host(alpha, false), None);
+        for h in SHADOWS.into_iter().filter(|&h| h != alpha) {
+            assert_eq!(rule_for_host(h, true), rule_for_host(h, false));
+        }
+    }
 
     #[test]
     fn every_shadow_program_is_stripped_gone() {

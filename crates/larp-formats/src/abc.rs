@@ -24,11 +24,16 @@ pub fn put_u30(out: &mut Vec<u8>, mut value: u32) {
 }
 
 fn read_u30(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    read_u32(bytes, at).filter(|&value| value <= 0x3fff_ffff)
+}
+
+/// ABC int and uint pool entries both use variable-length 32-bit encoding.
+fn read_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let mut value = 0u32;
     for shift in (0..35).step_by(7) {
         let byte = *bytes.get(*at)?;
         *at += 1;
-        if shift == 28 && byte & 0xfc != 0 {
+        if shift == 28 && byte & 0xf0 != 0 {
             return None;
         }
         value |= u32::from(byte & 0x7f) << shift;
@@ -50,13 +55,14 @@ pub(crate) fn rename_asset_classes(body: &[u8], names: &[&[u8]]) -> Option<Vec<u
         return None;
     }
     at += 4;
+    // The int and uint pools: u30 counts, 32-bit entries.
     for _ in 0..2 {
         let count = read_u30(body, &mut at)?;
         if count as usize > body.len().saturating_sub(at) + 1 {
             return None;
         }
         for _ in 1..count {
-            read_u30(body, &mut at)?;
+            read_u32(body, &mut at)?;
         }
     }
     let doubles = read_u30(body, &mut at)?.saturating_sub(1) as usize;
@@ -604,7 +610,7 @@ impl Abc {
 
 #[cfg(test)]
 mod tests {
-    use super::{Abc, put_u30, read_u30, rename_asset_classes};
+    use super::{Abc, put_u30, read_u30, read_u32, rename_asset_classes};
 
     // Decode the constant pools produced by this writer independently of
     // the rewriter; the remaining ABC must stay byte-for-byte identical.
@@ -739,9 +745,32 @@ mod tests {
     }
 
     #[test]
+    fn u32_reader_takes_the_full_32_bits_but_no_more() {
+        let mut at = 0;
+        assert_eq!(
+            read_u32(&[0xff, 0xff, 0xff, 0xff, 0x0f], &mut at),
+            Some(u32::MAX)
+        );
+        assert_eq!(at, 5);
+
+        let mut at = 0;
+        assert_eq!(
+            read_u32(&[0x80, 0x80, 0x80, 0x80, 0x04], &mut at),
+            Some(0x4000_0000)
+        );
+
+        let mut at = 0;
+        assert_eq!(read_u32(&[0xff, 0xff, 0xff, 0xff, 0x10], &mut at), None);
+
+        let mut at = 0;
+        assert_eq!(read_u32(&[0x80, 0x80, 0x80, 0x80, 0x80], &mut at), None);
+    }
+
+    #[test]
     fn a_sprite_asset_class_is_compiled_as_the_titles_own_are() {
         let mut abc = Abc::new();
-        abc.sprite_asset(b"platform_keys.input_icons.Main_Button_33").unwrap();
+        abc.sprite_asset(b"platform_keys.input_icons.Main_Button_33")
+            .unwrap();
         let body = abc.do_abc().unwrap();
         // Lazily initialised, unnamed, then version 46.16.
         assert_eq!(&body[..9], &[1, 0, 0, 0, 0, 16, 0, 46, 0]);
@@ -755,5 +784,38 @@ mod tests {
         let code = &body[script + 5..];
         assert_eq!(code.iter().filter(|&&op| op == 0x30).count() >= 8, true);
         assert!(at(&[0x1D; 7]).is_some());
+    }
+
+    #[test]
+    fn int_and_uint_pool_entries_may_use_the_full_32_bits() {
+        // #5922: int entries are s32 and uint entries u32 (only the counts
+        // are u30), so -1 and 2^30 are ordinary pool values. The writer
+        // emits empty int/uint/double pools; splice one entry into each.
+        let mut abc = Abc::new();
+        abc.sprite_asset(b"platform_xbsx.input_icons.Main_Button_30")
+            .unwrap();
+        let good = abc.do_abc().unwrap();
+        assert_eq!(
+            &good[9..12],
+            &[0, 0, 0],
+            "empty int/uint/double pool counts"
+        );
+        let mut body = good[..9].to_vec();
+        body.extend([
+            2, 0xff, 0xff, 0xff, 0xff, 0x0f, 2, 0x80, 0x80, 0x80, 0x80, 0x04, 0,
+        ]);
+        body.extend(&good[12..]);
+        assert_eq!(
+            rename_asset_classes(&body, &[b"absent.Main_Button_30"]),
+            Some(body.clone()),
+            "a pool walk that renames nothing must still succeed unchanged"
+        );
+        let renamed = rename_asset_classes(&body, &[b"platform_xbsx.input_icons.Main_Button_30"])
+            .expect("int -1 and uint 2^30 entries do not make the pool unreadable");
+        let stored: &[u8] = b"LarpStored_Main_Button_30";
+        assert!(
+            renamed.windows(stored.len()).any(|w| w == stored),
+            "the selected class was renamed"
+        );
     }
 }

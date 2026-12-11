@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -197,14 +197,12 @@ jobs:
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
 
-      - name: Run workspace unit tests
+      - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --workspace
-
-      - name: Verify PR #376 Windows PSO blob scoping test
-        if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
@@ -289,7 +287,14 @@ jobs:
           path: ~/wine-deb
           key: ${{ env.WINE_DEB }}
 
-      - name: Install Wine (WineHQ), LLVM and Mesa's lavapipe
+      - name: Install Linux test dependencies (LLVM, Mesa and Xvfb)
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang lld llvm libvulkan1 mesa-vulkan-drivers xvfb xauth
+
+      - name: Install Wine (WineHQ)
         if: steps.filter.outputs.code_changed == 'true'
         run: |
           deb="$HOME/wine-deb/$WINE_DEB"
@@ -299,9 +304,6 @@ jobs:
               "https://dl.winehq.org/wine-builds/ubuntu/pool/main/w/wine/$WINE_DEB"
           fi
           echo "$WINE_DEB_SHA256  $deb" | sha256sum -c -
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends \
-            clang lld llvm libvulkan1 mesa-vulkan-drivers xvfb xauth
           sudo apt-get install -y -q "$deb"
           echo /opt/wine-devel/bin >> "$GITHUB_PATH"
           /opt/wine-devel/bin/wine --version
@@ -313,12 +315,16 @@ jobs:
           echo "VK_DRIVER_FILES=$(cat lvp-icd)" >> "$GITHUB_ENV"
           cat lvp-icd && rm lvp-icd
 
-      - name: Install Rust toolchain (rust-toolchain.toml) and cargo-xwin
+      - name: Install Rust toolchain (rust-toolchain.toml)
         if: steps.filter.outputs.code_changed == 'true'
         run: |
           test "$MSVC_LICENSE_ACCEPTED" = true
           echo "XWIN_CACHE_DIR=$HOME/.xwin-cache" >> "$GITHUB_ENV"
           rustup toolchain install
+
+      - name: Install cargo-xwin
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
           curl -fsSL -o cargo-xwin.tar.gz \
             "https://github.com/rust-cross/cargo-xwin/releases/download/$CARGO_XWIN_VERSION/cargo-xwin-$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz"
           echo "$CARGO_XWIN_SHA256  cargo-xwin.tar.gz" | sha256sum -c -

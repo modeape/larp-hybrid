@@ -263,10 +263,12 @@ impl PadState {
 pub enum LastInput {
     /// A key, a mouse button or a mouse movement.
     KeyboardMouse,
-    /// A host pad read through XInput or SDL, which do not say what it is.
+    /// A host pad read through XInput or an unclassified SDL pad.
     Pad,
     /// A DualSense or DualShock 4 read over native HID.
     PlayStationPad,
+    /// A Switch Pro or paired Joy-Con identified by SDL.
+    NintendoPad,
 }
 
 /// [`LastInput`] as a number; 0 until anything is used.
@@ -278,6 +280,7 @@ impl LastInput {
             Self::KeyboardMouse => 1,
             Self::Pad => 2,
             Self::PlayStationPad => 3,
+            Self::NintendoPad => 4,
         }
     }
 
@@ -286,6 +289,7 @@ impl LastInput {
             1 => Some(Self::KeyboardMouse),
             2 => Some(Self::Pad),
             3 => Some(Self::PlayStationPad),
+            4 => Some(Self::NintendoPad),
             _ => None,
         }
     }
@@ -303,7 +307,7 @@ pub fn last_input() -> Option<LastInput> {
 #[cfg(test)]
 #[test]
 fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad, LastInput::NintendoPad] {
         assert_eq!(LastInput::from_code(input.code()), Some(input));
     }
     assert_eq!(LastInput::from_code(0), None);
@@ -420,6 +424,11 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        self.read_as(slot, packet, down, pad, LastInput::Pad);
+    }
+
+    /// Keep SDL's controller family with the input snapshot that caused it.
+    fn read_as(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, input: LastInput) {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -441,7 +450,8 @@ impl Packets {
         }
         observe_host_pad(slot, pad);
         if pad.pressed() {
-            note_input(LastInput::Pad);
+            note_input(input);
+            mouse::note_pad_activity();
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
@@ -1159,6 +1169,8 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        } else if !keys.is_empty() {
+            mouse::note_kbm_activity();
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
@@ -2068,6 +2080,7 @@ mod host {
                 observe_host_pad(slot, &ps_pad);
                 if ps_pad.pressed() {
                     note_input(LastInput::PlayStationPad);
+                    mouse::note_pad_activity();
                 }
                 return Some(ps_pad);
             }

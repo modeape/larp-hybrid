@@ -215,6 +215,13 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// A recorded copyback list and the host textures it reads, with the NONE
+/// sides of the barriers around each read (neither if no bracket is needed).
+pub(crate) struct Behind {
+    pub(crate) list: ID3D12CommandList,
+    pub(crate) sources: Vec<(usize, bool, bool)>,
+}
+
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -229,8 +236,9 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
+) -> Option<Behind> {
     let last = runs.last()?;
+    let mut scope = Vec::new();
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
@@ -253,6 +261,10 @@ pub(crate) fn behind(
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
+        // A source already in a readable layout is accessed without a bracket.
+        let before_none = there.iter().any(|b| b.sync[0] == crate::barriers::SYNC_NONE);
+        let after_none = back.iter().any(|b| b.sync[1] == crate::barriers::SYNC_NONE);
+        scope.push((Arc::as_ptr(copy) as usize, before_none, after_none));
         to.extend(there);
         from.extend(back);
     }
@@ -273,7 +285,7 @@ pub(crate) fn behind(
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
-    Some(list)
+    Some(Behind { list, sources: scope })
 }
 
 /// The copies into textures' readback buffers of a submission that has

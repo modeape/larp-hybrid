@@ -129,6 +129,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -142,6 +143,9 @@ fn log_choice(style: Option<Style>) {
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::Nintendo) => {
+            tracing::info!("prompts: the title loads the icon movie with Nintendo labels");
         }
     }
 }
@@ -460,6 +464,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Nintendo => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Nintendo labels drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -510,7 +518,7 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        if kept.combined.len() >= MOST_DRAWN * super::LOOKS.len() {
             return base_movie;
         }
     }
@@ -680,13 +688,14 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; super::LOOKS.len()] = [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -965,6 +974,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::Nintendo) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -982,10 +992,11 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::Nintendo),
                         _ => None,
                     }),
                 })
@@ -1043,6 +1054,14 @@ mod tests {
         want(Some(Style::PlayStation));
         assert_eq!(ask(3, &name, &two), symbols, "each style is drawn once");
 
+        want(Some(Style::Nintendo));
+        let nintendo = ask(3, &name, &two);
+        assert_eq!(nintendo.len(), 1);
+        assert_ne!(nintendo, xbox);
+        assert_ne!(nintendo, symbols);
+        assert_ne!(nintendo, served);
+        assert_eq!(ask(3, &name, &two), nintendo, "Nintendo style is cached too");
+
         // Every served copy exports each look's icons, and an icon's class
         // is looked up as its live class, which shows the look picked now:
         // the probe the live icons ask each frame names that look's marker.
@@ -1056,6 +1075,8 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        want(Some(Style::Nintendo));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.
@@ -1084,6 +1105,7 @@ mod tests {
         for (style, marker) in [
             (None, 0),
             (Some(Style::PlayStation), 2),
+            (Some(Style::Nintendo), 3),
             (Some(Style::KeyCaps), 1),
         ] {
             want(style);

@@ -174,7 +174,7 @@ fn run_writes(
     let runs: Vec<_> = lists.iter().collect();
     let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
-    commands.push(Some(behind));
+    commands.push(Some(behind.list));
     gpu_finished(host, queue, &commands);
     after_gpu();
     lists.last().unwrap().land_readbacks_for_test();
@@ -248,7 +248,7 @@ fn compare_full_object(
     gpu_finished(
         host,
         queue,
-        &[Some(list.list.cast().unwrap()), Some(behind)],
+        &[Some(list.list.cast().unwrap()), Some(behind.list)],
     );
     list.land_readbacks_for_test();
     // SAFETY: as above, now after delivery, through the same guest pointer.

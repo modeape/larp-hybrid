@@ -1562,12 +1562,76 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn changed_runs_sse2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Skip equal bytes 16 at a time using SSE2 unaligned loads.
+        while i + 16 <= n {
+            // SAFETY: i + 16 <= n <= now.len(), was.len(), and _mm_loadu_si128
+            // permits arbitrary byte alignment.
+            let eq = unsafe {
+                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
+                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
+            };
+            if eq == u16::MAX {
+                i += 16;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Skip differing bytes 16 at a time using SSE2 unaligned loads.
+        while i + 16 <= n {
+            // SAFETY: i + 16 <= n <= now.len(), was.len().
+            let eq = unsafe {
+                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
+                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
+            };
+            if eq == 0 {
+                i += 16;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     {
-        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        let n = now.len().min(was.len());
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
             return unsafe { changed_runs_avx2(now, was) };
+        }
+        if n >= 16 {
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            return unsafe { changed_runs_sse2(now, was) };
         }
     }
     changed_runs_scalar(now, was)
@@ -5382,6 +5446,9 @@ mod tests {
     /// Skipped without a D3D12 device.
     #[test]
     fn an_uploaded_copy_is_placed_and_committed_only_past_the_largest_piece() {
+        let _card_pool = crate::heaps::CARD_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
         let mut device: Option<ID3D12Device> = None;
@@ -5530,7 +5597,8 @@ mod tests {
                     // Sparse 1..64 byte runs.
                     for _ in 0..12 {
                         let off = (next() as usize) % len;
-                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        // + 1 after the min: clamp to what is left, minus the one byte the +1 adds.
+                        let run = 1 + ((next() as usize) % 64).min(len - off - 1);
                         for j in off..off + run {
                             b[j] ^= 1;
                         }
@@ -5558,6 +5626,112 @@ mod tests {
                 }
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn changed_runs_sse2_matches_scalar_across_edge_cases_and_fuzz() {
+        // Call changed_runs_sse2 directly so SSE2 parity is always verified
+        // even on AVX2-capable hosts where changed_runs() picks AVX2 for n >= 32.
+        let sse2 = |a: &[u8], b: &[u8]| unsafe { changed_runs_sse2(a, b) };
+
+        // Empty, short, exact-16/32 boundaries, and non-multiple tails.
+        for len in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 257] {
+            let a = vec![0x5Au8; len];
+            let b = vec![0x5Au8; len];
+            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
+
+            let c = vec![0xA5u8; len];
+            assert_eq!(sse2(&a, &c), changed_runs_scalar(&a, &c));
+        }
+
+        // Single-byte diff at every offset 0..72 and unaligned sub-slice offsets 0..32,
+        // including tail bytes after the last full 16-byte lane.
+        let base = vec![0x11u8; 104];
+        for start in 0..32 {
+            for len in [15usize, 16, 17, 23, 31, 32, 33, 72] {
+                let a = &base[start..start + len];
+                for pos in 0..len {
+                    let mut b = a.to_vec();
+                    b[pos] ^= 0xFF;
+                    assert_eq!(sse2(a, &b), changed_runs_scalar(a, &b));
+                    assert_eq!(sse2(a, &b), vec![(pos, 1)]);
+                }
+            }
+        }
+
+        // Tail-only multi-byte diffs across every tail length 1..16.
+        for tail in 1..16usize {
+            let len = 64 + tail;
+            let a = vec![0x33u8; len];
+            let mut b = a.clone();
+            for j in 64..len {
+                b[j] ^= 0x55;
+            }
+            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
+            assert_eq!(sse2(&a, &b), vec![(64, tail)]);
+        }
+
+        // Unequal slice lengths: must stop at min(now.len(), was.len()).
+        for (short_len, long_len) in [(0usize, 32usize), (15, 32), (16, 48), (29, 96)] {
+            let short = vec![1u8; short_len];
+            let long = vec![2u8; long_len];
+            assert_eq!(sse2(&short, &long), changed_runs_scalar(&short, &long));
+            assert_eq!(sse2(&long, &short), changed_runs_scalar(&long, &short));
+        }
+
+        // Deterministic fuzz across 4 KiB buffers with sparse, dense, contiguous,
+        // and identical patterns.
+        let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..64 {
+            let len = 4096 - (case % 33);
+            let mut a = vec![0u8; len];
+            for byte in &mut a {
+                *byte = (next() & 0xFF) as u8;
+            }
+            let mut b = a.clone();
+            match case % 4 {
+                0 => {
+                    // Sparse 1..64 byte runs.
+                    for _ in 0..12 {
+                        let off = (next() as usize) % len;
+                        // + 1 after the min: clamp to what is left, minus the one byte the +1 adds.
+                        let run = 1 + ((next() as usize) % 64).min(len - off - 1);
+                        for j in off..off + run {
+                            b[j] ^= 1;
+                        }
+                    }
+                }
+                1 => {
+                    // Dense alternating equal/diff every byte and every 4 bytes.
+                    let step = if case % 8 == 1 { 2 } else { 4 };
+                    for j in (0..len).step_by(step) {
+                        b[j] ^= 0x0F;
+                        if step == 4 && j + 1 < len {
+                            b[j + 1] ^= 0xF0;
+                        }
+                    }
+                }
+                2 => {
+                    // Long contiguous diff crossing multiple 16-byte boundaries.
+                    let off = 13 + (case % 29);
+                    let end = (len - 17).max(off);
+                    for j in off..end {
+                        b[j] = b[j].wrapping_add(1);
+                    }
+                }
+                _ => {
+                    // Identical buffer (hot unchanged-page fast path).
+                }
+            }
+            assert_eq!(sse2(&a, &b), changed_runs_scalar(&a, &b));
         }
     }
 

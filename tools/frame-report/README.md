@@ -15,9 +15,25 @@ tool compares instants in UTC and writes UTC timestamps ending in `Z`.
 It rejects missing offsets, invalid timestamps and empty or reversed intervals.
 
 The CSV keeps individual reports, selected by the timestamp of the presentation
-summary. The JSON gives FPS from frame-weighted milliseconds, the median of
-window P95 values and the largest reported interval. A full-run P95 cannot be
-reconstructed from window percentiles. Boundaries select whole reports.
+summary. The JSON reports two frame rates:
+
+- `fps` uses the host's logged `ms/frame`, rounded to 0.1 ms. The tool weights
+  this value by each report's frame count before converting to FPS. Since
+  [#2039](https://github.com/larpcity/larp/pull/2039), the host logs the
+  average over the whole reporting window. Earlier builds logged the last
+  one-second sample in each window.
+- `present_fps` divides the number of measured present intervals
+  (`present_frames`) by their combined duration in seconds, using the
+  microsecond totals directly. Only reports with a positive `total interval`
+  count toward `present_frames`. Reports with a missing or zero total still
+  contribute to `fps`. Without usable totals, `present_frames` is zero and
+  `present_fps` is null.
+
+For example, 60 intervals spanning exactly one second give `present_fps` of
+60.00. A logged average of 16.7 ms/frame gives `fps` of 59.88 for that window.
+The JSON also gives the median of window P95 values and the largest reported
+interval. A full-run P95 cannot be reconstructed from window percentiles.
+Boundaries select whole reports.
 
 Compare `interval_change_p95_ms` in the CSV when two windows have similar FPS
 but one looks less smooth. It is the 95th percentile of the absolute difference

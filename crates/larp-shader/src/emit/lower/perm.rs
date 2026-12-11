@@ -402,7 +402,7 @@ mod tests {
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let mut device: Option<ID3D12Device> = None;
                 if warp {
-                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                    let adapter = Host::warp_adapter(&factory)?;
                     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 } else {
                     D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;

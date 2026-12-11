@@ -432,7 +432,7 @@ mod gpu {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
             let mut device: Option<ID3D12Device> = None;
             if warp {
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                let adapter = Host::warp_adapter(&factory)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -1234,6 +1234,138 @@ mod gpu {
                         );
                     }
                 }
+            }
+        }
+
+        #[test]
+        fn med3_ieee_observes_signaling_nan_order_and_ignores_omod() {
+            let snan = 0x7F81_2345;
+            let neg_snan = 0xFF82_3456;
+            let neg_one = (-1.0f32).to_bits();
+            let neg_two = (-2.0f32).to_bits();
+            let (zero, quarter, half, one) = (0, 0.25f32.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits());
+
+            // Raw operands, IEEE-off results [unscaled, mul:2], and the IEEE-on result.
+            // Native MED3 quiets a signaling NaN in src2 while retaining its sign and payload.
+            let samples = [
+                ([snan, neg_one, one, 0], [neg_one, neg_two], one),
+                ([neg_one, snan, one, 0], [neg_one, neg_two], one),
+                ([neg_one, one, snan, 0], [neg_one, neg_two], 0x7FC1_2345),
+                ([neg_snan, neg_one, one, 0], [neg_one, neg_two], one),
+                ([neg_one, neg_snan, one, 0], [neg_one, neg_two], one),
+                ([neg_one, one, neg_snan, 0], [neg_one, neg_two], 0xFFC2_3456),
+                ([neg_one, quarter, one, 0], [quarter, half], quarter),
+                ([neg_one, zero, one, 0], [zero, zero], zero),
+            ];
+            let inputs = samples.map(|(input, _, _)| input);
+            let [op, sources] = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            // The single-thread shader has no wave operations. Both guest wave sizes
+            // can use the normal arithmetic path on any SM 6.6 device, including WARP.
+            for (guest_wave, wave64) in [(32, false), (64, true)] {
+                for (scale, omod) in [0, 1 << 27].into_iter().enumerate() {
+                    for ieee in [0, 1] {
+                        // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 9, 1), ieee; s_nop 7; v_med3_f32.
+                        let body = [0xBA80_0241, ieee, 0xBF80_0007, op, sources | omod];
+                        let shader = with_float_bits(0, || build_cs_with(&body, false, [1, 1, 1], wave64, true));
+                        run_cases(&shader, &inputs, |backend, input, actual| {
+                            let &(_, off, on) = samples.iter().find(|(bits, _, _)| *bits == input).unwrap();
+                            let expected = if ieee == 0 { off[scale] } else { on };
+                            assert_eq!(
+                                actual, expected,
+                                "{backend} guest wave{guest_wave} MODE.IEEE={ieee} scale={} inputs {input:08x?}: got {actual:08x}, expected {expected:08x}",
+                                1 << scale,
+                            );
+                        });
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn med3_ieee_result_classes_with_fixed_denorm_mode() {
+            let snan = 0x7F81_2345;
+            let qnan = f32::NAN.to_bits();
+            let inf = f32::INFINITY.to_bits();
+            let neg_inf = f32::NEG_INFINITY.to_bits();
+            let neg_zero = (-0.0f32).to_bits();
+            let one = 1.0f32.to_bits();
+            let neg_one = (-1.0f32).to_bits();
+            // Raw operands and results for IEEE clear/set, checked on native RDNA2.
+            let cases = [
+                ([snan, neg_inf, inf], [neg_inf, inf]),
+                ([neg_inf, snan, inf], [neg_inf, inf]),
+                ([neg_inf, inf, snan], [neg_inf, qnan]),
+                ([snan, neg_one, one], [neg_one, one]),
+                ([snan, neg_inf, neg_zero], [neg_inf, neg_zero]),
+                ([snan, neg_inf, 0], [neg_inf, 0]),
+                ([inf, neg_zero, neg_inf], [neg_zero, neg_zero]),
+                ([inf, 0, neg_inf], [0, 0]),
+                ([snan, one, qnan], [one, qnan]),
+            ];
+            let [op, sources] = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            for (guest_wave, wave64) in [(32, false), (64, true)] {
+                for ieee in [0, 1] {
+                    // Set FP_DENORM32=0 and then IEEE, waiting after each register write.
+                    let body = [
+                        0xBA80_0901, 0, 0xBF80_0007, 0xBA80_0241, ieee, 0xBF80_0007, op, sources,
+                    ];
+                    let shader = with_float_bits(0, || {
+                        build_cs_with(&body, false, [1, 1, 1], wave64, true)
+                    });
+                    let inputs = cases.map(|([a, b, c], expected)| [a, b, c, expected[ieee as usize]]);
+                    run_cases(&shader, &inputs, |backend, [a, b, c, expected], actual| {
+                        assert!(
+                            bits_match_nan_aware(actual, expected),
+                            "{backend} guest wave{guest_wave} IEEE={ieee} \
+                             ({a:08x}, {b:08x}, {c:08x}): got {actual:08x}, expected {expected:08x}",
+                        );
+                    });
+                }
+            }
+        }
+
+        #[test]
+        fn med3_ieee_follows_sgpr_mode_writes() {
+            let one = 1.0f32.to_bits();
+            let neg_one = (-1.0f32).to_bits();
+            let snan = 0x7F81_2345;
+            let neg_snan = 0xFF82_3456;
+            // s3 holds the requested bit. Exercise 0 -> 1 -> 0 on the same
+            // pipeline, then check that writes of 2 and 3 use only the low bit.
+            let samples = [
+                ([snan, neg_one, one, 0], neg_one),
+                ([snan, neg_one, one, 1], one),
+                ([snan, neg_one, one, 0], neg_one),
+                ([snan, neg_one, one, 2], neg_one),
+                ([snan, neg_one, one, 3], one),
+                ([neg_one, one, neg_snan, 0], neg_one),
+                ([neg_one, one, neg_snan, 1], 0xFFC2_3456),
+            ];
+            let inputs = samples.map(|(input, _)| input);
+            let [med3, sources] = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+            // s_setreg_b32 hwreg(HW_REG_MODE, 9, 1), s3; s_nop 7.
+            let write_ieee = 0xB983_0241;
+            let wait = 0xBF80_0007;
+            let arithmetic = [write_ieee, wait, med3, sources];
+            // s_getreg_b32 s6, hwreg(HW_REG_MODE, 9, 1); v_mov_b32 v0, s6.
+            let read_ieee = [write_ieee, wait, 0xB906_0241, vop1(0x001, 0, sgpr(6))];
+
+            // These single-thread shaders require no physical wave size.
+            for (guest_wave, wave64) in [(32, false), (64, true)] {
+                let build = |body: &[u32]| with_float_bits(0, || build_cs_with(body, false, [1, 1, 1], wave64, true));
+                run_cases(&build(&arithmetic), &inputs, |backend, input, actual| {
+                    let &(_, expected) = samples.iter().find(|(bits, _)| *bits == input).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{backend} guest wave{guest_wave} MED3 inputs {input:08x?}: got {actual:08x}, expected {expected:08x}",
+                    );
+                });
+                run_cases(&build(&read_ieee), &inputs, |backend, input, actual| {
+                    assert_eq!(
+                        actual, input[3] & 1,
+                        "{backend} guest wave{guest_wave} MODE.IEEE read after writing s3={:08x}", input[3],
+                    );
+                });
             }
         }
 
@@ -4315,5 +4447,87 @@ mod gpu {
                 "{label}: P4-4 partial-wave wave_wide(any=false) mismatch"
             );
         }
+    }
+
+    /// `v_readfirstlane_b32` after the guard's ballot is already cached (`s_bcnt1_i32_b64 vcc`
+    /// first, so the lowering takes the `wave64_ballots` hit, not the paired exchange): the
+    /// console lane of the first lane in EXEC, lane 0's value when EXEC is empty in both
+    /// 32-lane halves, in the other half's lane only when the lower half has none.
+    #[test]
+    fn p4_4_wave64_readfirstlane_cached_ballot_exec_halves() {
+        let _gpu_lock = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
+        };
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        // `vcc` = `cmp` of s0 and v0; the count of vcc first (caches the ballot), then the
+        // first lane's v0 under that EXEC; result = first | count << 8.
+        let body = |cmp: u32| -> Vec<u32> {
+            vec![
+                vopc(cmp, 0, 0),              // v_cmp_?_u32 vcc, s0, v0
+                s_and_saveexec_vcc64(20),     // s_and_saveexec_b64 s[20:21], vcc
+                sop1(0x10, 23, 106),          // s_bcnt1_i32_b64 s23, vcc (fills the ballot cache)
+                vop1(0x002, 22, vgpr(0)),     // v_readfirstlane_b32 s22, v0 (cache hit)
+                sop1(0x04, 126, 20),          // s_mov_b64 exec, s[20:21]
+                sop2(0x1E, 23, 23, 128 + 8),  // s_lshl_b32 s23, s23, 8
+                sop2(0x10, 22, 22, 23),       // s_or_b32 s22, s22, s23
+                vop1(0x001, 0, sgpr(22)),     // v_mov_b32 v0, s22
+            ]
+        };
+        struct ResetWave32(Option<bool>);
+        impl Drop for ResetWave32 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave_reset = ResetWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+        // s0 <= v0 (0xC3): lanes s0..63; s0 > v0 (0xC4): lanes 0..s0-1.
+        let ge = super::super::shader::recording(|| {
+            build_cs_with(&body(0xC3), false, [64, 1, 1], true, false)
+        })
+        .0;
+        let lt = super::super::shader::recording(|| {
+            build_cs_with(&body(0xC4), false, [64, 1, 1], true, false)
+        })
+        .0;
+        let ge_cases = [[10u32, 0, 0, 0], [40, 0, 0, 0], [64, 0, 0, 0]];
+        // both halves: lane 10, 54 lanes; upper half only: lane 40, 24 lanes; none: lane 0
+        let ge_expected = [10u32 | (54 << 8), 40 | (24 << 8), 0];
+        let lt_cases = [[20u32, 0, 0, 0], [0, 0, 0, 0], [64, 0, 0, 0]];
+        // lower half only: lane 0, 20 lanes; none: lane 0, 0 lanes; all: lane 0, 64 lanes
+        let lt_expected = [20u32 << 8, 0, 64 << 8];
+        let host = match device(false) {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let supports_wave32 = unsafe {
+            host.device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    std::ptr::from_mut(&mut opts1).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                )
+                .is_ok()
+        } && opts1.WaveLaneCountMin <= 32
+            && opts1.WaveLaneCountMax >= 32;
+        if !supports_wave32 {
+            return;
+        }
+        let got = run(&host, &ge, &ge_cases, None).expect("cached readfirstlane, s0 <= v0");
+        assert_eq!(got, ge_expected, "cached-ballot readfirstlane, lanes s0..63");
+        let got = run(&host, &lt, &lt_cases, None).expect("cached readfirstlane, s0 > v0");
+        assert_eq!(got, lt_expected, "cached-ballot readfirstlane, lanes 0..s0");
     }
 }

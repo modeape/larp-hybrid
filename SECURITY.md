@@ -12,21 +12,15 @@ not covered by this policy.
 **Do not open a public issue containing exploit details, tokens, personal data,
 or a binary attachment.**
 
-Private vulnerability reporting is not enabled on this repository yet. To report
-privately:
+Private vulnerability reporting is enabled for this repository. Submit a report
+using GitHub's **Report a vulnerability** control on the
+[Security advisories page](https://github.com/larpcity/larp/security/advisories).
+Reports submitted through this private form are not public Issues or Discussions.
 
-1. Contact a maintainer in the [Larpcity Fluxer](https://fluxer.gg/AIsq2bg7) and
-   ask for a private channel. Do not post the details in a public channel. A
-   community invite is not a verified private endpoint: use it only to request a
-   contact, then verify that contact through the repository before sending
-   details.
-2. If you cannot reach a maintainer privately, open a minimal issue saying only
-   that you need a private security contact. Do not include the vulnerability
-   details in that issue; wait for a maintainer to confirm a private channel.
-
-Maintainers: enable **Settings → Code security and analysis → Private
-vulnerability reporting**, then replace this section with the private advisory
-link.
+If the reporting control is unavailable, contact a repository maintainer through
+a verified private channel. Do not send vulnerability details through public
+Issues, Pull Requests, Discussions, comments, or chat. Ask only for a secure
+reporting channel until a maintainer confirms one.
 
 Please include:
 

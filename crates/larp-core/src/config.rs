@@ -25,7 +25,7 @@ impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
+        let data_dir = env_path("LARP_DATA_DIR").map_or_else(default_data_dir, Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
     }
 
@@ -121,10 +121,56 @@ fn default_base(
     xdg: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Option<PathBuf> {
+    base_under(local, xdg, home, ".cache")
+}
+
+/// [`default_base`] for any XDG folder: `LOCALAPPDATA`, else `xdg` (the
+/// variable of that folder), else `home_suffix` in `HOME`. `LOCALAPPDATA`
+/// wins on every OS, as it always did for the cache (a Wine or Proton prefix
+/// that exports it keeps both folders together under it).
+fn base_under(
+    local: Option<&OsStr>,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+    home_suffix: &str,
+) -> Option<PathBuf> {
     let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
     absolute(local)
         .or_else(|| absolute(xdg))
-        .or_else(|| absolute(home).map(|h| h.join(".cache")))
+        .or_else(|| absolute(home).map(|h| h.join(home_suffix)))
+}
+
+/// `%LOCALAPPDATA%/larp/data`, else the XDG data home (`XDG_DATA_HOME`, or
+/// `.local/share` in `HOME`) and `larp/data`: persistent data is not kept in
+/// the cache folder, which may be deleted at any time.
+fn default_data_dir() -> Result<PathBuf> {
+    default_data_dir_from(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// [`default_data_dir`] over the given values, each read as [`default_base`]
+/// reads its own. Data an earlier larp left in the cache folder
+/// (`<cache base>/larp/data`) is still used while the new folder does not
+/// exist yet, or when no data base can be found at all, so existing saves
+/// and settings are kept; once the new folder exists it wins. With
+/// `LOCALAPPDATA` both are the same folder.
+fn default_data_dir_from(
+    local: Option<&OsStr>,
+    xdg_data: Option<&OsStr>,
+    xdg_cache: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf> {
+    let under = |base: PathBuf| base.join("larp").join("data");
+    let legacy = || default_base(local, xdg_cache, home).map(under).filter(|p| p.exists());
+    match base_under(local, xdg_data, home, ".local/share").map(under) {
+        Some(preferred) if preferred.exists() => Ok(preferred),
+        Some(preferred) => Ok(legacy().unwrap_or(preferred)),
+        None => legacy().context("cannot determine a user directory; set LARP_DATA_DIR"),
+    }
 }
 
 #[cfg(test)]
@@ -295,6 +341,99 @@ mod tests {
             default_base(env(r"D:\local"), env(r"E:\xdg"), home),
             Some(PathBuf::from(r"D:\local"))
         );
+    }
+
+    /// The data folder reads each base as the cache does: an empty or
+    /// relative `XDG_DATA_HOME`, `LOCALAPPDATA` or `HOME` is as unset.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_or_relative_data_base_is_as_unset() {
+        let home = env("/home/u");
+        let share = PathBuf::from("/home/u/.local/share/larp/data");
+        let data = |local, xdg, home| default_data_dir_from(local, xdg, None, home).ok();
+        assert_eq!(data(None, env(""), home), Some(share.clone()));
+        assert_eq!(data(None, env("share"), home), Some(share.clone()));
+        assert_eq!(data(env(""), None, home), Some(share.clone()));
+        assert_eq!(data(env("local"), None, home), Some(share.clone()));
+        assert_eq!(data(env(""), env(""), home), Some(share));
+        assert_eq!(data(None, None, env("")), None);
+        assert_eq!(data(None, None, env("home")), None);
+        assert_eq!(
+            data(None, env("/xdg"), env("home")),
+            Some(PathBuf::from("/xdg/larp/data"))
+        );
+    }
+
+    /// `LOCALAPPDATA` (when absolute) wins on every OS for the data folder as
+    /// for the cache, so a Wine or Proton prefix that exports it keeps both
+    /// under it; XDG values are not consulted then.
+    #[cfg(unix)]
+    #[test]
+    fn an_absolute_local_appdata_wins_for_data_as_for_cache() {
+        let local = env("/prefix/AppData/Local");
+        assert_eq!(
+            default_data_dir_from(local, env("/xdg/share"), env("/xdg/cache"), env("/home/u")).ok(),
+            Some(PathBuf::from("/prefix/AppData/Local/larp/data"))
+        );
+        assert_eq!(
+            default_base(local, env("/xdg/cache"), env("/home/u")),
+            Some(PathBuf::from("/prefix/AppData/Local"))
+        );
+    }
+
+    /// Cache and data resolve on their own, so a one-sided override (the
+    /// other `LARP_*_DIR` set) needs only its own base.
+    #[cfg(unix)]
+    #[test]
+    fn the_data_default_needs_only_its_own_base() {
+        assert_eq!(
+            default_data_dir_from(None, env("/xdg/share"), None, None).ok(),
+            Some(PathBuf::from("/xdg/share/larp/data"))
+        );
+        assert_eq!(
+            default_base(None, env("/xdg/cache"), None),
+            Some(PathBuf::from("/xdg/cache"))
+        );
+        assert!(default_data_dir_from(None, None, env("/xdg/cache"), None).is_err());
+    }
+
+    #[test]
+    fn data_an_earlier_larp_left_in_the_cache_folder_is_kept() {
+        let root = scratch("legacy-data");
+        let home = root.join("home");
+        let legacy = home.join(".cache").join("larp").join("data");
+        std::fs::create_dir_all(&legacy).expect("create legacy data dir");
+        let got = default_data_dir_from(None, None, None, Some(home.as_os_str()));
+        assert_eq!(got.ok(), Some(legacy));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With no data base at all (only `XDG_CACHE_HOME` set), data an earlier
+    /// larp left under the cache base is still found; with none there, the
+    /// missing base stays an error.
+    #[test]
+    fn cache_folder_data_is_kept_when_no_data_base_resolves() {
+        let root = scratch("legacy-cache-only");
+        let cache = root.join("xdg-cache");
+        let legacy = cache.join("larp").join("data");
+        let data = || default_data_dir_from(None, None, Some(cache.as_os_str()), None);
+        assert!(data().is_err(), "no data base and no data in the cache folder");
+        std::fs::create_dir_all(&legacy).expect("create legacy data dir");
+        assert_eq!(data().ok(), Some(legacy));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_new_data_folder_wins_once_it_exists() {
+        let root = scratch("both-data");
+        let home = root.join("home");
+        let legacy = home.join(".cache").join("larp").join("data");
+        let preferred = home.join(".local").join("share").join("larp").join("data");
+        std::fs::create_dir_all(&legacy).expect("create legacy data dir");
+        std::fs::create_dir_all(&preferred).expect("create preferred data dir");
+        let got = default_data_dir_from(None, None, None, Some(home.as_os_str()));
+        assert_eq!(got.ok(), Some(preferred));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
