@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn the_shadow_stream_outlives_the_original_destructor() {
-        let mut shadow = Box::new([0u64; 6]);
+        let shadow = Box::new([0u64; 6]);
         let stream = shadow.as_ptr() as u64;
         let buffer = vec![0u8; 16];
         STREAMS.lock().unwrap().push((shadow, buffer));

@@ -23,7 +23,7 @@ use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 mod convolution;
 mod fft;
@@ -79,7 +79,7 @@ fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
 
 pub struct Dsp {
     max_streams: u32,
-    active: Mutex<u32>,
+    active: Arc<Mutex<u32>>,
 }
 
 /// What activation describes.
@@ -103,7 +103,8 @@ pub struct Status {
 }
 
 pub struct Stream {
-    dsp: *mut Dsp,
+    // A disconnect can precede the last stream's deactivation.
+    active: Arc<Mutex<u32>>,
     frames: u32,
     channels: u32,
     /// Written by whichever thread completes a block, read by the title.
@@ -263,7 +264,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     );
     let dsp = Box::new(Dsp {
         max_streams,
-        active: Mutex::new(0),
+        active: Arc::new(Mutex::new(0)),
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
@@ -275,15 +276,6 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
         return E_INVALIDARG;
     }
     // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected once.
-    let active = *unsafe { &*dsp }.active.lock().unwrap_or_else(|e| e.into_inner());
-    if active != 0 {
-        // Its streams point at it, and deactivating one counts it down here:
-        // kept (a few bytes leak) so that stays safe. Each stream's blocks
-        // are waited for by its own deactivate.
-        tracing::warn!(active, "audio DSP: disconnected with streams still active; the connection is kept for them");
-        return S_OK;
-    }
-    // SAFETY: as above; no stream is left to use it.
     drop(unsafe { Box::from_raw(dsp) });
     S_OK
 }
@@ -325,7 +317,7 @@ pub extern "system" fn XDspActivate(
         channels,
         "audio DSP stream: activated"
     );
-    {
+    let active = {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
         let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,11 +325,12 @@ pub extern "system" fn XDspActivate(
             return E_OUTOFMEMORY;
         }
         *active += 1;
-    }
+        Arc::clone(&dsp.active)
+    };
     static IDS: AtomicU32 = AtomicU32::new(0);
     let convolution = ConvolutionState::from_desc(desc);
     let new = Box::new(Stream {
-        dsp,
+        active,
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(UnsafeCell::new(Status {
@@ -371,9 +364,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     wait_until_none(unsafe { &(*stream).in_flight }, "audio DSP: deactivate");
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
-    // SAFETY: the connection outlives its streams.
-    let dsp = unsafe { &*stream.dsp };
-    *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    *stream.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
     S_OK
 }
 
@@ -558,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn disconnecting_with_a_stream_active_keeps_the_connection_for_it() {
+    fn the_last_stream_releases_the_counter_after_an_early_disconnect() {
         let mut dsp_mem = vec![0u8; 0x1_0000];
         let mut dsp = std::ptr::null_mut();
         let hr = XDspConnectWithMaximumStreamLimit(dsp_mem.as_mut_ptr().cast(), dsp_mem.len() as u32, 1, 4, 2, &mut dsp);
@@ -568,13 +559,12 @@ mod tests {
         let mut status = std::ptr::null();
         let mut stream = std::ptr::null_mut();
         assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
-        // Out of order: the connection goes first. It is kept, so the stream's
-        // deactivate still counts down a live connection.
+        // SAFETY: the connection is live until the disconnect below.
+        let counter = Arc::downgrade(&unsafe { &*dsp }.active);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+        assert_eq!(*counter.upgrade().unwrap().lock().unwrap(), 1);
         assert_eq!(XDspDeactivate(stream), S_OK);
-        // SAFETY: kept by the disconnect above; no stream is left.
-        assert_eq!(*unsafe { &*dsp }.active.lock().unwrap(), 0);
-        assert_eq!(XDspDisconnect(dsp), S_OK);
+        assert!(counter.upgrade().is_none());
     }
 
     #[test]
