@@ -437,6 +437,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Alt",
     },
     ControlMeta {
+        key: "analog_trigger_toggle",
+        aliases: &["analogtriggertoggle"],
+        label: "Analog triggers toggle",
+        about: "Toggles partial LT/RT mode (Wheel or Up/Down: RT, Shift+Wheel or Left/Right: LT) for RPM and drill minigames.",
+        default_text: "F11",
+    },
+    ControlMeta {
         key: "right_stick_up",
         aliases: &["rightstickup"],
         label: "Right Stick Up",
@@ -1187,6 +1194,26 @@ fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()
     result
 }
 
+fn parse_analog_trigger_toggle(custom: &HashMap<String, String>) -> u8 {
+    let raw = custom
+        .get("analog_trigger_toggle")
+        .or_else(|| custom.get("analogtriggertoggle"))
+        .map(|s| s.trim());
+    match raw {
+        Some(s)
+            if s.is_empty()
+                || s.eq_ignore_ascii_case("none")
+                || s.eq_ignore_ascii_case("unbound")
+                || s.eq_ignore_ascii_case("off")
+                || s == "0" =>
+        {
+            0
+        }
+        Some(s) => parse_vk(s).unwrap_or(DEFAULT_ANALOG_TRIGGER_TOGGLE_VK),
+        None => DEFAULT_ANALOG_TRIGGER_TOGGLE_VK,
+    }
+}
+
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
@@ -1196,6 +1223,7 @@ fn sync_atomics(s: &LiveStore) {
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
+    ANALOG_TRIGGER_TOGGLE_VK.store(parse_analog_trigger_toggle(&s.entries), Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
 }
@@ -1338,19 +1366,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
-        let analog_toggle_vk = match custom.get("analog_trigger_toggle").map(|s| s.trim()) {
-            Some(s)
-                if s.is_empty()
-                    || s.eq_ignore_ascii_case("none")
-                    || s.eq_ignore_ascii_case("unbound")
-                    || s.eq_ignore_ascii_case("off")
-                    || s == "0" =>
-            {
-                0
-            }
-            Some(s) => parse_vk(s).unwrap_or(DEFAULT_ANALOG_TRIGGER_TOGGLE_VK),
-            None => DEFAULT_ANALOG_TRIGGER_TOGGLE_VK,
-        };
+        let analog_toggle_vk = parse_analog_trigger_toggle(&custom);
         let analog_ms = custom
             .get("analog_trigger_ms")
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -3421,6 +3437,7 @@ fn eval_buttons(
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
             || (direct_active && cfg.right_stick_mouse_vk == vk)
+            || ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed) == vk
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
@@ -3969,7 +3986,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // (Up/Down -> RT, Left/Right -> LT) and wheel (when outside map/radial wheel)
     // without touching normal driving or on-foot controls while off.
     let toggle_vk = ANALOG_TRIGGER_TOGGLE_VK.load(Ordering::Relaxed);
-    let toggle_held = toggle_vk != 0 && key_held(keys, toggle_vk);
+    let toggle_held = toggle_vk != 0 && bound_vk_held(keys, mb, toggle_vk);
     let (analog_active, analog_lt, analog_rt) = {
         let mut at = ANALOG_TRIGGERS.lock().unwrap_or_else(|e| e.into_inner());
         let wheel_delta = if at.active && !toggle_held && !map_open && !wheel_open {
@@ -6915,5 +6932,23 @@ mod tests {
             st.step(true, false, false, false, false, 0, false, 410_000, 1000),
             (false, 0.0, 0.0, true)
         );
+    }
+
+    #[test]
+    fn analog_trigger_toggle_is_in_f10_controls_and_parses_live_rebinds() {
+        let meta = CONTROLS
+            .iter()
+            .find(|m| m.key == "analog_trigger_toggle")
+            .expect("analog_trigger_toggle row in F10 Controls");
+        assert_eq!(meta.default_text, "F11");
+
+        let mut map = HashMap::new();
+        assert_eq!(parse_analog_trigger_toggle(&map), 0x7A);
+        map.insert("analog_trigger_toggle".to_owned(), "F6".to_owned());
+        assert_eq!(parse_analog_trigger_toggle(&map), 0x75);
+        map.insert("analog_trigger_toggle".to_owned(), "Mouse5".to_owned());
+        assert_eq!(parse_analog_trigger_toggle(&map), 0x06);
+        map.insert("analog_trigger_toggle".to_owned(), "none".to_owned());
+        assert_eq!(parse_analog_trigger_toggle(&map), 0);
     }
 }
