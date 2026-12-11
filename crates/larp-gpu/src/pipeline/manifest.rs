@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -76,6 +76,7 @@ const RUNTIME_ONLY: [&str; 27] = [
     // recording-thread count (`apps/larp` `subrender`): neither reaches a
     // pipeline's description, so live A/B of either keeps the manifest.
     "LARP_DSP_REVERB",
+    "LARP_AUDIO_ASYNC",
     "LARP_SUBRENDER_WORKERS",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
@@ -90,6 +91,23 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_CONTROLS",
     "LARP_PROMPTS",
     "LARP_MOUSE_CAMERA",
+    "LARP_LIVE_RIGHT_STICK",
+    "LARP_MAP_MOUSE",
+    "LARP_SCROLL_SCOPE_ZOOM",
+    "LARP_ADS_SENS",
+    "LARP_FLIGHT_MOUSE",
+    "LARP_LMB_MELEE",
+    "LARP_MAP_DRAG_INVERT",
+    "LARP_MAP_DRAG_SENS",
+    "LARP_MAP_WHEEL_INVERT",
+    "LARP_MOUSE_CAMERA_SENS",
+    "LARP_MOUSE_INVERT_Y",
+    "LARP_MOUSE_SENS",
+    "LARP_STICK_DRAG_RANGE",
+    "LARP_WALK_KEY",
+    "LARP_WALK_SCALE",
+    "LARP_WHEEL_RADIAL_PANELS",
+    "LARP_WHEEL_SCROLL_INVERT",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
 ];
@@ -744,6 +762,7 @@ mod tests {
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
+            ("LARP_AUDIO_ASYNC", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
         ] {
             let mut recording = base.clone();
@@ -770,6 +789,9 @@ mod tests {
             ("LARP_PROMPTS", "xbox"),
             ("LARP_PROMPTS", "playstation"),
             ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_LIVE_RIGHT_STICK", "1"),
+            ("LARP_MAP_MOUSE", "wheel"),
+            ("LARP_SCROLL_SCOPE_ZOOM", "1"),
             ("LARP_KEYBOARD_DRIVING", "1"),
             ("LARP_VEHICLE_AUTO_CENTER", "0"),
         ] {

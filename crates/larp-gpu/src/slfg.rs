@@ -437,6 +437,14 @@ fn recomposition_waits_for_a_run_of_interfaces_and_stops_at_once() {
     assert!(wants_recomposition(1, true));
 }
 
+#[test]
+fn a_missing_frame_breaks_the_ui_run_even_when_generation_is_already_off() {
+    let mut state = State { ui_run: RECOMPOSE_AFTER - 1, ..State::default() };
+    switch(&Functions::default(), &mut state, false, 3, [1920, 1080]);
+    assert_eq!(state.ui_run, 0);
+    assert!(!wants_recomposition(state.ui_run + 1, state.recompose));
+}
+
 /// The format of the frames without the interface (`DXGI_FORMAT`), 0 before
 /// the first is drawn: `hud_less_buffer_format` for `slDLSSGSetOptions`.
 fn hudless_format() -> u32 {
@@ -1443,9 +1451,13 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+    let on = on && wanted != 0;
+    // A missing Reflex frame or token bypasses the normal UI tag count.
+    if !on {
+        state.ui_run = 0;
+    }
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = on && wanted != 0;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -1623,6 +1635,8 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.ui_run = 0;
+        s.recompose = false;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);
