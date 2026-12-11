@@ -473,40 +473,6 @@ fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
     }
 }
 
-/// Whether block `a` dominates block `b` (both reached; see [`Tree::idom`]).
-fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
-    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
-        return false;
-    }
-    let mut cur = b;
-    loop {
-        if cur == a {
-            return true;
-        }
-        if cur == 0 {
-            return false;
-        }
-        cur = idom[cur];
-    }
-}
-
-/// [`HOIST`]: the shape of a handle and of the instructions its index is
-/// made from, so that copies in different blocks compare equal. A value
-/// [`Module::hoistable_index`] does not look through stays itself
-/// ([`HandleSig::Inst`]).
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum HandleSig {
-    Global(u32),
-    Func(u32),
-    Int(u32, u64),
-    Const(u32),
-    Inst(u32),
-    Bin(u8, Ty, Box<HandleSig>, Box<HandleSig>),
-    Cast(u8, Ty, Box<HandleSig>),
-    Extract(Box<HandleSig>, u32),
-    Call(u32, Vec<HandleSig>),
-}
-
 /// A natural loop: its header and the blocks that reach a back edge to it
 /// without passing it.
 struct NaturalLoop {
