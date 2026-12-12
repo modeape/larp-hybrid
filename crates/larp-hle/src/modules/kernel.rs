@@ -279,6 +279,11 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    // A clean exit owes the next start what `lifecycle::end` does (the
+    // Safe Mode crash marker's clear); an error code leaves it.
+    if code == 0 {
+        super::lifecycle::run_orderly_shutdown_hooks();
+    }
     super::gameinput::shutdown();
     crate::playtime::checkpoint();
     // Compiled host pipelines kept for the next run, as at the window's
@@ -376,6 +381,9 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        if code == 0 {
+            super::lifecycle::run_orderly_shutdown_hooks();
+        }
         crate::playtime::checkpoint();
         super::gameinput::shutdown();
         // Compiled host pipelines kept for the next run, as at the title's

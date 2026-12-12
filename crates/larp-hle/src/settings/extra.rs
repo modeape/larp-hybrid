@@ -584,6 +584,7 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// this run goes on, and nothing of its end (the pipelines' save) is done.
 pub(super) fn restart() -> bool {
     restart_with(crate::modules::lifecycle::spawn_after_us, || {
+        crate::modules::lifecycle::run_orderly_shutdown_hooks();
         crate::modules::gameinput::shutdown();
         larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_secs(20));
         std::process::exit(0);

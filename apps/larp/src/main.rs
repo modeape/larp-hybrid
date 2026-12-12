@@ -360,6 +360,12 @@ fn main() -> Result<()> {
             // consumed here, before the title: it forces Safe Mode once for
             // this exact executable. A marker from another build, or a
             // truncated/corrupt one, is cleared and does not.
+            //
+            // A relaunched or restarted run waits here for the run it
+            // replaces to end first, so it reads the marker only after that
+            // run's orderly end has cleared it (`run` waiting again is a
+            // no-op).
+            larp_hle::modules::lifecycle::wait_for_previous();
             let cache_dir = larp_core::Config::load()?.cache_dir;
             let marker = execute
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
