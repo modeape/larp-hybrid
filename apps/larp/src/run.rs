@@ -48,7 +48,7 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
-    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    crate::open_shader_replacements()?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     // Keep an owner in this scope until the watchdog guard has joined its worker.

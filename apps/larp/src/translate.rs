@@ -176,7 +176,7 @@ pub fn run(
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
-    shader_replace::open().map_err(anyhow::Error::msg)?;
+    crate::open_shader_replacements()?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {

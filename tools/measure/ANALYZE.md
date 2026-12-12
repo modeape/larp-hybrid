@@ -40,3 +40,29 @@ the report uses the shorter one to check how much of the requested window was ca
 
 Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
 hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.
+
+## Memory-pressure correlation
+
+**sample_memory.py** records the running process's private bytes and working set together with
+system commit headroom, available physical memory, page-in rates, and disk-read counters.
+It uses Windows' English PDH counter API, so its CSV headers stay stable on localized Windows
+installations. Python 3.10+ and Windows 10+ are required.
+
+Get the PID of the intended larp.exe process from Task Manager's **Details** tab, then capture
+during the same run as the log:
+
+```powershell
+python tools/measure/sample_memory.py --pid 12345 --duration-sec 300 --interval-ms 1000 --out measure-out/run.memory.csv
+python tools/measure/correlate_memory.py path/to/play.log measure-out/run.memory.csv --window-seconds 2 --output measure-out/run.memory.correlation.json
+```
+
+The sampler also writes a .summary.json beside the CSV. The correlator redacts log messages
+before writing JSON and attaches only the nearest sample inside the requested time window.
+Missing counters and out-of-window samples remain null; they are never treated as zero.
+
+Standard PDH/PerfMon CSV input recognizes English counter names and the German names covered
+by the regression fixture. Other translated headers are not inferred; if no supported names
+match, the file is rejected with a collection hint. Use sample_memory.py on other localized
+Windows installations for its stable, language-independent schema. PDH's recorded Windows
+timezone bias is honored; other CSVs with naive local timestamps require an explicit
+--timezone-offset such as +03:00.

@@ -41,6 +41,7 @@ mod nvprofile;
 mod pieces;
 mod recommend;
 mod run;
+mod safe_mode;
 mod shader;
 mod startup_report;
 mod subrender;
@@ -53,6 +54,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+fn open_shader_replacements() -> Result<()> {
+    let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
+    larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
+}
 
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
@@ -184,6 +190,15 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         card_budget: Option<u64>,
+        /// Crash recovery: no mods, no MFG Unlocker, no frame generation,
+        /// windowed, a separate pipeline cache, and conservative budgets.
+        /// Also `LARP_SAFE_MODE=1`.
+        #[arg(long)]
+        safe: bool,
+        /// `--safe` and no upscaler and no replacement shaders. Also
+        /// `LARP_SAFE_STRICT=1`.
+        #[arg(long)]
+        safe_strict: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -262,7 +277,7 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
@@ -329,10 +344,47 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            safe,
+            safe_strict,
             title_args,
         } => {
             // The log's first lines: which larp this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // Safe Mode first: its environment overrides must be in place
+            // before the settings menu's choices (which read and write the
+            // environment), the advisor, the mods, or the title. Budgets
+            // and a console given on the command line are kept; the plan
+            // carries the values in effect either way.
+            //
+            // The crash marker from an unclean previous run is read and
+            // consumed here, before the title: it forces Safe Mode once for
+            // this exact executable. A marker from another build, or a
+            // truncated/corrupt one, is cleared and does not.
+            let cache_dir = larp_core::Config::load()?.cache_dir;
+            let marker = execute
+                .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
+                .flatten();
+            let previous_crash = marker
+                .as_ref()
+                .is_some_and(safe_mode::CrashMarker::take_previous);
+            let (env_safe, env_strict) = safe_mode::from_env();
+            let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
+            let strict_requested = safe_strict || env_strict;
+            let (console, stream_budget, card_budget) = if safe_requested {
+                let mut plan = safe_mode::plan(
+                    safe_requested,
+                    strict_requested,
+                    &cache_dir,
+                    safe_mode::Given { console, stream_budget, card_budget },
+                );
+                if previous_crash {
+                    plan = plan.from_previous_crash();
+                }
+                safe_mode::apply(&plan);
+                (plan.console, plan.stream_budget, plan.card_budget)
+            } else {
+                (console, stream_budget, card_budget)
+            };
             // Save the real executable path, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a
             // `winmm.dll` proxy beside larp.exe as its own dependency.
@@ -365,7 +417,19 @@ fn main() -> Result<()> {
                 );
                 mods::load_all(host);
             }
-            run::run(
+            // Armed only for an executing run; `run` returning (Ok or Err)
+            // is a clean exit, so the marker goes. A killed process leaves
+            // it for the next start. An orderly title close ends the process
+            // through `TerminateProcess`, which skips the cleanup after `run`
+            // returns, so the clear is also registered to run when the
+            // shutdown begins: a normal window close must not force Safe
+            // Mode on the next launch.
+            if let Some(marker) = &marker {
+                marker.arm();
+                let marker = marker.clone();
+                larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(move || marker.clear()));
+            }
+            let result = run::run(
                 &exe,
                 unimplemented,
                 strict,
@@ -374,7 +438,11 @@ fn main() -> Result<()> {
                 stream_budget,
                 card_budget,
                 &title_args,
-            )
+            );
+            if let Some(marker) = &marker {
+                marker.clear();
+            }
+            result
         }
         Command::Recommend { exe, apply } => {
             #[cfg(windows)]
@@ -443,6 +511,13 @@ mod tests {
         assert!(parse_budget_mb("0").is_err());
         assert!(parse_budget_mb("1048577").is_err());
         assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn run_accepts_the_safe_mode_flags() {
+        for flags in [["--safe"], ["--safe-strict"]] {
+            assert!(Cli::try_parse_from(["larp", "run", "game.exe", flags[0]]).is_ok(), "{flags:?}");
+        }
     }
 
     #[test]

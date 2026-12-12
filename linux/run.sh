@@ -262,7 +262,13 @@ case "$GPU_VENDOR" in
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
         export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
-        export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
+        # The generator is left unnamed on purpose: one named here is never
+        # replaced when it fails, and DLSS's cannot generate on RTX 20/30 (it
+        # needs an RTX 40 or newer card; NGX answers 0xBAD00001
+        # FeatureNotSupported), so naming it leaves frame generation off for
+        # the whole run. Unnamed, the layer takes DLSS's where it can generate
+        # and FSR's where it cannot. Name one here
+        # (LARP_FRAME_GENERATOR=dlss|fsr|mvfg|ditto) to pin it.
         dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll")
       fi
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssd.dll" ]]; then
