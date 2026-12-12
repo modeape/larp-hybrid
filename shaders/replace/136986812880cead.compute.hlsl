@@ -279,6 +279,9 @@ void light(Cbv e, Buffer<float4> colours, uint i, float3 q, inout float3 s)
     s = ns;
 }
 
+// [WaveSize(32)]: host waves of 32 lanes on every card, as on NVIDIA, where this was made and tested
+// (an AMD card would otherwise be free to run it in waves of 64).
+[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {

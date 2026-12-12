@@ -23,7 +23,8 @@
 //!
 //! `LARP_BYTE_VIEWS=0` makes every buffer view by element, as on a device
 //! without them, so a device removal that goes with this path can be told
-//! from one that does not (a view ending past 4 GiB is then refused again).
+//! from one that does not (a view ending past 4 GiB is then made null, as on
+//! any device without byte offset views; see [`srv`]).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -38,6 +39,9 @@ const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
+/// The last byte a view by element may end at on Microsoft's runtime (measured: a raw view
+/// ending at 0xFFFFFFC0 is taken, one ending at 0xFFFFFFF0 is not; see the module notes).
+const LIMIT: u64 = 0xFFFF_FFC0;
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` with its `D3D12_BUFFER_SRV_BYTE_OFFSET`.
 #[repr(C)]
@@ -111,6 +115,15 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Where a buffer view by element of `count` elements from `first`, each of
+/// `element` bytes, ends, in bytes; the title's numbers, so saturated, never
+/// wrapped (a wrapped end would look like one inside the first 4 GiB).
+fn view_end(first: u64, count: u32, element: u64) -> u64 {
+    first
+        .saturating_add(u64::from(count))
+        .saturating_mul(element)
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -124,6 +137,31 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // By element (a device without byte offset views, AMD RDNA 2 among them): a view that
+        // ends past the buffer's first 4 GiB is one Microsoft's runtime does not take (see the
+        // module notes); on such a device it removed the device or left a view that faulted.
+        // It is made a null view instead, said once. Not under Wine: vkd3d-proton takes a view
+        // by element anywhere in the buffer (module notes), so it is made as before there.
+        // (From iceboerg00/larp-amd 05e41403.)
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        let end = view_end(view.FirstElement, view.NumElements, element);
+        if element > 0 && end > LIMIT && !crate::host::on_wine() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    end = format_args!("{end:#x}"),
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
+                );
+            });
+            // SAFETY: a null view of the same kind into a slot of a heap of ours.
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(desc), at) };
+            crate::shows::wrote(at, None, "as a null buffer view");
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
@@ -158,5 +196,17 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod view_end_tests {
+    /// The end of a view by element, saturated where the title's numbers
+    /// would wrap.
+    #[test]
+    fn a_view_end_saturates() {
+        assert_eq!(super::view_end(0, 10, 16), 160);
+        assert_eq!(super::view_end(u64::MAX, 1, 4), u64::MAX);
+        assert_eq!(super::view_end(1 << 62, 1, 8), u64::MAX);
     }
 }

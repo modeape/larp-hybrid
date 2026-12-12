@@ -92,7 +92,7 @@ fn register_compute(container: &[u8]) -> Arc<Shader> {
     let shader = Arc::clone(&pipeline(out).shaders[0]);
     assert_eq!(release(out), 0);
     assert!(
-        shader.container.as_slice() == container,
+        &*shader.container == container,
         "registered bytes differ from input"
     );
     shader
@@ -160,7 +160,7 @@ fn catalog_shares_registered_shader_payloads() {
             let owner = &live[saved];
             assert_eq!(&hash.to_hex()[..16], owner.hash);
             assert!(
-                original == owner.container.as_slice(),
+                original == &*owner.container,
                 "stored container {saved} differs from input"
             );
             saved += 1;

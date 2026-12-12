@@ -17,7 +17,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 mod stripes;
-use stripes::Stripes;
+use stripes::{Stripes, mode_from};
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<std::collections::HashMap<u32, Vec<(u32, u64)>>>);
@@ -321,10 +321,53 @@ pub(crate) fn probe_view_limit() {
                         NodeMask: 0,
                     })
             };
+            if let Err(error) = &made {
+                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+                // SAFETY: options is the correctly sized writable options structure.
+                let reported = unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                };
+                let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+                // SAFETY: limits is the correctly sized writable options19 structure.
+                let limits_reported = unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS19,
+                        (&raw mut limits).cast(),
+                        size_of_val(&limits) as u32,
+                    )
+                };
+                tracing::info!(
+                    views = count,
+                    hresult = format_args!("{:#010x}", error.code().0 as u32),
+                    resource_binding_tier = ?reported.ok().map(|_| options.ResourceBindingTier.0),
+                    max_view_descriptors = ?limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
+                    "host shader-visible descriptor heap allocation failed"
+                );
+            }
             made.map(drop)
         };
+        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
+        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
+        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
+        // those slots so lighting & RT shadows read garbage and rendered pitch black!
+        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
+        let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
+        // Other vendors keep the larger heap when every replacement has its
+        // variant for it (as before the port).
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let (views, uncapped_probe_hresult) = if missing_wide_variants == 0 {
+        let wide_ok = missing_wide_variants == 0 && !host.is_amd();
+        if uncapped && missing_wide_variants > 0 {
+            tracing::warn!(
+                missing_wide_variants,
+                "LARP_VIEW_HEAP=uncapped: {missing_wide_variants} replacement shaders have no variant for the larger heap; \
+                 lighting can render wrong with them"
+            );
+        }
+        let (views, uncapped_probe_hresult) = if uncapped || wide_ok {
             match fits(UNCAPPED_VIEWS) {
                 Ok(()) => (UNCAPPED_VIEWS, None),
                 Err(error) => (PORTABLE_VIEWS, Some(error.code())),
@@ -537,10 +580,7 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let mode = mode_from(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
@@ -588,10 +628,11 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Every title slot
+        // starts null instead (for sampler heaps, leave the linear fallback
+        // slots in `count..size` intact).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -609,14 +650,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -629,14 +673,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -649,6 +693,22 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// Number of initial slots `fill_null` makes null: a view heap's every slot;
+/// a sampler heap's title slots only, as `count..size` already holds the
+/// linear fallback samplers written when the heap is made.
+#[inline]
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+/// Staging block size for `fill_null`: at most 64K descriptors, and no more
+/// than the slots filled (a 2,048-slot sampler heap gets a 2,048-slot block,
+/// not a 64K one).
+#[inline]
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
 }
 
 /// A plain point sampler at `at`.
@@ -2217,7 +2277,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), found.take(), true);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -4077,15 +4137,16 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), false)
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
-/// (`crate::texevents` `lookup`; a title slot's making: what
+/// (`crate::texevents` `lookup`; a title slot's making, `judged`: what
 /// `crate::texevents::hold` judged).
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    judged: bool,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -4118,9 +4179,98 @@ fn make_event_found(
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    // The view's age at this write (`crate::texevents::view_age`): a view
+    // first made here is noted now. A title slot's is counted by its age
+    // (lists already on the card read the slot); a view first made in a
+    // list's own slot is counted apart (only lists recorded after this
+    // read that slot, `super::stage`).
+    if crate::texevents::view_age_watched() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        // (A view made after a note that none would be, which the same
+        // checks above rule out, is noted as made now and counted young.)
+        let stamp = match hosted.view_note(&words) {
+            Some(crate::texevents::ViewNote::Made(stamp)) => Some(stamp),
+            Some(crate::texevents::ViewNote::NoView) | None => None,
+        };
+        if stamp.is_none() {
+            hosted.view_noted(&words, crate::texevents::ViewNote::Made(started));
+        }
+        if judged {
+            let age = if finished >= started {
+                2
+            } else if stamp.is_some_and(|s| finished >= s) {
+                0
+            } else {
+                1
+            };
+            crate::texevents::VIEW_AGES[age].fetch_add(1, Relaxed);
+        } else if stamp.is_none() {
+            crate::texevents::VIEWS_BY_LISTS.fetch_add(1, Relaxed);
+        }
+    }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
+
+/// The host view a slot's record of `hosted` with the view `words` is made
+/// of ([`make_event_found`]), made now in a slot of a heap no list reads,
+/// if it was not made yet (`crate::texevents::view_age`): the host keeps a
+/// texture's views by description, so the slot's write later finds this
+/// one. Noted with the number of the last submission started; words that
+/// slot's write makes no view of (the same checks) are noted so
+/// (`crate::texevents::ViewNote::NoView`), and checked again at every
+/// call: a view made of them after all is noted as made then. Left without
+/// a note only if the view could not be made here: a title slot then waits
+/// and this is tried again (`crate::texevents::hold`). `by`: who asks, if
+/// the texture is made now.
+pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: crate::texevents::Maker) {
+    struct Scratch(ID3D12DescriptorHeap);
+    // SAFETY: D3D12 heaps are free-threaded; the slot is written under the lock.
+    unsafe impl Send for Scratch {}
+    static SCRATCH: std::sync::Mutex<Option<Scratch>> = std::sync::Mutex::new(None);
+    use crate::texevents::ViewNote;
+    if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let Some(texture) = hosted.texture(by) else {
+        hosted.view_noted(words, ViewNote::NoView);
+        return;
+    };
+    let mut desc = srv_desc(words);
+    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+        hosted.view_noted(words, ViewNote::NoView);
+        return;
+    }
+    let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
+        return;
+    }
+    if scratch.is_none() {
+        // SAFETY: a plain heap of one view, not shader visible.
+        let heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        };
+        let Ok(heap) = heap else { return };
+        *scratch = Some(Scratch(heap));
+    }
+    let Some(Scratch(heap)) = scratch.as_ref() else { return };
+    // SAFETY: a live texture and the scratch heap's one slot, under its lock.
+    unsafe {
+        host.device.CreateShaderResourceView(texture, Some(&desc), heap.GetCPUDescriptorHandleForHeapStart());
+    }
+    hosted.view_noted(words, ViewNote::Made(crate::host::started()));
+    PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Views made ahead by [`preview`].
+pub(crate) static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use); one in another
@@ -5833,6 +5983,38 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    #[test]
+    fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
+        assert_eq!(null_fill_count(true, 128, 2048), 128);
+        assert_eq!(null_fill_count(true, 0, 2048), 0);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(2048), 2048);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+
+    /// Sampler heaps of fewer title slots than the host's size (the linear
+    /// fallbacks after them), of exactly that size, and with no title slot,
+    /// made with the debug layer on: the null fill of the title slots says
+    /// nothing to the layer. Run alone: the host is made with the layer on.
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
+    fn sampler_heaps_null_fill_their_title_slots_without_validation_messages() {
+        // SAFETY: set before the host is made, on the one test thread that uses it.
+        unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
+        let host = host().expect("a D3D12 host");
+        let _ = host.log_messages();
+        for count in [128, SAMPLERS, 0] {
+            let heap = HostHeap::new(true, count).expect("a host sampler heap");
+            assert_eq!(host.log_messages(), None, "sampler heap of {count} title slots");
+            drop(heap);
+        }
+        // SAFETY: the device made above.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     #[test]

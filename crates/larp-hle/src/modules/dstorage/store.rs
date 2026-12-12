@@ -44,7 +44,7 @@ use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 pub(crate) fn check() -> bool {
     static CHECK: OnceLock<bool> = OnceLock::new();
     cfg!(feature = "diagnostics")
-        && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v == "1"))
+        && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
 }
 
 const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";

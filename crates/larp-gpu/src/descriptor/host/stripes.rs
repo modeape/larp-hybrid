@@ -5,6 +5,14 @@
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
 // reader, writer, eviction check and try-lock must choose the same stripe.
+/// The mode `LARP_DESCRIPTOR_STRIPES`'s value `value` asks for: the number
+/// it parses to, once its surrounding spaces are gone (cmd keeps the one
+/// after `set LARP_DESCRIPTOR_STRIPES=1 && ...`, which would otherwise fail
+/// to parse and read as mode 0), or 0 when unset or not a number.
+pub(super) fn mode_from(value: Option<&str>) -> u8 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
 pub(super) struct Stripes {
     bits: u32,
     hash: bool,
@@ -77,5 +85,19 @@ mod tests {
         }
         assert_eq!(Stripes::new(1_000_000, 1).len(), 1024);
         assert_eq!(Stripes::new(1_000_000, 2).len(), 16384);
+    }
+
+    #[test]
+    fn descriptor_stripes_mode_is_the_trimmed_number_or_zero() {
+        // The trailing space cmd keeps after `set LARP_DESCRIPTOR_STRIPES=1 && ...`
+        // must not fail the parse and fall back to mode 0.
+        assert_eq!(mode_from(Some("1 ")), 1);
+        assert_eq!(mode_from(Some(" 1")), 1);
+        assert_eq!(mode_from(Some(" 2 ")), 2);
+        assert_eq!(mode_from(Some("0 ")), 0);
+        assert_eq!(mode_from(None), 0);
+        assert_eq!(mode_from(Some("")), 0);
+        assert_eq!(mode_from(Some("soon")), 0);
+        assert_eq!(mode_from(Some("1 2")), 0);
     }
 }

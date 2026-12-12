@@ -4,7 +4,7 @@ Thank you for helping improve `larp`! Because this project moves fast across Win
 
 ## Pull Request Rules
 1. **Keep PRs small and focused.** One PR = one bug fix, optimization, or feature. Large multi-feature PRs are hard to bisect and will be asked to split.
-2. **Never break Windows NVIDIA Stable (`main`).** Any AMD-only or Linux/Wine-only workaround must be cleanly vendor-gated (`is_amd()`, `on_wine()`) or target `amd-test` / `linux-test`.
+2. **Never break Windows NVIDIA Stable (`main`).** A change that is correct and no slower everywhere ships everywhere. A workaround is gated on the property that causes the problem (a driver behaviour, a device feature or limit, a vkd3d-proton behaviour); `on_wine()` / `is_amd()` only when Wine or the vendor itself is the cause. AMD-only work may also target `amd-test`; Linux work targets `main`.
 3. **State cache impact honestly.** Any change to `crates/larp-shader/` or `shaders/` invalidates users' compiled shader/pipeline caches — note `NONE`, `PARTIAL`, or `FULL` in the PR template.
 4. **Add tests and report real hardware honestly.** Always run:
    ```pwsh
@@ -28,7 +28,7 @@ If a change touches GPU cache paths, also run `cargo test -p larp-gpu legacy_win
 ## Becoming a Triage or Subsystem Maintainer
 Active contributors with a track record of clean, well-tested PRs or accurate log triage may be invited to:
 1. **Triage role:** label issues, request missing `zip-logs`, close verified duplicates.
-2. **Subsystem Reviewer / Maintainer:** review PRs in your area of expertise (GPU/D3D12, Shaders, AMD, Linux/Proton, Audio, Input). All merges to `main`, `amd-test`, and `linux-test` require green CI and PR review; release tags (`v*`) remain repository-admin only.
+2. **Subsystem Reviewer / Maintainer:** review PRs in your area of expertise (GPU/D3D12, Shaders, AMD, Linux/Proton, Audio, Input). All merges to `main` and `amd-test` require green CI and PR review; release tags (`v*`) remain repository-admin only.
 
 ### Maintainer Triage Queues
 - **New issues to triage:** `is:issue is:open label:triage`

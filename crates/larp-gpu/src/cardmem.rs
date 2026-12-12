@@ -457,8 +457,9 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
+/// title's resources share pages (`crate::poolheap`): on a UMA host (its
+/// card memory is the system's) and on a card whose budget is under
+/// [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
 /// says it for the run, whatever the card.
@@ -470,7 +471,13 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => {
+            if crate::host::is_uma_if_ready() {
+                *BY_BUDGET.get_or_init(|| true)
+            } else {
+                figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER))
+            }
+        }
     })
 }
 
@@ -482,11 +489,7 @@ pub(crate) fn share_pool() -> bool {
 /// the run, whatever the card.
 pub(crate) fn pack_copies() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
+        std::sync::LazyLock::new(|| pack_copies_asked(std::env::var("LARP_PACK_COPIES").ok().as_deref()));
     // By the first figures there are, and then for the run, as
     // [`share_pool`].
     static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -498,6 +501,19 @@ pub(crate) fn pack_copies() -> bool {
             })
         }),
     })
+}
+
+/// What `LARP_PACK_COPIES`'s value `value` asks for: `1` packs, `0` does
+/// not, and anything else (unset or not text included) leaves it to the
+/// card. The spaces around the word are gone first: cmd keeps the one after
+/// `set LARP_PACK_COPIES=1 && ...`, which would otherwise read as the card's
+/// rule. No other word is taken, as before (`on` included).
+fn pack_copies_asked(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
 }
 
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
@@ -630,6 +646,19 @@ mod tests {
         assert!(!packs_on(true, true, gb(6) + (512 << 20)));
         assert!(!packs_on(true, true, gb(10) - 1));
         assert!(!packs_on(false, true, gb(6)));
+    }
+
+    #[test]
+    fn pack_copies_asked_is_trimmed_one_or_zero_only() {
+        // `1` and `0`, the spaces around them gone (cmd keeps the trailing
+        // one after `set LARP_PACK_COPIES=1 && ...`).
+        for (value, asked) in [("1", true), ("1 ", true), (" 1 ", true), ("0", false), ("0 ", false), (" 0", false)] {
+            assert_eq!(pack_copies_asked(Some(value)), Some(asked), "{value:?}");
+        }
+        // Nothing else is taken: the card's rule decides, as before.
+        for value in [None, Some(""), Some("   "), Some("on"), Some("true"), Some("2"), Some("11")] {
+            assert_eq!(pack_copies_asked(value), None, "{value:?}");
+        }
     }
 
     #[test]

@@ -34,6 +34,21 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// When the last frame began, for even pacing ([`even_pacing`]).
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
+/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_EVEN_PACING");
+        if on {
+            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+        }
+        on
+    })
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -107,6 +122,11 @@ pub(crate) extern "system" fn set_interval(
     });
     restart(c, interval);
     S_OK
+}
+
+/// The clock's interval now (a sixtieth before the title set one).
+fn clock_interval() -> Duration {
+    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -183,7 +203,18 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+    let even = origin && even_pacing() && limit >= clock_interval();
+    if even {
+        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval after the last one
+        // began, or at once if it is late, but never sooner. On the grid a late frame is
+        // followed by one begun at once to catch up (presents 14 ms apart after 45 ms ones at a
+        // 33 ms cap), which frame generation shows as a judder.
+        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+    } else if limit >= wait
+        && tick > last(kind).load(Ordering::Relaxed) + 1
+    {
         tick -= 1;
         wait = Duration::ZERO;
     }
@@ -194,6 +225,14 @@ pub(crate) extern "system" fn wait(
     } else {
         std::thread::sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if even {
+            // The begin kept on the even schedule when on time (the sleep's few hundred
+            // microseconds over do not add up), moved to now when late.
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            let target = begun.map_or(now, |b| b + clock_interval());
+            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]
@@ -231,7 +270,7 @@ pub(crate) extern "system" fn wait(
     hr
 }
 
-/// Device method: no statistics are kept, so none are returned.
+/// Device method: no statistics are kept. The GDK reports unavailable records with S_FALSE.
 pub(crate) extern "system" fn statistics(
     _: This,
     _token: u64,
@@ -243,12 +282,22 @@ pub(crate) extern "system" fn statistics(
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
     }
-    S_OK
+    S_FALSE
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_frame_statistics_are_unavailable_and_leave_output_untouched() {
+        let mut count = 1;
+        let mut out = [0xa5; 64];
+        let status = statistics(std::ptr::null(), 1, 0x11100, &mut count, out.as_mut_ptr());
+        assert_eq!(status, S_FALSE);
+        assert_eq!(count, 0);
+        assert_eq!(out, [0xa5; 64]);
+    }
 
     #[test]
     fn the_cap_paces_in_place_of_a_stale_interval() {

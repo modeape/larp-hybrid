@@ -664,23 +664,14 @@ mod tests {
             let _one = crate::emit::host::GPU_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let mut ran = 0;
-            for (label, warp) in [("hardware", false), ("warp", true)] {
-                let host = match device(warp) {
-                    Ok(host) => host,
-                    Err(e) => {
-                        eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                        continue;
-                    }
-                };
-                let got = run_dwords(&host, shader, cases, dwords_per_case)
-                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+            crate::emit::buffer_tests::run_on_capable_backends(device, |label, host| {
+                let got = run_dwords(host, shader, cases, dwords_per_case)?;
                 for (idx, val) in got.iter().enumerate() {
                     check(label, idx, val);
                 }
-                ran += 1;
-            }
-            assert!(ran > 0, "no SM 6.6 device");
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
         }
 
         #[test]

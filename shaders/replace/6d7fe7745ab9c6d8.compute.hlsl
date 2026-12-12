@@ -129,6 +129,8 @@ struct BindlessCBV_1_1_1
     float4 _m0[4096];
 };
 
+#include "view_heap_layout.hlsli"
+
 ByteAddressBuffer _50 : register(t252, space1);
 // The host top level of structure view 0 (table at root parameter 1, +0x20: sites 1, 3, 5, 6).
 RaytracingAccelerationStructure scene0 : register(t248, space1);

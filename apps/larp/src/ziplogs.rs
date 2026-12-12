@@ -335,13 +335,17 @@ pub(crate) fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+fn text_entry(zip_name: String, path: &Path) -> io::Result<(String, Vec<u8>)> {
+    let bytes = fs::read(path)?;
+    Ok((zip_name, redact(&decode_text(&bytes), own_profile()).into_bytes()))
+}
+
 /// Adds the file at `path`, decoded ([`decode_text`]) and redacted
 /// ([`redact`]), to `entries` as `zip_name`; a file that cannot be
 /// read is left out.
 fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
-    if let Ok(bytes) = fs::read(path) {
-        let clean = redact(&decode_text(&bytes), own_profile());
-        entries.push((zip_name, clean.into_bytes()));
+    if let Ok(entry) = text_entry(zip_name, path) {
+        entries.push(entry);
     }
 }
 
@@ -613,7 +617,28 @@ fn add_pipeline_notes(entries: &mut Vec<(String, Vec<u8>)>, dirs: &[PathBuf]) {
     }
 }
 
-fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
+fn add_logs(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    root: &Path,
+    bin_dir: &Path,
+    play_log: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<()> {
+    let selected = if let Some(path) = play_log {
+        anyhow::ensure!(path.is_file(), "play log is not a regular file: {}", path.display());
+        entries.push(text_entry("launcher/play.log".into(), path)
+            .with_context(|| format!("reading the launcher play log {}", path.display()))?);
+        Some(path.canonicalize()?)
+    } else {
+        None
+    };
+    let stall = data_dir
+        .and_then(|dir| dir.join("stalls.log").canonicalize().ok())
+        .filter(|path| path.is_file() && Some(path) != selected.as_ref());
+    if let Some(path) = &stall {
+        add_text_file(entries, "data/stalls.log".into(), path);
+    }
+    let selected_logs = [selected, stall];
     for (dir, prefix) in [
         (root.join("logs"), "logs"),
         (bin_dir.join("logs"), "bin/logs"),
@@ -622,6 +647,11 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if p.is_file() && is_log_text(&p) {
+                    if selected_logs.iter().any(Option::is_some)
+                        && p.canonicalize().is_ok_and(|file| selected_logs.contains(&Some(file)))
+                    {
+                        continue;
+                    }
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
                         add_text_file(entries, format!("{prefix}/{name}"), &p);
                     }
@@ -629,15 +659,20 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
             }
         }
     }
+    Ok(())
 }
 
-pub fn run() -> Result<()> {
+pub fn run(play_log: Option<&Path>) -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
+    // The data folder larp uses, and whether `LARP_DATA_DIR` names it, read
+    // as larp reads the variable (spaces and quotes trimmed, empty = unset).
+    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
+    let explicit_data = larp_core::config::env_path("LARP_DATA_DIR");
     let mut entries = Vec::new();
-    add_logs(&mut entries, root, bin_dir);
+    add_logs(&mut entries, root, bin_dir, play_log, explicit_data.as_deref())?;
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini, and the package's build note
@@ -647,10 +682,6 @@ pub fn run() -> Result<()> {
             add_file(name.to_owned(), &path);
         }
     }
-    // The data folder larp uses, and whether `LARP_DATA_DIR` names it, read
-    // as larp reads the variable (spaces and quotes trimmed, empty = unset).
-    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
-    let env_set = larp_core::config::env_path("LARP_DATA_DIR").is_some();
     let explicit = std::env::var("LARP_CONTROLS_INI").ok();
     let cwd = std::env::current_dir().ok();
     let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
@@ -661,7 +692,7 @@ pub fn run() -> Result<()> {
     }
 
     // 3. data\*\crashes.log & settings.ini
-    for (prefix, data_dir) in data_dirs(configured, env_set, root) {
+    for (prefix, data_dir) in data_dirs(configured, explicit_data.is_some(), root) {
         if let Ok(rd) = fs::read_dir(&data_dir) {
             for ent in rd.flatten() {
                 let sub = ent.path();
@@ -734,7 +765,7 @@ mod launcher_stderr_tests {
         std::fs::write(bin_logs.join("play.log.err"), b"bin stderr\n").unwrap();
 
         let mut entries = Vec::new();
-        add_logs(&mut entries, &root, &bin);
+        add_logs(&mut entries, &root, &bin, None, None).unwrap();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             entries,
@@ -750,7 +781,7 @@ mod launcher_stderr_tests {
         std::fs::write(root_logs.join("play.log"), b"stdout\nstderr\n").unwrap();
         std::fs::remove_file(root_logs.join("PLAY.LOG.ERR")).unwrap();
         entries.clear();
-        add_logs(&mut entries, &root, &bin);
+        add_logs(&mut entries, &root, &bin, None, None).unwrap();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             entries,
@@ -1009,7 +1040,7 @@ mod encoding_tests {
             std::fs::write(dir.join("logs/play.log"), data).unwrap();
         }
         let mut entries = Vec::new();
-        super::add_logs(&mut entries, &root, &bin);
+        super::add_logs(&mut entries, &root, &bin, None, None).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             entries,
@@ -1018,6 +1049,37 @@ mod encoding_tests {
                 ("bin/logs/play.log".into(), b"bin".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn launcher_log_outside_the_package_is_collected_once_without_its_neighbors() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("larp-zip-external-{}", std::process::id()));
+        let logs = root.join("logs");
+        let external = root.join("external logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        let active = external.join("custom run.txt");
+        let log = r"/home/host-user/session Z:\home\another-user\data";
+        let utf16: Vec<u8> = [0xfeff].into_iter()
+            .chain(log.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        fs::write(&active, utf16).unwrap();
+        fs::write(external.join("unrelated.log"), "other application").unwrap();
+        let packaged = logs.join("play.log");
+        fs::write(&packaged, "packaged").unwrap();
+        let collect = |path| {
+            let mut entries = Vec::new();
+            super::add_logs(&mut entries, &root, &root.join("bin"), path, None).unwrap();
+            entries.sort();
+            entries
+        };
+        assert_eq!(collect(Some(active.as_path())), vec![
+            ("launcher/play.log".to_owned(), br"/home/<user>/session Z:\home\<user>\data".to_vec()),
+            ("logs/play.log".to_owned(), b"packaged".to_vec()),
+        ]);
+        assert_eq!(collect(Some(packaged.as_path())), vec![("launcher/play.log".to_owned(), b"packaged".to_vec())]);
+        assert_eq!(collect(None), vec![("logs/play.log".to_owned(), b"packaged".to_vec())]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A play.log written as UTF-16 LE (with its byte order mark) goes into
@@ -1082,6 +1144,30 @@ mod place_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         dir
+    }
+
+    #[test]
+    fn configured_stall_log_is_optional_redacted_and_collected_once() {
+        let root = scratch("stall");
+        let data = root.join("run data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("private.log"), "unrelated").unwrap();
+        let collect = |play_log, data_dir: &Path| {
+            let mut entries = Vec::new();
+            super::add_logs(&mut entries, &root, &root.join("bin"), play_log, Some(data_dir)).unwrap();
+            entries
+        };
+        assert!(collect(None, &data).is_empty());
+        let stall = data.join("stalls.log");
+        std::fs::write(&stall, "GPU stall in /home/player/run").unwrap();
+        let redacted = b"GPU stall in /home/<user>/run".to_vec();
+        assert_eq!(collect(None, &data), vec![("data/stalls.log".into(), redacted.clone())]);
+        assert_eq!(collect(Some(&stall), &data), vec![("launcher/play.log".into(), redacted.clone())]);
+        let logs = root.join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::copy(&stall, logs.join("stalls.log")).unwrap();
+        assert_eq!(collect(None, &logs), vec![("data/stalls.log".into(), redacted)]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The controls file larp loads, in larp's order: `LARP_CONTROLS_INI`,
@@ -1185,7 +1271,7 @@ mod contents_tests {
             std::fs::write(logs.join(name), name).unwrap();
         }
         let mut entries = Vec::new();
-        add_logs(&mut entries, &root, &root.join("bin"));
+        add_logs(&mut entries, &root, &root.join("bin"), None, None).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         let mut names: Vec<_> = entries.into_iter().map(|(name, _)| name).collect();
         names.sort();

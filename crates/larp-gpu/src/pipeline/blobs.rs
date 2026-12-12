@@ -435,13 +435,29 @@ pub(crate) fn removal_note() -> String {
 }
 
 /// A pipeline's name on disk: the hash of what its host
-/// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+/// description holds. The serialized root signature `root` and its static
+/// samplers' places (`super::samplers::places`) are one part.
+pub(crate) fn name(
+    kind: &str,
+    root: &[u8],
+    places: &super::samplers::Places,
+    code: &[&[u8]],
+    state: &str,
+) -> String {
     let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
+    let mut part = |bytes: &[&[u8]]| {
+        let len: usize = bytes.iter().map(|b| b.len()).sum();
+        h.update(&(len as u64).to_le_bytes());
+        for b in bytes {
+            h.update(b);
+        }
+    };
+    part(&[kind.as_bytes()]);
+    part(&[root, places.bytes()]);
+    for c in code {
+        part(&[c]);
     }
+    part(&[state.as_bytes()]);
     h.finalize().to_hex()[..32].to_owned()
 }
 

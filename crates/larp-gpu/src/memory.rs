@@ -159,7 +159,7 @@ fn orphaned(holders: usize, used: u64, now: u64) -> bool {
 /// in the world has been checked for yet (#468).
 fn orphans_let_go() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_ORPHANS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
 }
 
 /// What [`Memory::orphans`] gave, let go when dropped: declared before the

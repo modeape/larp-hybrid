@@ -546,7 +546,7 @@ pub fn transient_pool(range: (usize, usize)) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {

@@ -164,28 +164,7 @@ impl Inst {
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
-///
-/// The IR is the program's alone but for one step: on a host of 32-lane waves
-/// ([`crate::emit::host_uses_wave32`]) a scalar pair parked in lanes that hold other scalars
-/// elsewhere moves as a pair ([`unspill`], [`site_pairs`]; #432, for the tiled shadow programs
-/// there). A host of 64-lane waves gets the IR it had before that, to the byte of its DXIL,
-/// until the step has been measured on such a host. Every translation builds its IR once
-/// (`spill::build`), before any form of the program is tried, so the answer is the host's
-/// (lane pairs, which lower as for 64 lanes, come later). The host's wave is part of every
-/// shader cache key. #432's other IR changes are in the stripped forms
-/// ([`without_early_outs`], [`without_skips`]), which only a 32-lane host makes
-/// (`emit::emit_forms`).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
-    build_on(code, wave64, vgprs, crate::emit::host_uses_wave32())
-}
-
-/// [`build`] for a host of 32-lane waves (`host_wave32`) or any other.
-pub(crate) fn build_on(
-    code: &[u8],
-    wave64: bool,
-    vgprs: u16,
-    host_wave32: bool,
-) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -208,8 +187,7 @@ pub(crate) fn build_on(
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let webs = host_wave32.then_some(flows.as_slice());
-    let parked = unspill(&mut list, &leaders, webs, wave64, lanes, vgprs);
+    let parked = unspill(&mut list, &leaders, &flows, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -318,13 +296,11 @@ pub(crate) fn build_on(
 /// scalars elsewhere (the compiler reuses lanes) has such pairs all the same, one by one: a
 /// save of a pair into two lanes and the restores that read exactly that save, with no write
 /// to the lanes on the way ([`site_pairs`]; ported from our VIctory commit 077f9da, Bruno
-/// Magalhães). Those are looked for only with `flows` (each instruction's way on): [`build`]
-/// gives them on a host of 32-lane waves. Without them every such lane moves one scalar at a
-/// time, as all did before #432.
+/// Magalhães).
 fn unspill(
     list: &mut [gfx10::Instruction],
     leaders: &[usize],
-    flows: Option<&[Flow]>,
+    flows: &[Flow],
     wave64: bool,
     lanes: u8,
     vgprs: u16,
@@ -513,22 +489,16 @@ fn unspill(
         codes.push(((reg, lane), c));
         codes.push(((reg, lane + 1), c + 1));
     }
-    let mut webs = match flows {
-        Some(flows) => {
-            let graph = BlockGraph::new(list, leaders, flows);
-            let candidates: Vec<(u8, u32)> = slots
-                .iter()
-                .copied()
-                .filter(|&(reg, lane)| {
-                    let near =
-                        [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
-                    wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
-                })
-                .collect();
-            site_webs(&candidates, &parks, &partner, &graph)
-        }
-        None => Vec::new(),
-    };
+    let graph = BlockGraph::new(list, leaders, flows);
+    let candidates: Vec<(u8, u32)> = slots
+        .iter()
+        .copied()
+        .filter(|&(reg, lane)| {
+            let near = [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
+            wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
+        })
+        .collect();
+    let mut webs = site_webs(&candidates, &parks, &partner, &graph);
     // A code of its own for every parked lane that has none yet, from the codes `left` has free.
     let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
         let mut out = Vec::new();

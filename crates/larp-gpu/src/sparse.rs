@@ -202,12 +202,13 @@ static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 /// documents) once its surrounding whitespace is gone -- which cmd keeps,
 /// so `set LARP_WINE_NO_SPARSE=0 && ...` stores `"0 "` and must still undo
 /// the workaround. `None` -- unset, or not text, which `env::var` reports
-/// as `Err` too and the caller folds into `None` -- is the Wine default
-/// `on_wine`, as before: trimming touches only the readable value.
-fn wine_no_sparse(value: Option<&str>, on_wine: bool) -> bool {
+/// as `Err` too and the caller folds into `None` -- is the caller's
+/// `default` (on Wine, except on an AMD card), as before: trimming touches
+/// only the readable value.
+fn wine_no_sparse(value: Option<&str>, default: bool) -> bool {
     match value {
         Some(v) => v.trim() != "0",
-        None => on_wine,
+        None => default,
     }
 }
 
@@ -235,7 +236,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     // drives at every chunk map/unmap. Whole buffers take no such path.
     let no_sparse = wine_no_sparse(
         std::env::var("LARP_WINE_NO_SPARSE").ok().as_deref(),
-        crate::host::on_wine(),
+        crate::host::on_wine() && !crate::host::host().is_some_and(|h| h.is_amd()),
     );
     // Read `LARP_RT_WHOLE` before either early return below: behind them
     // it was never read (and never warned on an unknown word) when the

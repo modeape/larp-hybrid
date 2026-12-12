@@ -467,8 +467,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             path.display()
                         );
                         s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
+                            "Bound {} -> {} (saved to {}).",
                             meta.label,
+                            mouse::shown_key(&name),
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
                     }
@@ -494,6 +495,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.held = held;
             return true;
+        }
+    }
+
+    if let Some(live_fp) = crate::firstperson::take_native_sync()
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        // Keep the live menu row and F7 toggle aligned with the title's native 1P/3P prompt
+        // without rewriting the startup preference in `settings.ini`.
+        let pick = Some(usize::from(live_fp));
+        s.opts[o].wanted = pick;
+        s.opts[o].running = pick;
+        if s.menu.open {
+            show(s);
         }
     }
 

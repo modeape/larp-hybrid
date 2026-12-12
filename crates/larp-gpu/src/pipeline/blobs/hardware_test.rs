@@ -339,7 +339,13 @@ fn native_windows_compute_blob_dispatch() {
     )
     .unwrap();
     let code = host::compile(SHADER, s!("main"), s!("cs_5_1")).unwrap();
-    let name = name("compute", b"u0", &[&code], "");
+    let name = name(
+        "compute",
+        b"u0",
+        &crate::pipeline::samplers::Places::none(),
+        &[&code],
+        "",
+    );
     let output = || {
         buffer(
             &device,

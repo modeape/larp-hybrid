@@ -533,3 +533,19 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+/// Pins a blob's name on disk, root signature and static sampler places
+/// included: a change renames every cached pipeline, compiled once more.
+#[test]
+fn a_blob_name_is_its_parts_hashed() {
+    let root = b"serialized root signature";
+    let places = [
+        b"sampler places".as_slice(),
+        &3u32.to_le_bytes(),
+        &0u32.to_le_bytes(),
+    ]
+    .concat();
+    let places = super::super::samplers::Places::of(places);
+    let name = name("compute", root, &places, &[b"dxil"], "state");
+    assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
+}

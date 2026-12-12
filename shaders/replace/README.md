@@ -291,6 +291,11 @@ and on a device without them it is refused at its program's first use and the tr
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
 
+Replacements that include `view_heap_layout.hlsli` are compiled for both the 1,000,000-slot and
+2,097,152-slot view heaps. Copy the full built `shader-replace` directory alongside the executable,
+including the `heap-2097152` subdirectory. On a wide heap, seven portable lighting replacements use
+their translated shaders until a matching wide build is available.
+
 ## What the log says
 
 - `shader replacements` with the folder, the usable files, those with declared structure views, those with an

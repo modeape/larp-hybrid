@@ -6,19 +6,16 @@ use super::*;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
-/// The IR of `words` (a wave64 program that ends with `s_endpgm`) on a host of 32-lane waves,
-/// the one these cases are for.
+/// The IR of `words` (a wave64 program that ends with `s_endpgm`).
 fn built(words: &[u32]) -> Program {
-    built_on(words, true, true)
+    built_on(words, true)
 }
 
-/// The IR of `words` for a console program of 64 lanes or 32 (`wave64`) on a host of 32-lane
-/// waves or any other (`host_wave32`); `build` asks the process which host it is.
-fn built_on(words: &[u32], wave64: bool, host_wave32: bool) -> Program {
+fn built_on(words: &[u32], wave64: bool) -> Program {
     let mut words = words.to_vec();
     words.push(S_ENDPGM);
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    build_on(&code, wave64, 16, host_wave32).expect("ir::build")
+    build(&code, wave64, 16).expect("ir::build")
 }
 
 fn branches_named(p: &Program, name: &str) -> usize {
@@ -284,150 +281,9 @@ fn a_pair_parked_for_a_wave32_program_stays_two_scalars() {
         writelane(10, 30, 4),
         readlane(31, 10, 4),
     ];
-    let p = built_on(&words.concat(), false, true);
+    let p = built_on(&words.concat(), false);
     assert!(instructions(&p, "s_mov_b64").is_empty());
     assert_eq!(instructions(&p, "s_mov_b32").len(), 6);
-}
-
-/// What `p` is to everything after `build`: each block's exit and its instructions, by name,
-/// machine offset, and the registers read and written.
-fn shape(p: &Program) -> Vec<String> {
-    p.blocks
-        .iter()
-        .map(|b| {
-            let insts: Vec<String> = b
-                .insts
-                .iter()
-                .map(|i| {
-                    format!(
-                        "{:#x} {} {:?} <- {:?}",
-                        i.machine.offset,
-                        i.name(),
-                        regs(&i.writes),
-                        regs(&i.reads)
-                    )
-                })
-                .collect();
-            format!("{:?}: {}", b.exit, insts.join("; "))
-        })
-        .collect()
-}
-
-/// #432's pair in lanes that hold other scalars elsewhere is a 32-lane host's alone: on any
-/// other host (64-lane waves, or not known) the lanes move one scalar at a time, as they did
-/// before it, so such a host's translation of the tiled shadow program that has such pairs
-/// (`f133e35efed2a48a`, CS_ShadowRenderTiledCascadesAlphaCBPPPC) stays what it was.
-#[test]
-fn a_pair_in_lanes_that_hold_other_scalars_stays_two_scalars_on_a_64_lane_host() {
-    let words = [
-        writelane(10, 20, 4),
-        writelane(10, 21, 5),
-        vec![0x7E04_0281], // v_mov_b32 v2, 1
-        readlane(22, 10, 4),
-        readlane(23, 10, 5),
-        writelane(10, 30, 4),
-        readlane(31, 10, 4),
-    ]
-    .concat();
-    let p = built_on(&words, true, false);
-    assert!(instructions(&p, "s_mov_b64").is_empty());
-    let narrow = instructions(&p, "s_mov_b32");
-    assert_eq!(narrow.len(), 6, "every parked scalar moves alone");
-    // each restore reads the lane register its save wrote, lane 4's one register for both
-    // scalars it holds
-    let place = |from: u8| {
-        let save = narrow.iter().find(|i| regs(&i.reads) == [Reg::S(from)]);
-        regs(&save.expect("the save").writes)
-    };
-    let source = |to: u8| {
-        let restore = narrow.iter().find(|i| regs(&i.writes) == [Reg::S(to)]);
-        regs(&restore.expect("the restore").reads)
-    };
-    assert_eq!(source(22), place(20));
-    assert_eq!(source(23), place(21));
-    assert_eq!(source(31), place(30));
-    assert_eq!(place(20), place(30), "lane 4 is one register");
-    assert!(instructions(&p, "v_writelane_b32").is_empty());
-    assert!(instructions(&p, "v_readlane_b32").is_empty());
-}
-
-/// Lane pairs that are a pair wherever the lanes are used moved as pairs before #432 and do on
-/// every host; the webs beside them are what a 64-lane host leaves alone. Its IR is the one a
-/// 32-lane host falls back to when the webs get no register pair.
-#[test]
-fn a_64_lane_host_keeps_the_pairs_it_had_and_no_web() {
-    for pairs in [0, 3, 69] {
-        let mut words: Vec<Vec<u32>> = Vec::new();
-        for k in 0..pairs {
-            let (v, lane) = (11 + k / 32, 2 * (k % 32));
-            words.extend([
-                writelane(v, 40, lane),
-                writelane(v, 41, lane + 1),
-                readlane(42, v, lane),
-                readlane(43, v, lane + 1),
-            ]);
-        }
-        words.extend([
-            writelane(10, 20, 4),
-            writelane(10, 21, 5),
-            vec![0x7E04_0281], // v_mov_b32 v2, 1
-            readlane(22, 10, 4),
-            readlane(23, 10, 5),
-            writelane(10, 30, 4),
-            readlane(31, 10, 4),
-        ]);
-        let words = words.concat();
-        let host64 = built_on(&words, true, false);
-        assert_eq!(
-            instructions(&host64, "s_mov_b64").len(),
-            2 * pairs as usize,
-            "{pairs} pairs"
-        );
-        assert_eq!(instructions(&host64, "s_mov_b32").len(), 6, "{pairs} pairs");
-        let host32 = built_on(&words, true, true);
-        assert_eq!(
-            instructions(&host32, "s_mov_b64").len(),
-            2 * pairs as usize + 2,
-            "{pairs} pairs"
-        );
-        // a wave32 console program has no web on either host
-        assert_eq!(
-            shape(&built_on(&words, false, false)),
-            shape(&built_on(&words, false, true)),
-            "{pairs} pairs"
-        );
-    }
-    // 70 pairs leave the two webs of `pairs_and_two_webs` no register pair each: the 32-lane
-    // host's fallback is the 64-lane host's IR
-    let mut words: Vec<Vec<u32>> = (0..105)
-        .step_by(2)
-        .map(|n| vec![0xBE80_0380 | n << 16]) // s_mov_b32 sN, 0
-        .collect();
-    for k in 0..70 {
-        let (v, lane) = (11 + k / 32, 2 * (k % 32));
-        words.extend([
-            writelane(v, 40, lane),
-            writelane(v, 41, lane + 1),
-            readlane(42, v, lane),
-            readlane(43, v, lane + 1),
-        ]);
-    }
-    for v in [10, 14] {
-        words.extend([
-            writelane(v, 20, 4),
-            writelane(v, 21, 5),
-            vec![0x7E04_0281], // v_mov_b32 v2, 1
-            readlane(22, v, 4),
-            readlane(23, v, 5),
-            writelane(v, 30, 4),
-            readlane(31, v, 4),
-        ]);
-    }
-    let words = words.concat();
-    assert_eq!(
-        shape(&built_on(&words, true, false)),
-        shape(&built_on(&words, true, true))
-    );
 }
 
 #[test]

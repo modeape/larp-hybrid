@@ -54,7 +54,15 @@ pub fn registry() -> &'static [HleModule] {
 }
 
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
-    registry()
+    lookup_in(registry(), dll, name)
+}
+
+/// The address `name` in `dll` resolves to among `modules`: the first module
+/// that serves `dll` and exports it, in the order given. Split out of
+/// [`lookup`] so that precedence between two modules serving the same name can
+/// be tested without the process's own registry.
+pub(crate) fn lookup_in(modules: &[HleModule], dll: &str, name: &str) -> Option<usize> {
+    modules
         .iter()
         .filter(|m| m.serves(dll))
         .flat_map(|m| m.exports.iter())

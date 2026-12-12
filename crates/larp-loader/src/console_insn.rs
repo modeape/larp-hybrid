@@ -638,6 +638,12 @@ impl Answers {
 thread_local! {
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
+    /// The last run of resident, writable pages [`resident_writable_end`]
+    /// found (start, end, answers left as a region's [`REGION_USES`]).
+    /// Kept apart from [`REGIONS`]: a run is at most [`RESIDENT_ASK`] pages,
+    /// and a large zeroing loop walks many of them, which would push the
+    /// thread's whole regions out.
+    static RUN: std::cell::Cell<(u64, u64, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// Exceptions handled (diagnostics).
@@ -665,6 +671,14 @@ static SITES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
+/// `QueryWorkingSetEx` answers that gave a resident writable run, so no
+/// `VirtualQuery` was asked (diagnostics).
+#[cfg(windows)]
+static RESIDENT_ANSWERS: AtomicU64 = AtomicU64::new(0);
+/// `QueryWorkingSetEx` answers that did not, so `writable_end` went on to
+/// `VirtualQuery` (diagnostics).
+#[cfg(windows)]
+static RESIDENT_MISSES: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
 #[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
@@ -766,6 +780,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             wait_sites_refused = SITES_REFUSED.load(Relaxed),
             wait_sites_full = SITES_FULL.load(Relaxed),
             memory_queries = QUERIES.load(Relaxed),
+            resident_answers = RESIDENT_ANSWERS.load(Relaxed),
+            resident_misses = RESIDENT_MISSES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
         );
@@ -1124,6 +1140,21 @@ fn writable_end(at: u64) -> Option<u64> {
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
+    let in_run = RUN.try_with(|r| {
+        let (start, end, uses) = r.get();
+        let inside = uses > 0 && start <= at && at < end;
+        if inside {
+            r.set((start, end, uses - 1));
+        }
+        inside.then_some(end)
+    });
+    if let Ok(Some(end)) = in_run {
+        return Some(end);
+    }
+    if let Some(end) = resident_writable_end(at) {
+        let _ = RUN.try_with(|r| r.set((at & !(PAGE - 1), end, REGION_USES)));
+        return Some(end);
+    }
     let info = query(at)?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
     if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
@@ -1138,6 +1169,62 @@ fn writable_end(at: u64) -> Option<u64> {
         r.set(regions);
     });
     Some(end)
+}
+
+/// Pages [`resident_writable_end`] asks about at once.
+#[cfg(windows)]
+const RESIDENT_ASK: usize = 64;
+
+/// The end of the run of resident, writable pages from `at`'s on (at most
+/// [`RESIDENT_ASK`] of them), asking the kernel about each page alone
+/// (`QueryWorkingSetEx`, no walk), or None when `at`'s page is not one:
+/// the caller then asks [`query`]. A `VirtualQuery` walks from `at` to the
+/// end of its region, which in the title's 0.3-2 GB blocks took 1-18 ms a
+/// question (measured in game, i7-10700K), on the submitting thread, at
+/// every region a thread's [`Regions`] had forgotten; these answers take
+/// microseconds. A page with `PAGE_GUARD`, or not in the working set, is not
+/// taken here.
+#[cfg(windows)]
+fn resident_writable_end(at: u64) -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    };
+    let first = at & !(PAGE - 1);
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; RESIDENT_ASK] = unsafe { std::mem::zeroed() };
+    for (i, entry) in info.iter_mut().enumerate() {
+        entry.VirtualAddress = first.wrapping_add(i as u64 * PAGE) as *mut _;
+    }
+    // SAFETY: `RESIDENT_ASK` entries of the size given; our own process.
+    let asked = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            info.as_mut_ptr().cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } != 0;
+    let run = if asked {
+        info.iter()
+            // SAFETY: plain data the query filled in.
+            .take_while(|entry| resident_writable(unsafe { entry.VirtualAttributes.Flags } as u64))
+            .count() as u64
+    } else {
+        0
+    };
+    let counter = if run > 0 { &RESIDENT_ANSWERS } else { &RESIDENT_MISSES };
+    counter.fetch_add(1, Relaxed);
+    (run > 0).then(|| first + run * PAGE)
+}
+
+/// Whether a `QueryWorkingSetEx` answer is a page in the working set
+/// (bit 0) whose protection (bits 4-14) is read-write or
+/// execute-read-write, a caching modifier aside (as [`writable_end`] takes).
+fn resident_writable(flags: u64) -> bool {
+    const RW: u32 = 0x04;
+    const ERW: u32 = 0x40;
+    const NOCACHE_WRITECOMBINE: u32 = 0x200 | 0x400;
+    let protect = ((flags >> 4) & 0x7ff) as u32 & !NOCACHE_WRITECOMBINE;
+    flags & 1 != 0 && (protect == RW || protect == ERW)
 }
 
 /// Whether the page after the one holding `rip` is readable, asked once per
@@ -1407,5 +1494,109 @@ mod tests {
             answers.put(0x1_000, !readable);
             assert_eq!(answers.get(0x1_000), Some(!readable));
         }
+    }
+}
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+
+    /// 16 pages reserved, the first 8 committed read-write and touched: a
+    /// resident run that ends at `base + 8 pages` whatever other test threads
+    /// do to the heap.
+    #[cfg(windows)]
+    struct Fixed(u64);
+
+    #[cfg(windows)]
+    impl Fixed {
+        fn new() -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+            // SAFETY: fresh reservation of our own, released in `drop`.
+            let base = unsafe {
+                let size = 16 * PAGE as usize;
+                let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS);
+                assert!(!base.is_null());
+                let committed = VirtualAlloc(base, 8 * PAGE as usize, MEM_COMMIT, PAGE_READWRITE);
+                assert!(!committed.is_null());
+                std::ptr::write_bytes(base.cast::<u8>(), 1, 8 * PAGE as usize);
+                base as u64
+            };
+            Fixed(base)
+        }
+
+        fn end(&self) -> u64 {
+            self.0 + 8 * PAGE
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Fixed {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: made by `new`, released once.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn resident_writable_reads_valid_and_protection() {
+        let page = |valid: u64, protect: u64| valid | protect << 4;
+        assert!(resident_writable(page(1, 0x04)));
+        assert!(resident_writable(page(1, 0x40)));
+        assert!(
+            resident_writable(page(1, 0x04 | 0x400)),
+            "write-combined read-write"
+        );
+        assert!(!resident_writable(page(0, 0x04)), "not in the working set");
+        assert!(
+            !resident_writable(page(1, 0x02)),
+            "read-only (a guarded block)"
+        );
+        assert!(!resident_writable(page(1, 0x04 | 0x100)), "a guard page");
+        assert!(!resident_writable(page(1, 0x08)), "copy-on-write");
+        // Share count, shared and node bits around the protection change nothing.
+        assert!(resident_writable(
+            page(1, 0x04) | 0b1110 | 1 << 15 | 0x3f << 16
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resident_writable_end_takes_touched_heap_pages_only() {
+        let fixed = Fixed::new();
+        let at = fixed.0 + 100;
+        let end = resident_writable_end(at);
+        assert_eq!(end, Some(fixed.end()), "the 8 touched pages, not the reserved rest");
+        assert!(resident_writable_end(0x10).is_none(), "the null page");
+        let code = resident_writable_end as *const () as usize as u64;
+        assert!(
+            resident_writable_end(code).is_none(),
+            "code is not writable"
+        );
+    }
+
+    /// A resident run answers from the thread's one run entry, not from a
+    /// region slot: walking many runs leaves the remembered regions alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_resident_run_takes_no_region_slot() {
+        let fixed = Fixed::new();
+        let (at, end) = (fixed.0, fixed.end());
+        REGIONS.with(|r| r.set(Regions::EMPTY));
+        RUN.with(|r| r.set((0, 0, 0)));
+        assert_eq!(writable_end(at), Some(end), "the 8 touched pages");
+        let (start, run_end, uses) = RUN.with(|r| r.get());
+        assert_eq!((start, run_end, uses), (at, end, REGION_USES));
+        assert!(
+            REGIONS.with(|r| r.get().slots.iter().all(|s| s.2 == 0)),
+            "no region slot taken"
+        );
+        // Asked again inside the run, the answer is the run's own, one use spent.
+        assert_eq!(writable_end(at + 64), Some(end));
+        assert_eq!(RUN.with(|r| r.get().2), REGION_USES - 1);
+        // Spent, it is asked again rather than trusted.
+        RUN.with(|r| r.set((start, end, 0)));
+        assert_eq!(writable_end(at), Some(end));
+        assert_eq!(RUN.with(|r| r.get().2), REGION_USES, "a fresh answer");
     }
 }

@@ -1088,16 +1088,8 @@ mod tests {
         ];
 
         let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ran = 0;
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match open_device(warp) {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                    continue;
-                }
-            };
-            let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+        crate::emit::buffer_tests::run_on_capable_backends(open_device, |label, host| {
+            let (root, pso) = host.compute_pipeline(&shader)?;
             let device = &host.device;
             let got: Vec<[u32; 2]> = unsafe {
                 let queue: ID3D12CommandQueue = device
@@ -1187,8 +1179,8 @@ mod tests {
                     }
                 }
             }
-            ran += 1;
-        }
-        assert!(ran > 0, "no SM 6.6 device");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 }

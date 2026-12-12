@@ -149,7 +149,44 @@ const MAX_MEETS: usize = 1 << 18;
 /// the conditions no lane satisfies.
 #[derive(Debug, Default)]
 pub struct Meets {
-    none: Set<Box<[u32]>>,
+    /// (only looked up in and added to, never walked: its hash orders nothing)
+    none: HashSet<Box<[u32]>, BuildHasherDefault<FxWords>>,
+}
+
+/// [`Fx`] eight bytes a step: a condition set of [`Meets`] is hashed as one slice, which
+/// [`Fx`] takes a byte at a time.
+#[derive(Default)]
+struct FxWords(Fx);
+
+impl Hasher for FxWords {
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.0.write_u64(u64::from_le_bytes(w.try_into().expect("eight bytes")));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.0.write_u64(u64::from_le_bytes(last));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.0.write_u32(n);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0.write_u64(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.0.write_usize(n);
+    }
 }
 
 /// Bits of a node number in a slot of [`Bools::unique`] (every node number is below
@@ -2505,6 +2542,30 @@ mod tests {
         let (x, y) = (Bool(n - 1), Bool(n - 2));
         assert_eq!(b.xor(x, y), c.xor(x, y));
         assert_eq!(b.nodes, c.nodes);
+    }
+
+    /// [`Meets::none`] adds a `Box<[u32]>` and looks up a `&[u32]` cut from a longer slice:
+    /// [`FxWords`] must hash the two alike, an odd count of `u32`s (half a last word) too, and
+    /// the zeros that fill that half word must not make `[x]` the same as `[x, 0]`.
+    #[test]
+    fn fx_words_hashes_a_boxed_condition_set_as_its_slice() {
+        use std::hash::BuildHasher;
+        let words = BuildHasherDefault::<FxWords>::default();
+        let work: Vec<u32> = (0..9).map(|n| 0x9E37_79B9u32.wrapping_mul(n + 1)).collect();
+        let mut seen = Meets::default();
+        for len in 0..=6 {
+            let cut = &work[3..3 + len];
+            let boxed: Box<[u32]> = cut.into();
+            assert_eq!(words.hash_one(&boxed), words.hash_one(cut), "length {len}");
+            assert!(!seen.none.contains(cut), "length {len}");
+            seen.none.insert(boxed);
+            assert!(seen.none.contains(cut), "length {len}");
+        }
+        assert_eq!(seen.none.len(), 7);
+        for len in 0..=6 {
+            let padded: Vec<u32> = work[3..3 + len].iter().copied().chain([0]).collect();
+            assert!(!seen.none.contains(&padded[..]), "length {len} and a zero");
+        }
     }
 
     #[test]

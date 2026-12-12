@@ -68,6 +68,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_WAIT",
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
+    "LARP_TITLE_TEXTURES_IN_HEAPS",
+    "LARP_ANTILAG2",
+    "LARP_SWAP_BUFFERS",
+    "LARP_EVEN_PACING",
+    "LARP_SWEEP_SETTLE",
+    "LARP_INLINE_SMALL_COPIES",
+    "LARP_UMA_SINGLE_COPY",
+    "LARP_FSR_VERSION",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
@@ -110,6 +118,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WHEEL_SCROLL_INVERT",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    // The view-age switch (`texevents`): whether a streamed texture's view
+    // is made ahead and its slot held, or the young ones only counted. It
+    // is read at record time and reaches no pipeline's description, so an
+    // A/B of it keeps the manifest.
+    "LARP_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -451,9 +464,10 @@ struct Parts {
     driver: Option<u32>,
     blackwell: bool,
     /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, as many of them as were
-    /// placed, or unordered.
-    samplers: Vec<u8>,
+    /// (`super::samplers::identity`): the order's places (the title's, and
+    /// under Wine the listed samplers past them), as many as were placed, or
+    /// unordered.
+    samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -477,7 +491,7 @@ impl Parts {
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
         part(&driver);
-        part(&self.samplers);
+        part(self.samplers);
         for module in &self.modules {
             part(module);
         }
@@ -662,7 +676,7 @@ mod tests {
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
-            samplers: b"title places".to_vec(),
+            samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -717,11 +731,11 @@ mod tests {
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
-            // The static samplers' places: part of the list, or no order kept.
+            // The static samplers' places: part of the order, or no order kept.
             ("samplers in part", |p| {
-                p.samplers.extend(25u32.to_le_bytes())
+                p.samplers = b"title places\x19\0\0\0"
             }),
-            ("samplers unordered", |p| p.samplers = b"unordered".to_vec()),
+            ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
@@ -770,6 +784,27 @@ mod tests {
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    /// The view-age switch is read only where lists are recorded
+    /// (`texevents`), so an A/B of it - every word it takes, in either
+    /// spelling of the name, set or cleared - keeps the warm manifest and
+    /// leaves the identity's bytes as they were.
+    #[test]
+    fn the_view_age_switch_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_VIEW_AGE", "Larp_View_Age"] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1", "off", "on", ""] {
+                let mut switched = base.clone();
+                switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");
+                let entries = decode(&bytes, &switched.identity())
+                    .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
         }
     }
 
@@ -842,6 +877,13 @@ mod tests {
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
+            ("LARP_ANTILAG2", "1"),
+            ("LARP_SWAP_BUFFERS", "3"),
+            ("LARP_EVEN_PACING", "1"),
+            ("LARP_SWEEP_SETTLE", "1"),
+            ("LARP_INLINE_SMALL_COPIES", "1"),
+            ("LARP_UMA_SINGLE_COPY", "1"),
+            ("LARP_FSR_VERSION", "3.1"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

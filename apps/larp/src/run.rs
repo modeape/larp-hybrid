@@ -156,7 +156,7 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=nintendo|switch|switch-pro: force Nintendo labels
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPTS=xbox|pad: keep stock Xbox prompts
     {
         use larp_game::prompts::Style;
         let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
@@ -878,9 +878,10 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "keyboard",
         "kb",
         "xbox",
+        "pad",
     ];
     match larp_core::switch::word_in("LARP_PROMPTS", value, &words) {
-        Some("xbox") => PromptsAsked::Xbox,
+        Some("xbox" | "pad") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
         Some("nintendo" | "switch" | "switch-pro") => PromptsAsked::Forced(Style::Nintendo),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
@@ -971,6 +972,8 @@ mod prompt_style_tests {
         assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
         assert_eq!(asked("auto"), PromptsAsked::Auto);
         assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        assert_eq!(asked("pad"), PromptsAsked::Xbox, "the alias the #1157 thread gives");
+        assert_eq!(asked(" Pad "), PromptsAsked::Xbox);
         for v in ["playstation", "ps", "dualsense", " PS "] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
         }
@@ -1133,6 +1136,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),
             "bottom-right" => Some("bottom-right"),
+            "below-status-bars" => Some("below-status-bars"),
             _ => None,
         }),
         ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {

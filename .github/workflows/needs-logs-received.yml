@@ -1,0 +1,49 @@
+name: Needs-Logs Received
+
+# Issue Triage adds `needs-logs`; Close Stale Needs-Logs Issues closes an issue that keeps it
+# 10 days. Take the label off once the reporter attaches logs, so an issue that got its logs
+# is not closed as "no logs were attached". Only the reporter's own comments count: the bot
+# asked them, in a reply, and another user's logs come from another machine.
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  logs-received:
+    name: Drop needs-logs when the reporter attaches logs
+    if: >-
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.labels.*.name, 'needs-logs') &&
+      github.event.comment.user.login == github.event.issue.user.login
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove needs-logs if the comment carries a log
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.comment.body || '';
+            // An uploaded .zip / .log / .txt (the zip-logs archive, play.log, crashes.log, a log
+            // saved as .txt), or at least two pasted play.log lines ("<UTC time>Z  INFO ...").
+            // Screenshots, other files, other code and a bare "where is play.log?" do not count.
+            const attached = /user-attachments\/files\/\d+\/[^\s()[\]]+\.(?:zip|log|txt)(?=[\s)\]]|$)/i.test(body);
+            // play.log keeps the colour codes larp writes (ESC[2m ... ESC[0m); a paste may lose the ESC.
+            const plain = body.replace(/\x1b?\[[0-9;]*m/g, '');
+            const pasted = (plain.match(/^\s*\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s/gm) || []).length >= 2;
+            const hasLog = attached || pasted;
+            if (!hasLog) {
+              core.info('No attached or pasted log in this comment.');
+              return;
+            }
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.issue.number,
+                name: 'needs-logs',
+              });
+            } catch (e) {
+              core.info(`Label removal skipped: ${e.message}`);
+            }

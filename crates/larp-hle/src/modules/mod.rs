@@ -68,7 +68,12 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         xsystem::module(),
     ];
     if title_memory {
-        all.push(xmem::release_module());
+        // First, not last: `registry::lookup` takes the first module that
+        // serves the DLL and exports the name, and `kernel` serves the memory
+        // API set and exports `VirtualFree` as a pass-through. Appended, this
+        // hook would never be bound, and a released reservation would be left
+        // to the 250 ms walk — the same-base reuse race it exists to prevent.
+        all.insert(0, xmem::release_module());
     }
     all
 }
@@ -88,6 +93,39 @@ fn trainer_said(value: Option<&std::ffi::OsStr>) -> bool {
     value
         .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(test)]
+#[test]
+fn the_title_memory_hook_is_found_before_the_kernel_pass_through() {
+    // Both `kernel` and `xmem`'s release module serve the memory API set and
+    // export `VirtualFree`, and `registry::lookup` takes the first match. The
+    // hook's unit tests call it directly and so cannot see this: what has to
+    // hold is that the registry itself resolves the name to the hook whenever
+    // the title is told its own memory.
+    const DLL: &str = "api-ms-win-core-memory-l1-1-0";
+
+    let plain = all_with(false);
+    let pass_through =
+        export_of(&plain, "kernel", "VirtualFree").expect("the kernel module exports VirtualFree");
+    assert_eq!(crate::registry::lookup_in(&plain, DLL, "VirtualFree"), Some(pass_through));
+
+    let hooked = all_with(true);
+    let hook = export_of(&hooked, "xmem release", "VirtualFree").expect("the release module exports it");
+    assert_ne!(hook, pass_through, "the hook and the pass-through are different functions");
+    assert_eq!(crate::registry::lookup_in(&hooked, DLL, "VirtualFree"), Some(hook));
+}
+
+/// The address one module exports `name` as, for the test above.
+#[cfg(test)]
+fn export_of(modules: &[HleModule], module: &str, name: &str) -> Option<usize> {
+    modules
+        .iter()
+        .find(|m| m.name == module)?
+        .exports
+        .iter()
+        .find(|e| e.name == name)
+        .map(|e| e.address)
 }
 
 #[cfg(test)]

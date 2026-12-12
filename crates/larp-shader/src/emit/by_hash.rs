@@ -559,14 +559,44 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
-    rules_digest(
-        h,
-        program.as_ref(),
-        r,
-        super::host_uses_wave32(),
-        #[cfg(test)]
-        None,
-    )
+    let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
+    host_rules_digest(h, program.as_ref(), r, may_retry_wave32)
+}
+
+/// [`rules_digest`] on this host. `may_retry_wave32`: the host's widest waves are 64 lanes
+/// and it runs waves of 32 too (AMD RDNA), so `translate` may translate a program once more
+/// with the forms for 32 lanes (`lower::with_forced_wave32`). The rules and scoped sources
+/// that retry runs through (the 32-lane CODE rules, `own_bits.rs`, `bitcode/pairs.rs`) are
+/// then in the digest as well, or an edit to them alone would serve the retried programs a
+/// translation made before it. The digest is the host's own wherever the two agree.
+fn host_rules_digest(
+    h: u64,
+    program: Option<&crate::native::NativeProgram>,
+    r: Rules,
+    may_retry_wave32: bool,
+) -> [u8; 32] {
+    let digest = |host_wave32: bool| {
+        rules_digest(
+            h,
+            program,
+            r,
+            host_wave32,
+            #[cfg(test)]
+            None,
+        )
+    };
+    let own = digest(super::host_uses_wave32());
+    if !may_retry_wave32 {
+        return own;
+    }
+    let forced = super::lower::with_forced_wave32(|| digest(true));
+    if forced == own {
+        return own;
+    }
+    let mut both = blake3::Hasher::new();
+    both.update(&own);
+    both.update(&forced);
+    *both.finalize().as_bytes()
 }
 
 fn rules_digest(
@@ -874,7 +904,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(aux.len(), 6);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -895,6 +925,27 @@ mod tests {
             io: crate::native::StageIo::Cs(crate::native::ComputeIo { rsrc2: 0, threads }),
             code: 0xBF81_0000u32.to_le_bytes().to_vec(),
         }
+    }
+
+    /// On a host of 64-lane waves that may retry a program with the forms for 32 lanes
+    /// (AMD RDNA), the scoped sources that retry runs (`own_bits.rs` for a wave64 CS of
+    /// more than 32 threads) reach the program's digest; without the retry, as before.
+    #[test]
+    fn retry_with_wave32_forms_keys_what_the_retry_runs() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0002;
+        let p = cs_program(true, [64, 1, 1]);
+        let own = host_rules_digest(UNLISTED, Some(&p), Rules::default(), false);
+        assert_eq!(own, NO_RULES, "a wave64 host alone runs no 32-lane forms for it");
+        let retried = host_rules_digest(UNLISTED, Some(&p), Rules::default(), true);
+        assert_ne!(retried, own, "the retry runs own_bits.rs, which must reach the key");
+        let forced = rules_digest(UNLISTED, Some(&p), Rules::default(), true, None);
+        assert_ne!(retried, forced, "both forms are keyed, not only the retry's");
+        // A program the 32-lane forms treat the same keeps its digest.
+        let small = cs_program(true, [32, 1, 1]);
+        assert_eq!(
+            host_rules_digest(UNLISTED, Some(&small), Rules::default(), true),
+            host_rules_digest(UNLISTED, Some(&small), Rules::default(), false)
+        );
     }
 
     #[test]

@@ -25,9 +25,24 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 
 The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **It is LarpCity's own complete package: no CNF base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
 
+## Linux ZIP executable permissions
+
+When preparing Linux release assets on Windows, inspect both the **FULL** and **UPDATE** ZIPs: an UPDATE archive can also contain `linux/**/*.sh` entries. For each archive that contains at least one Linux shell script, repair and verify its ZIP metadata before uploading. The helper deliberately rejects archives with no Linux shell scripts, so skip it for archives that contain none:
+
+```sh
+python tools/release/fix_linux_zip_permissions.py path/to/linux-FULL.zip --fix
+python tools/release/fix_linux_zip_permissions.py path/to/linux-FULL.zip --check
+python tools/release/fix_linux_zip_permissions.py path/to/linux-UPDATE.zip --fix
+python tools/release/fix_linux_zip_permissions.py path/to/linux-UPDATE.zip --check
+```
+
+The repair is atomic and changes only the ZIP metadata for Linux shell scripts. The check command should pass before the asset is published. It refuses Unix symlink or special-file `.sh` entries and unsafe absolute, drive-qualified, or parent-traversal ZIP member paths without modifying the archive, and ignores directory entries ending in `.sh/`.
+
 ## Updating without recompiling shaders
 
-Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
+To use a FULL zip, extract it to a new folder and copy `cache\`, `data\` and `game-dir.txt` from the old folder. Starting from an empty `cache\` forces a full shader recompile.
+
+To update an existing installation, close Larp and open the UPDATE zip. If the zip includes the complete `Larp\bin\shader-replace\` folder, move the installed `bin\shader-replace\` folder to a backup outside `bin\` first. Then extract the entire UPDATE zip over the existing installation, including its new `shader-replace` folder. Overlaying the shader files alone can leave replacements retired by the new release. On Blackwell, keep the packaged `nvidia-od\` variants. If you use custom replacements, keep them in the backup until you verify compatibility with the new release.
 
 Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 

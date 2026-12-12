@@ -819,7 +819,123 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod range_allocator_tests {
-    use super::RETAIL_BUILD;
+    use super::{ALLOCATOR_LOCK, ALLOCATOR_LOCK_OBJECT, ALLOCATOR_UNLOCK, RANGE_LOGGED, RETAIL_BUILD, SLOT_ENSURE_ORIGINAL, slot_ensure_locked};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    static LOCK_TIMEOUT: AtomicBool = AtomicBool::new(false);
+    static ENTERED: AtomicBool = AtomicBool::new(false);
+    static CONTENDED: AtomicBool = AtomicBool::new(false);
+    static UNLOCKED_ENTRY: AtomicBool = AtomicBool::new(false);
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static OVERLAPS: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_VALUE: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    struct RestoreCallbacks {
+        original: usize,
+        lock: usize,
+        unlock: usize,
+        object: usize,
+        logged: bool,
+    }
+
+    impl Drop for RestoreCallbacks {
+        fn drop(&mut self) {
+            SLOT_ENSURE_ORIGINAL.store(self.original, Ordering::Release);
+            ALLOCATOR_LOCK.store(self.lock, Ordering::Release);
+            ALLOCATOR_UNLOCK.store(self.unlock, Ordering::Release);
+            ALLOCATOR_LOCK_OBJECT.store(self.object, Ordering::Release);
+            RANGE_LOGGED.store(self.logged, Ordering::Release);
+        }
+    }
+
+    unsafe extern "system" fn test_lock(_: usize) {
+        LOCK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while LOCKED.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            if std::time::Instant::now() >= deadline {
+                LOCK_TIMEOUT.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::yield_now();
+        }
+        LOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    unsafe extern "system" fn test_unlock(_: usize) {
+        UNLOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        LOCKED.store(false, Ordering::Release);
+    }
+
+    unsafe extern "system" fn test_slot_ensure(_: usize, size: u32, slot: usize) -> usize {
+        if !LOCKED.load(Ordering::Acquire) {
+            UNLOCKED_ENTRY.store(true, Ordering::Relaxed);
+        }
+        if ACTIVE.fetch_add(1, Ordering::SeqCst) != 0 {
+            OVERLAPS.fetch_add(1, Ordering::SeqCst);
+        }
+        ENTERED.store(true, Ordering::Release);
+        let old = SLOT_VALUE.load(Ordering::Relaxed);
+        // Keep the first call inside the original until the second worker
+        // has reached the lock callback, so this is actual lock contention.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        if old == 0 && LOCK_ATTEMPTS.load(Ordering::SeqCst) >= 2 {
+            CONTENDED.store(true, Ordering::Relaxed);
+        }
+        SLOT_VALUE.store(old + size as usize, Ordering::Relaxed);
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        slot
+    }
+
+    #[test]
+    fn two_workers_updating_one_slot_enter_the_original_one_at_a_time() {
+        LOCKED.store(false, Ordering::Relaxed);
+        LOCK_TIMEOUT.store(false, Ordering::Relaxed);
+        ENTERED.store(false, Ordering::Relaxed);
+        CONTENDED.store(false, Ordering::Relaxed);
+        UNLOCKED_ENTRY.store(false, Ordering::Relaxed);
+        ACTIVE.store(0, Ordering::Relaxed);
+        OVERLAPS.store(0, Ordering::Relaxed);
+        SLOT_VALUE.store(0, Ordering::Relaxed);
+        LOCK_CALLS.store(0, Ordering::Relaxed);
+        LOCK_ATTEMPTS.store(0, Ordering::Relaxed);
+        UNLOCK_CALLS.store(0, Ordering::Relaxed);
+        let _restore = RestoreCallbacks {
+            original: SLOT_ENSURE_ORIGINAL.swap(test_slot_ensure as usize, Ordering::AcqRel),
+            lock: ALLOCATOR_LOCK.swap(test_lock as usize, Ordering::AcqRel),
+            unlock: ALLOCATOR_UNLOCK.swap(test_unlock as usize, Ordering::AcqRel),
+            object: ALLOCATOR_LOCK_OBJECT.swap(1, Ordering::AcqRel),
+            logged: RANGE_LOGGED.swap(true, Ordering::AcqRel),
+        };
+
+        let (first, second, did_enter) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !ENTERED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let did_enter = ENTERED.load(Ordering::Acquire);
+            let second = did_enter.then(|| scope.spawn(|| unsafe { slot_ensure_locked(1, 1, 7) }));
+            (first.join(), second.map(|worker| worker.join()), did_enter)
+        });
+        assert!(did_enter, "first worker did not reach the original");
+        assert_eq!(first.unwrap(), 7);
+        assert_eq!(second.unwrap().unwrap(), 7);
+        assert_eq!(LOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(LOCK_ATTEMPTS.load(Ordering::Relaxed), 2);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert!(!LOCK_TIMEOUT.load(Ordering::Relaxed));
+        assert!(CONTENDED.load(Ordering::Relaxed));
+        assert!(!UNLOCKED_ENTRY.load(Ordering::Relaxed));
+        assert_eq!(OVERLAPS.load(Ordering::Relaxed), 0);
+        assert_eq!(SLOT_VALUE.load(Ordering::Relaxed), 2);
+    }
 
     fn range_allocator() -> larp_game::hooks::RangeAllocator {
         larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.range_allocator).expect("the build's entry")
@@ -1430,12 +1546,20 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
+/// the driver's sleep with the start of a frame's simulation and that
+/// simulation's end (`larp_gpu::reflex`).
+///
+/// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
+/// before the input is read. The two are never on together on one card (a
+/// card has NVAPI's driver or AMD's, not both), but the order stays fixed
+/// for the day one does.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -2613,89 +2737,19 @@ mod lod_scale_tests {
     }
 }
 
-/// The title's camera selector as it was, the accessor of the object that
-/// holds the view mode, and the mode's offset in it
-/// (`larp_game::hooks::FirstPerson`).
-static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
-
-/// At the entry of the title's camera selector, on its camera thread: the
-/// view mode is held at first person or given back
-/// (`larp_hle::firstperson`).
-extern "C" fn first_person_selecting() {
-    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
-    // as the title calls it.
-    let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
-    if state != 0 {
-        // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
-    }
-}
-
-/// In place of the camera selector, whose arguments are not known: the
-/// flags and every register a caller may pass something in are kept over
-/// [`first_person_selecting`] (called with its shadow space, the stack on
-/// 16 bytes), then the selector as it was runs with them.
-#[unsafe(naked)]
-extern "C" fn first_person_select() {
-    core::arch::naked_asm!(
-        "pushfq",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "sub rsp, 0x88",
-        "movups [rsp + 0x20], xmm0",
-        "movups [rsp + 0x30], xmm1",
-        "movups [rsp + 0x40], xmm2",
-        "movups [rsp + 0x50], xmm3",
-        "movups [rsp + 0x60], xmm4",
-        "movups [rsp + 0x70], xmm5",
-        "call {selecting}",
-        "movups xmm0, [rsp + 0x20]",
-        "movups xmm1, [rsp + 0x30]",
-        "movups xmm2, [rsp + 0x40]",
-        "movups xmm3, [rsp + 0x50]",
-        "movups xmm4, [rsp + 0x60]",
-        "movups xmm5, [rsp + 0x70]",
-        "add rsp, 0x88",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "popfq",
-        "jmp qword ptr [rip + {original}]",
-        selecting = sym first_person_selecting,
-        original = sym FIRST_PERSON_SELECT,
-    )
-}
-
-/// Detours the title's camera selector in the image at `base`, if it is a
-/// build we have it for: the `first_person` option (the settings file, the
-/// menu's row, F7) then switches the title's first-person view. Call
-/// before the title runs.
+/// Installs the title's native view-state update hooks in the image at `base`,
+/// if it is a build we have them for: the `first_person` option (the settings
+/// file, the menu's row, F7) and the title's native 1P/3P prompt then drive
+/// the title's own first-person view transitions. Call before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
-        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");
         return;
     };
-    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
-    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
-    let f = &p.select;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet; the hook keeps the selector's registers and stack.
-    match unsafe {
-        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
-    } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
-        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    // threads run yet.
+    unsafe {
+        larp_hle::firstperson::install_view_state(base, p);
     }
 }
 

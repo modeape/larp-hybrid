@@ -426,6 +426,27 @@ mod tests {
         assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
     }
 
+    #[test]
+    fn a_value_moved_from_untested_keeps_loading_and_is_not_duplicated() {
+        let setting = SETTINGS
+            .iter()
+            .find(|s| s.key == "texture_upgrades_a_frame")
+            .expect("the texture-upgrade setting");
+        assert_eq!(setting.page, Page::Picture);
+        let mut file = File::parse("[untested]\ntexture_upgrades_a_frame = 40 ; mine\n");
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("texture_upgrades_a_frame", "40")]);
+        file.set(setting.key, "20", setting.page);
+        assert_eq!(
+            file.text(),
+            "[untested]\ntexture_upgrades_a_frame = 20 ; mine\n"
+        );
+        assert_eq!(
+            file.entries().filter(|e| e.key == "texture_upgrades_a_frame").count(),
+            1
+        );
+    }
+
     /// The reasons already mapped to a locale key keep their localised text
     /// under the default (English) catalog.
     #[test]

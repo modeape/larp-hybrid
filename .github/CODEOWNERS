@@ -2,22 +2,29 @@
 # approve, and queue PRs once CI is green (GitHub enforces no self-approval).
 * @gamingwithhomie @larpcity/maintainers @ZerefDragnee1l @vanya890 @ambrosia-works @SteamEngineAmur @ExzoTikStyle @Logan1h @prikhi @erdtreefaithful @owsware @aptenstudio @Kal0s-design @kadiratesdev @smacket-dev @MertBak
 
-# Strictly repository-admin only (CI/workflows, build scripts, cargo config,
-# dependencies, executable launcher/shell scripts, and PR #376 blob scoping).
-/.github/ @gamingwithhomie
-**/.cargo/ @gamingwithhomie
-**/Cargo.toml @gamingwithhomie
-/Cargo.lock @gamingwithhomie
-**/build.rs @gamingwithhomie
-/docs/launchers/ @gamingwithhomie
-/linux/ @gamingwithhomie
-*.bat @gamingwithhomie
-*.cmd @gamingwithhomie
-*.ps1 @gamingwithhomie
-*.sh @gamingwithhomie
-/crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie
+# Tier 2 - launcher scripts and packaging: they ship in the zips like the Rust code,
+# so any maintainer (plus release managers) may review them.
+/docs/launchers/ @gamingwithhomie @larpcity/release-managers @larpcity/maintainers
+/linux/ @gamingwithhomie @larpcity/release-managers @larpcity/maintainers
+*.bat @gamingwithhomie @larpcity/release-managers @larpcity/maintainers
+*.cmd @gamingwithhomie @larpcity/release-managers @larpcity/maintainers
+*.ps1 @gamingwithhomie @larpcity/release-managers @larpcity/maintainers
+*.sh @gamingwithhomie @larpcity/release-managers @larpcity/maintainers
+
+# Tier 1 - supply chain and CI: workflows, dependencies and features (Cargo.toml and
+# Cargo.lock: a feature or default-features change alters the build without touching
+# the lockfile), build scripts, cargo config, and PR #376 blob scoping. Admin or a release manager.
+/.github/ @gamingwithhomie @larpcity/release-managers
+**/.cargo/ @gamingwithhomie @larpcity/release-managers
+/Cargo.lock @gamingwithhomie @larpcity/release-managers
+**/Cargo.toml @gamingwithhomie @larpcity/release-managers
+**/build.rs @gamingwithhomie @larpcity/release-managers
+/crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie @larpcity/release-managers
 
 # Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off
 # so cache-invalidating PRs are batched into the planned Cache: FULL milestone.
 /crates/larp-shader/ @gamingwithhomie @larpcity/shader-reviewers @vanya890 @owsware @aptenstudio @SteamEngineAmur
 /shaders/ @gamingwithhomie @larpcity/shader-reviewers @vanya890 @owsware @aptenstudio
+
+# Tier 0 - who reviews what is admin-only (keep this the last line: later rules win).
+/.github/CODEOWNERS @gamingwithhomie

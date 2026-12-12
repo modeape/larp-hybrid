@@ -456,6 +456,12 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// The host views made of it (their words), each with the number of
+    /// the last submission started when it was made ([`view_age`]).
+    viewed: Mutex<Vec<([u32; 10], ViewNote)>>,
+    /// The view words of the event that described it ([`placed`]): the
+    /// view made ahead when the texture is made.
+    first_view: OnceLock<[u32; 10]>,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -520,6 +526,8 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -658,8 +666,165 @@ impl Hosted {
     /// order).
     fn copied_before_any_reader(&self) -> bool {
         let sent = self.sent.load(Relaxed);
-        sent != 0 && crate::host::finished() + 1 >= sent
+        sent != 0 && crate::host::finished() + 1 >= sent && (!view_age() || self.views_old())
     }
+
+    /// What is noted of the host view of `words`, if anything.
+    pub(crate) fn view_note(&self, words: &[u32; 10]) -> Option<ViewNote> {
+        self.viewed.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(w, _)| w == words).map(|&(_, note)| note)
+    }
+
+    /// Notes of the host view of `words` that it was made, or that none is
+    /// made of them ([`note_view`]).
+    pub(crate) fn view_noted(&self, words: &[u32; 10], note: ViewNote) {
+        let mut viewed = self.viewed.lock().unwrap_or_else(|e| e.into_inner());
+        note_view(&mut viewed, words, note);
+        VIEWS_MOST.fetch_max(viewed.len() as u64, Relaxed);
+    }
+
+    /// Every submission started before any of its views was made has
+    /// finished: no list on the card is older than a view of it.
+    fn views_old(&self) -> bool {
+        views_old_at(&self.viewed.lock().unwrap_or_else(|e| e.into_inner()), crate::host::finished())
+    }
+}
+
+/// What is noted of a texture's host view of some view words
+/// ([`Hosted::view_noted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewNote {
+    /// Made, with this many submissions started.
+    Made(u64),
+    /// The slot's write makes no view of these words (a texture the host
+    /// had no memory for, a view that does not fit its texture): the slot
+    /// reads null, and there is nothing to wait for.
+    NoView,
+}
+
+/// Notes `note` of the view of `words` among a texture's `viewed`. The
+/// first note that a view was made is kept: the view is as old as its
+/// first making. A note that none is made gives way to a later note that
+/// one was, which counts from then: it is never read as an old view.
+fn note_view(viewed: &mut Vec<([u32; 10], ViewNote)>, words: &[u32; 10], note: ViewNote) {
+    match viewed.iter_mut().find(|(w, _)| w == words) {
+        None => viewed.push((*words, note)),
+        Some((_, was @ ViewNote::NoView)) => *was = note,
+        Some((_, ViewNote::Made(_))) => {}
+    }
+}
+
+/// [`Hosted::views_old`] for the views `viewed` with `finished` submissions
+/// finished (words no view is made of have none to be young).
+fn views_old_at(viewed: &[([u32; 10], ViewNote)], finished: u64) -> bool {
+    viewed.iter().all(|&(_, note)| !matches!(note, ViewNote::Made(stamp) if finished < stamp))
+}
+
+/// Whether a title slot waits before it is made of a view with `note`
+/// (`None`: no view was made ahead, and the slot's write would make it),
+/// with `finished` submissions finished. A view with no note waits as a
+/// young one does: only a view known to be older than every list on the
+/// card is shown.
+fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
+    match note {
+        None => true,
+        Some(ViewNote::Made(stamp)) => finished < stamp,
+        Some(ViewNote::NoView) => false,
+    }
+}
+
+/// A slot is made of a registry texture only with a host view older than
+/// every list on the card: under Wine, or with `LARP_VIEW_AGE=1`
+/// ([`view_age_mode`]).
+///
+/// The host writes a slot from the CPU while lists sent before may still
+/// read it (a program that picks its textures by index reads whatever slot
+/// its data names). The host's image view is made by the write
+/// (`CreateShaderResourceView`), so such a list reads a view made after its
+/// submission, which vkd3d-proton's descriptor QA reports ("view made
+/// after the submission"). On a driver whose image descriptors are indices
+/// into a table of its own (NVIDIA), a list older than the view can read
+/// the entry's previous content: a view of memory freed since, a page
+/// fault on the card (Xid 31, Xid 109 on Linux).
+///
+/// So the view is made ahead, in a slot of a heap no list reads
+/// (`crate::descriptor::host` `preview`; vkd3d-proton keeps a texture's
+/// views by description, so the slot's write finds that one): when the
+/// texture is made, of its event's view ([`placed`]), and when a slot's
+/// record is first judged ([`hold`]). And a slot waits, held on what it
+/// shows, until every submission started before the view was made has
+/// finished ([`Hosted::views_old`]).
+pub(crate) fn view_age() -> bool {
+    view_age_mode() == VIEW_AGE_HELD
+}
+
+/// [`view_age_mode`]: nothing is noted or held (native Windows, whose
+/// descriptors carry the whole view).
+const VIEW_AGE_UNWATCHED: u8 = 0;
+/// [`view_age_mode`]: view ages are counted, nothing is held
+/// (`LARP_VIEW_AGE=0`, for an A/B).
+const VIEW_AGE_COUNTED: u8 = 1;
+/// [`view_age_mode`]: views are made ahead and slots wait for them.
+const VIEW_AGE_HELD: u8 = 2;
+
+/// What [`view_age`] does in this run ([`view_age_mode_of`]).
+pub(crate) fn view_age_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| view_age_mode_of(std::env::var_os("LARP_VIEW_AGE").as_deref(), crate::host::on_wine()))
+}
+
+/// The mode for `LARP_VIEW_AGE`'s value and whether we run under Wine:
+/// held under Wine, unwatched on Windows. An off word (`larp_core::switch`:
+/// `0`, `off`, `false`, `no`) counts only, an on word holds; unset, empty
+/// or any other value (warned of) leaves the platform's default.
+fn view_age_mode_of(var: Option<&std::ffi::OsStr>, wine: bool) -> u8 {
+    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    match larp_core::switch::word_in("LARP_VIEW_AGE", var, &WORDS) {
+        Some("0" | "off" | "false" | "no") => VIEW_AGE_COUNTED,
+        Some(_) => VIEW_AGE_HELD,
+        None if wine => VIEW_AGE_HELD,
+        None => VIEW_AGE_UNWATCHED,
+    }
+}
+
+/// Whether view ages are noted at all ([`view_age_mode`]).
+pub(crate) fn view_age_watched() -> bool {
+    view_age_mode() != VIEW_AGE_UNWATCHED
+}
+
+/// Title slots made of a registry texture by its view's age then: older
+/// than every running submission; younger than one; with nothing running.
+pub(crate) static VIEW_AGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Views first made in a list's own slot (`crate::descriptor::stage`,
+/// which only lists recorded after the making read).
+pub(crate) static VIEWS_BY_LISTS: AtomicU64 = AtomicU64::new(0);
+
+/// Title slots that waited for a view with no note ([`view_young_at`]).
+static VIEW_UNNOTED: AtomicU64 = AtomicU64::new(0);
+
+/// The most views noted of one texture.
+static VIEWS_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// The view-age counts, said once in 60 calls (a call a second).
+pub(crate) fn view_age_line() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if !view_age_watched() || CALLS.fetch_add(1, Relaxed) % 60 != 0 {
+        return;
+    }
+    let ages: [u64; 3] = std::array::from_fn(|i| VIEW_AGES[i].load(Relaxed));
+    tracing::info!(
+        "  view age ({}): {} views made ahead; title slots made of a registry texture: {} of a view older than every \
+         running submission, {} of a younger one, {} with nothing running; {} waited for a view not made ahead; {} views \
+         first made in a list's own slot; at most {} views of one texture",
+        if view_age() { "on" } else { "off" },
+        crate::descriptor::host::PREVIEWS.load(Relaxed),
+        ages[0],
+        ages[1],
+        ages[2],
+        VIEW_UNNOTED.load(Relaxed),
+        VIEWS_BY_LISTS.load(Relaxed),
+        VIEWS_MOST.load(Relaxed),
+    );
 }
 
 impl Drop for Hosted {
@@ -877,6 +1042,13 @@ fn read_late(late: &Late, by_drain: bool) {
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
+    // Its event's view is made with it, long before a slot shows it
+    // ([`view_age`]).
+    if view_age()
+        && let Some(words) = late.hosted.first_view.get()
+    {
+        crate::descriptor::host::preview(&late.hosted, words, if by_drain { Maker::Drain } else { Maker::Thread });
+    }
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
             add(REFUSED, 1);
@@ -1412,6 +1584,13 @@ pub(crate) fn placed(view: &View) {
                 follow(OVERLAP, other, Some((address, serial)), frame, String::new());
             }
         }
+        // The view this event's record is made of ([`view_age`]).
+        if view_age()
+            && let Ok((found, words)) = find(r, view).texture
+            && Arc::ptr_eq(&found, &hosted)
+        {
+            let _ = hosted.first_view.set(words);
+        }
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
@@ -1815,9 +1994,11 @@ struct MakingSeen {
 /// Whether a write that shows `new` in a slot now comes before every list
 /// that can read the slot is ordered after its copy: `None` if not; else
 /// whether nothing runs on the card (the copy not sent yet, every
-/// submission started has finished).
-fn exposure(new: &Hosted) -> Option<bool> {
-    (!new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
+/// submission started has finished). `young`: its view is not known to be
+/// older than every list on the card ([`view_young_at`]), which is no
+/// better than a copy not run yet.
+fn exposure(new: &Hosted, young: bool) -> Option<bool> {
+    (young || !new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
 }
 
 /// Counts a write that came while a list could run before the copy (a
@@ -1968,6 +2149,13 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    // The view the slot would be made of exists from here on, and is judged
+    // below with its age ([`view_age`]).
+    if view_age()
+        && let Ok((hosted, words)) = with_registry(|r| find(r, view)).texture
+    {
+        crate::descriptor::host::preview(&hosted, &words, Maker::Slot);
+    }
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -2043,8 +2231,24 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         #[cfg(not(feature = "diagnostics"))]
         let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
-        let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+        // A slot of any class waits for a view younger than a running
+        // submission ([`view_age`]): a list sent before the view was made
+        // must not read it, whatever the slot showed. Judged on the note of
+        // the very view the slot would be made of, read under this lock: a
+        // view with none (the registry changed since the making ahead
+        // above, or that making failed) waits too ([`view_young_at`]), and
+        // the drain's making of the due slot makes it ahead again.
+        let note = match &texture.texture {
+            Ok((hosted, words)) if view_age() => Some(hosted.view_note(words)),
+            // (Made null, or not watched: no view to wait for.)
+            _ => None,
+        };
+        let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
+        if note == Some(None) {
+            VIEW_UNNOTED.fetch_add(1, Relaxed);
+        }
+        let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
+        let keep = early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
         if !keep {
             r.show(handle, view, &texture);
         }
@@ -4933,6 +5137,97 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod view_age_tests {
+    use super::ViewNote::{Made, NoView};
+    use super::{VIEW_AGE_COUNTED, VIEW_AGE_HELD, VIEW_AGE_UNWATCHED, note_view, view_age_mode_of, view_young_at, views_old_at};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_view_is_old_once_every_submission_started_before_it_has_finished() {
+        let (a, b) = ([1u32; 10], [2u32; 10]);
+        // No view noted: none of them keeps the texture's holds from
+        // being tried again (`due`; a slot's own view is judged apart).
+        assert!(views_old_at(&[], 0));
+        // Made with 5 submissions started: young until the fifth finishes.
+        assert!(!views_old_at(&[(a, Made(5))], 4));
+        assert!(views_old_at(&[(a, Made(5))], 5));
+        // Every view of the texture counts: the youngest decides.
+        assert!(!views_old_at(&[(a, Made(5)), (b, Made(9))], 8));
+        assert!(views_old_at(&[(a, Made(5)), (b, Made(9))], 9));
+        // Words no view is made of have no view to be young.
+        assert!(views_old_at(&[(a, NoView), (b, Made(9))], 9));
+        assert!(!views_old_at(&[(a, NoView), (b, Made(9))], 8));
+    }
+
+    #[test]
+    fn a_slot_waits_for_a_view_that_is_young_or_was_not_made_ahead() {
+        // Not made ahead (the making failed, or the registry changed
+        // after it): the slot's write would make it, so the slot waits,
+        // however many submissions have finished.
+        assert!(view_young_at(None, 0));
+        assert!(view_young_at(None, u64::MAX));
+        // Made with 5 submissions started: waits until the fifth finishes.
+        assert!(view_young_at(Some(Made(5)), 4));
+        assert!(!view_young_at(Some(Made(5)), 5));
+        // Made before any submission: old at once, and not the note of
+        // words no view is made of.
+        assert!(!view_young_at(Some(Made(0)), 0));
+        assert_ne!(Made(0), NoView);
+        // Words no view is made of (the slot reads null): nothing to wait for.
+        assert!(!view_young_at(Some(NoView), 0));
+    }
+
+    #[test]
+    fn a_view_made_after_a_note_of_none_counts_from_its_making() {
+        let (a, b) = ([1u32; 10], [2u32; 10]);
+        let note = |viewed: &Vec<([u32; 10], super::ViewNote)>, w: &[u32; 10]| {
+            viewed.iter().find(|(x, _)| x == w).map(|&(_, n)| n)
+        };
+        let mut viewed = Vec::new();
+        // No texture yet for these words: nothing to wait for.
+        note_view(&mut viewed, &a, NoView);
+        assert_eq!(note(&viewed, &a), Some(NoView));
+        assert!(!view_young_at(note(&viewed, &a), 0));
+        // Then a view of them is made after all, with 7 submissions
+        // started: it is young until the seventh finishes, never old by
+        // the earlier note.
+        note_view(&mut viewed, &a, Made(7));
+        assert_eq!(note(&viewed, &a), Some(Made(7)));
+        assert!(view_young_at(note(&viewed, &a), 6));
+        assert!(!views_old_at(&viewed, 6));
+        assert!(!view_young_at(note(&viewed, &a), 7));
+        // The first making is kept: a later one, or a note of none, does
+        // not move it.
+        note_view(&mut viewed, &a, Made(12));
+        note_view(&mut viewed, &a, NoView);
+        assert_eq!(note(&viewed, &a), Some(Made(7)));
+        // One entry per view words.
+        note_view(&mut viewed, &b, NoView);
+        note_view(&mut viewed, &b, NoView);
+        assert_eq!(viewed.len(), 2);
+    }
+
+    #[test]
+    fn held_under_wine_unwatched_on_windows_and_the_switch_decides_either_way() {
+        let mode = |v: Option<&str>, wine| view_age_mode_of(v.map(OsStr::new), wine);
+        assert_eq!(mode(None, true), VIEW_AGE_HELD);
+        assert_eq!(mode(None, false), VIEW_AGE_UNWATCHED);
+        assert_eq!(mode(Some("0"), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("0"), false), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("1"), false), VIEW_AGE_HELD);
+        // The switch words, as cmd leaves them (`set LARP_VIEW_AGE=0 && ...`).
+        assert_eq!(mode(Some("0 "), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("OFF"), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some(" on"), false), VIEW_AGE_HELD);
+        // Empty or no switch word: the platform's default.
+        assert_eq!(mode(Some(""), true), VIEW_AGE_HELD);
+        assert_eq!(mode(Some(""), false), VIEW_AGE_UNWATCHED);
+        assert_eq!(mode(Some("maybe"), true), VIEW_AGE_HELD);
+        assert_eq!(mode(Some("maybe"), false), VIEW_AGE_UNWATCHED);
     }
 }
 

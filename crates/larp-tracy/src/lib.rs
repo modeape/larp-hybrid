@@ -24,6 +24,20 @@
 //! - [`thread_name`]: names this thread in the profiler;
 //!   [`title_thread_name`] only if it has no name yet.
 
+/// `eprintln!` for this crate without the standard one's panic when the
+/// write fails (a closed pipe, a full disk): this crate runs in the
+/// title's process, where that panic ends the game. As `larp_core::out`,
+/// which this crate does not depend on. Defined before the modules.
+/// (Tests keep the standard one, whose lines the test harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($line)*);
+    }};
+}
+
 #[cfg(feature = "tracy")]
 #[doc(hidden)]
 pub use tracy_client as __client;
@@ -115,7 +129,7 @@ pub fn fine() -> bool {
         static FINE: AtomicU8 = AtomicU8::new(0);
         match FINE.load(Relaxed) {
             0 => {
-                let on = std::env::var_os("LARP_TRACY_FINE").is_some_and(|v| v == "1");
+                let on = std::env::var_os("LARP_TRACY_FINE").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"));
                 FINE.store(if on { 2 } else { 1 }, Relaxed);
                 on
             }

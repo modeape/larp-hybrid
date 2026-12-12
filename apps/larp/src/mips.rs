@@ -492,8 +492,26 @@ fn warn(kind: Warn, what: impl FnOnce() -> String) {
 /// itself stops at a breakpoint. Said, then the process stops.
 fn unreached(address: u64, what: &str) -> ! {
     tracing::error!("mips: the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping");
+    // Reached after a lost device too (a level that could not be read back).
+    if let Some(wait) = wait_before_abort(larp_gpu::device_removed()) {
+        // Said by this thread before it waits (once a run, by whichever thread finds the
+        // removal first), so the wait holds back no part of the removal's log that this
+        // thread was to say, if it is the one that submits.
+        larp_gpu::log_removal_context();
+        std::thread::sleep(wait);
+    }
     std::process::abort()
 }
+
+/// How long [`unreached`] waits before it stops the process: with the host device
+/// removed, [`REMOVAL_WAIT`], for the thread that submitted to add the device-removed
+/// data and end the run itself; otherwise not at all.
+fn wait_before_abort(removed: bool) -> Option<std::time::Duration> {
+    removed.then_some(REMOVAL_WAIT)
+}
+
+/// [`wait_before_abort`]'s wait after a device removal.
+const REMOVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The size each small whole handle was counted at.
 static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -2704,6 +2722,19 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod abort_tests {
+    use super::{REMOVAL_WAIT, wait_before_abort};
+
+    /// A branch reached with the device working stops the process at once; one reached
+    /// after a device removal waits for the removal's report first.
+    #[test]
+    fn only_a_device_removal_delays_the_abort() {
+        assert_eq!(wait_before_abort(false), None);
+        assert_eq!(wait_before_abort(true), Some(REMOVAL_WAIT));
+    }
 }
 
 #[cfg(test)]

@@ -627,7 +627,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let ram_capped = dstorage_workers_for(total_ram_gib(), parallelism);
+        let default_workers = if larp_gpu::host_is_uma() {
+            ram_capped.min(4)
+        } else {
+            ram_capped
+        };
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()

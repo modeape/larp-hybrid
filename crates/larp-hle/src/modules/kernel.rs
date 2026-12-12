@@ -8,6 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
 
 use crate::modules::files::host;
@@ -525,6 +526,100 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
+/// What the title has asked to commit over the calls below: every successful
+/// `MEM_COMMIT` adds its size, and nothing subtracts.
+///
+/// It is **not** live title memory, and must not be read as a balance
+/// against the console's memory or the card's. `VirtualFree` is not
+/// subtracted (a release gives back a whole reservation, and what that
+/// reservation held is not known at this layer), and a second commit over
+/// pages already committed is counted again. Take it as how much the title
+/// has asked for over the run — a figure the layer had none of before, and
+/// the one that makes a run's memory line add up.
+///
+/// Why it exists: a title's `VirtualAlloc` is the one allocation in the
+/// process that neither the layer's pools nor Rust's allocator sees, so
+/// without it a run's memory has a hole in it exactly where the title is
+/// largest: one run of this title committed 35 GB in 2048 MB regions while a
+/// tracking allocator in `larp` caught nothing at all.
+static TITLE_COMMIT_REQUESTED: AtomicU64 = AtomicU64::new(0);
+
+/// `VirtualAlloc`, called by the title and answered by the host's own: the
+/// layer adds what it commits to [`TITLE_COMMIT_REQUESTED`] and names every
+/// ask of 256 MiB or more, and otherwise does what it did before this was
+/// served at all, which was nothing (the import went straight to the host).
+/// Measuring only: an ask the console's memory cannot hold is still made.
+pub extern "system" fn VirtualAlloc(
+    address: *const c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    // SAFETY: the host's own export, with the arguments it takes.
+    let done = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(address, size, kind, protect) };
+    if !done.is_null() && kind & MEM_COMMIT != 0 {
+        let requested = TITLE_COMMIT_REQUESTED.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+        if size >= BIG_ASK {
+            tracing::warn!(
+                size_mb = size >> 20,
+                requested_mb = requested >> 20,
+                kind = format_args!("{kind:#x}"),
+                protect = format_args!("{protect:#x}"),
+                "title VirtualAlloc: a big ask"
+            );
+        }
+    }
+    done
+}
+
+/// `VirtualAllocEx`, counted into [`TITLE_COMMIT_REQUESTED`] like
+/// [`VirtualAlloc`], for **whatever process handle the title passes** — the
+/// figure covers every target, not only the title's own process. A title
+/// passes its own process in practice, and the alternative (counting only
+/// the current process's pseudo-handle) would silently drop the ask of one
+/// that duplicated its own handle, so the total is left as it is and named
+/// for what it covers.
+pub extern "system" fn VirtualAllocEx(
+    process: *mut c_void,
+    address: *const c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    // SAFETY: the host's own export, with the arguments it takes.
+    let done = unsafe {
+        windows_sys::Win32::System::Memory::VirtualAllocEx(process, address, size, kind, protect)
+    };
+    if !done.is_null() && kind & MEM_COMMIT != 0 {
+        let requested = TITLE_COMMIT_REQUESTED.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+        if size >= BIG_ASK {
+            tracing::warn!(
+                size_mb = size >> 20,
+                requested_mb = requested >> 20,
+                kind = format_args!("{kind:#x}"),
+                "title VirtualAllocEx: a big ask"
+            );
+        }
+    }
+    done
+}
+
+/// `VirtualFree`, answered by the host's own. It cannot subtract from
+/// [`TITLE_COMMIT_REQUESTED`]: a release gives back a whole reservation and
+/// what that reservation held is not known here.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32 {
+    // SAFETY: the host's own export, with the arguments it takes.
+    unsafe { windows_sys::Win32::System::Memory::VirtualFree(address, size, kind) }
+}
+
+/// `MEM_COMMIT`, which `windows-sys` types as a plain `u32`.
+const MEM_COMMIT: u32 = 0x1000;
+
+/// An ask at or above this size is named in the log: the sizes a title
+/// takes its streaming memory in, and the ones a run's memory line cannot
+/// otherwise account for.
+const BIG_ASK: usize = 256 << 20;
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -532,12 +627,20 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
+            // Where a title's memory calls actually come from: without this
+            // the exports below are never reached, and a title that imports
+            // its memory functions through the API set commits memory the
+            // layer neither counts nor bounds.
+            "api-ms-win-core-memory-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
+            hle_export!(VirtualAlloc),
+            hle_export!(VirtualAllocEx),
+            hle_export!(VirtualFree),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),

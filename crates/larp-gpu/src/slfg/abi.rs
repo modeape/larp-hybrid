@@ -1,11 +1,25 @@
-//! The part of NVIDIA Streamline's C ABI this crate calls (SDK 2.14, the
-//! `sl_*.h` headers of the SDK's `include` folder), written down by hand from
-//! those headers: structures that begin with a chained header (next, type id,
-//! version), the features, buffer types and options used here, and the
-//! signatures of the exported and per-feature functions. No NVIDIA header or
-//! binary is part of this repository; the library is loaded at run time
+//! The part of NVIDIA Streamline's C ABI this crate calls, mirrored by hand
+//! from the public 2.14.16 headers. These declarations cover chained structures,
+//! features, buffer types, options, and function signatures.
+//! No NVIDIA header or binary is vendored; the library is loaded at run time
 //! (`super::load`). The offsets the SDK asserts in `sl.api/sl.cpp` are asserted
 //! again in the tests below.
+//!
+//! External provenance: NVIDIA-RTX/Streamline tag `v2.14.16`, peeled commit
+//! `625db07d4bca5abc67d781c42af7e7fb0761f1b6`:
+//! - `include/sl_core_types.h:241`: feature IDs, including `kFeatureLatewarp = 6`.
+//! - `include/sl_reflex.h:116-130`: camera-structure GUIDs and member order;
+//!   `include/sl_reflex.h:188-200`: `PFun_slReflexSetCameraData` /
+//!   `PFun_slReflexGetPredictedCameraData` signatures.
+//! - `include/sl_consts.h:139`: `float4x4` is four rows in row-major order.
+//!   The Reflex header itself does not specify handedness or depth convention;
+//!   those semantics must be validated by the caller, not inferred from ABI.
+//! - `include/sl_matrix_helpers.h:109`: matrix helpers operate on those rows;
+//!   their camera transforms store translation in row 3.
+//!
+//! The tests pin the mirrored GUIDs, sizes, offsets, and versions. The
+//! upstream header revision is the external source of truth; these tests
+//! alone would only prove internal consistency.
 #![allow(dead_code)]
 
 use std::ffi::{c_char, c_void};
@@ -57,6 +71,10 @@ pub const REFLEX_OPTIONS: StructType = guid(0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 
 pub const REFLEX_REPORT: StructType = guid(0x0d56_9b37, 0xa1c8, 0x4453, [0xbe, 0x4d, 0x40, 0xf4, 0xde, 0x57, 0x95, 0x2b]);
 pub const REFLEX_REPORT2: StructType = guid(0x68bb_0632, 0x5e1c, 0x402b, [0x89, 0x9d, 0xb4, 0x9f, 0x63, 0x3c, 0x56, 0xc2]);
 pub const REFLEX_STATE: StructType = guid(0xf0bb_5985, 0xdaf9, 0x4728, [0xb2, 0xfd, 0xae, 0x80, 0xa2, 0xbd, 0x79, 0x89]);
+pub const REFLEX_CAMERA_DATA: StructType =
+    guid(0xc83c_bb02, 0xb4e2, 0x4260, [0x9c, 0xa2, 0xd0, 0xc3, 0xde, 0x3a, 0x96, 0x84]);
+pub const REFLEX_PREDICTED_CAMERA_DATA: StructType =
+    guid(0x8b96_0090, 0xa807, 0x4c85, [0xb0, 0x2f, 0x10, 0x69, 0x95, 0x0d, 0x06, 0x6c]);
 
 /// `sl::kSDKVersion` of the headers mirrored here (2.14.16).
 pub const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
@@ -65,6 +83,8 @@ pub const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
 pub const FEATURE_DLSS: u32 = 0;
 pub const FEATURE_REFLEX: u32 = 3;
 pub const FEATURE_PCL: u32 = 4;
+/// NVIDIA Reflex 2 camera late-reprojection feature (`sl_core_types.h`).
+pub const FEATURE_LATEWARP: u32 = 6;
 pub const FEATURE_DLSS_G: u32 = 1000;
 
 // Buffer types (`sl::BufferType`).
@@ -299,6 +319,55 @@ impl ViewportHandle {
     }
 }
 
+/// `sl::ReflexCameraData` (version 1, `sl_reflex.h`).
+///
+/// Reflex 2 uses these four row-major matrices to reproject the rendered
+/// image from the camera that produced it to the latest camera.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ReflexCameraData {
+    pub base: BaseStructure,
+    pub world_to_view: Float4x4,
+    pub view_to_clip: Float4x4,
+    pub prev_rendered_world_to_view: Float4x4,
+    pub prev_rendered_view_to_clip: Float4x4,
+}
+
+impl ReflexCameraData {
+    pub const fn new(
+        world_to_view: Float4x4,
+        view_to_clip: Float4x4,
+        prev_rendered_world_to_view: Float4x4,
+        prev_rendered_view_to_clip: Float4x4,
+    ) -> Self {
+        Self {
+            base: BaseStructure::new(REFLEX_CAMERA_DATA, 1),
+            world_to_view,
+            view_to_clip,
+            prev_rendered_world_to_view,
+            prev_rendered_view_to_clip,
+        }
+    }
+}
+
+/// `sl::ReflexPredictedCameraData` (version 1, `sl_reflex.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ReflexPredictedCameraData {
+    pub base: BaseStructure,
+    pub predicted_world_to_view: Float4x4,
+    pub predicted_view_to_clip: Float4x4,
+}
+
+impl Default for ReflexPredictedCameraData {
+    fn default() -> Self {
+        Self {
+            base: BaseStructure::new(REFLEX_PREDICTED_CAMERA_DATA, 1),
+            predicted_world_to_view: [[0.0; 4]; 4],
+            predicted_view_to_clip: [[0.0; 4]; 4],
+        }
+    }
+}
 /// `sl::Version`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -673,6 +742,14 @@ pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut Dlss
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 pub type SlReflexGetState = unsafe extern "C" fn(*mut ReflexState) -> i32;
+pub type SlReflexSetCameraData =
+    unsafe extern "C" fn(*const ViewportHandle, *const FrameToken, *const ReflexCameraData) -> i32;
+pub type SlReflexGetPredictedCameraData =
+    unsafe extern "C" fn(
+        *const ViewportHandle,
+        *const FrameToken,
+        *mut ReflexPredictedCameraData,
+    ) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
 
 // `sl::Result` codes inspected explicitly (`result_name` lists all 40).
@@ -802,5 +879,57 @@ mod tests {
         assert_eq!(result_name(RESULT_FEATURE_NOT_SUPPORTED), "feature not supported");
         assert_eq!(result_name(RESULT_WARN_OUT_OF_VRAM), "warning: out of VRAM");
         assert_eq!(result_name(-1), "unknown result");
+    }
+}
+
+#[cfg(test)]
+mod reflex2_abi_tests {
+    use super::{
+        FEATURE_LATEWARP, REFLEX_CAMERA_DATA, REFLEX_PREDICTED_CAMERA_DATA,
+        ReflexCameraData, ReflexPredictedCameraData, StructType,
+    };
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn latewarp_uses_the_streamline_sdk_feature_id() {
+        assert_eq!(FEATURE_LATEWARP, 6);
+        assert_eq!(
+            REFLEX_CAMERA_DATA,
+            StructType {
+                data1: 0xc83c_bb02,
+                data2: 0xb4e2,
+                data3: 0x4260,
+                data4: [0x9c, 0xa2, 0xd0, 0xc3, 0xde, 0x3a, 0x96, 0x84],
+            }
+        );
+        assert_eq!(
+            REFLEX_PREDICTED_CAMERA_DATA,
+            StructType {
+                data1: 0x8b96_0090,
+                data2: 0xa807,
+                data3: 0x4c85,
+                data4: [0xb0, 0x2f, 0x10, 0x69, 0x95, 0x0d, 0x06, 0x6c],
+            }
+        );
+    }
+
+    #[test]
+    fn reflex_camera_structs_match_the_streamline_abi() {
+        assert_eq!(size_of::<ReflexCameraData>(), 32 + 4 * 64);
+        assert_eq!(offset_of!(ReflexCameraData, world_to_view), 32);
+        assert_eq!(offset_of!(ReflexCameraData, prev_rendered_view_to_clip), 32 + 3 * 64);
+        assert_eq!(size_of::<ReflexPredictedCameraData>(), 32 + 2 * 64);
+        assert_eq!(offset_of!(ReflexPredictedCameraData, predicted_world_to_view), 32);
+    }
+
+    #[test]
+    fn reflex_camera_data_has_the_expected_structure_versions() {
+        let identity = [[1.0, 0.0, 0.0, 0.0]; 4];
+        let data = ReflexCameraData::new(identity, identity, identity, identity);
+        let predicted = ReflexPredictedCameraData::default();
+        assert_eq!(data.base.kind, REFLEX_CAMERA_DATA);
+        assert_eq!(data.base.version, 1);
+        assert_eq!(predicted.base.kind, REFLEX_PREDICTED_CAMERA_DATA);
+        assert_eq!(predicted.base.version, 1);
     }
 }

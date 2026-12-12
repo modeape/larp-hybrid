@@ -41,6 +41,30 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
+# An existing directory behind an absolute Wine drive path, for the archive mount.
+larp_wine_dir_on_host() {
+  local path="$1" prefix="$2" drive devices root tail
+  # The runtime trims outer whitespace and double quotes on configured paths.
+  while [[ "$path" == [[:space:]\"]* ]]; do path="${path:1}"; done
+  while [[ "$path" == *[[:space:]\"] ]]; do path="${path%?}"; done
+  [[ "$path" == [a-zA-Z]:[\\/]* ]] || return 0
+  drive="${path:0:1}"
+  devices="$prefix/pfx/dosdevices"
+  [[ -d "$devices" ]] || devices="$prefix/dosdevices"
+  root="$devices/${drive,,}:"
+  # Before Proton creates the prefix, larp_to_wine_path assumes its default Z: mapping.
+  if [[ ! -d "$devices" && "${drive,,}" == z ]]; then
+    root=/
+  fi
+  [[ -d "$root" ]] || return 0
+  tail="${path:2}"
+  # Resolve parent components within the drive before following its mapping.
+  tail="$(realpath -ms -- "${tail//\\//}")" || return 0
+  if [[ -d "$root$tail" ]]; then
+    larp_abspath "$root$tail"
+  fi
+}
+
 # Sources linux.env (variables already set in the environment keep their
 # values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
 # unset. One function, so that a `declare` in linux.env reaches the defaults.

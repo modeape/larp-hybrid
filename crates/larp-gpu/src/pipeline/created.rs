@@ -499,7 +499,7 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| &*shader.container))
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -1605,6 +1605,88 @@ mod tests {
         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
     }
 
+    /// Every listed pixel program with a kill whose killed lanes go on with their quad, in
+    /// both forms (`LARP_NO_LIVE_QUADS`): as the translator makes it by default, where the
+    /// kill asks the quad's four lanes (`isHelperLane`, `QuadReadLaneAt`) or every lane
+    /// goes on, and with the lanes leaving at the kill, where no kill does either and the
+    /// program still translates. Names the two programs of issue #353 if the list has them.
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn listed_pixel_programs_translate_without_live_quads() {
+        use larp_shader::emit::{live_quad_kills, live_quads_lowered, translate, translate_leaving_at_kills};
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let (stored, _) = ListedShaders::new(&bytes);
+        let [mut programs, mut kills, mut asked, mut went_on, mut changed, mut failed] = [0usize; 6];
+        let mut named = Vec::new();
+        for (short, (_, container, _)) in &stored.0 {
+            let n = live_quad_kills(container);
+            if n == 0 {
+                continue;
+            }
+            let Ok(live) = translate(container) else { continue };
+            let [quads, all] = live_quads_lowered();
+            // (One that fell back by itself is in the other form already.)
+            if quads + all == 0 {
+                continue;
+            }
+            programs += 1;
+            kills += n;
+            asked += quads as usize;
+            went_on += all as usize;
+            match translate_leaving_at_kills(container) {
+                Ok(left) => {
+                    assert_eq!(live_quads_lowered(), [0, 0], "{short:016x}: a kill still asks its quad");
+                    changed += usize::from(left.dxil != live.dxil);
+                    if ["c10e7d95d8266d2a", "43fc2af1f70920f1"].contains(&format!("{short:016x}").as_str()) {
+                        named.push(format!("{short:016x}: {quads} kills ask their quad, {} -> {} bytes", live.dxil.len(), left.dxil.len()));
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    println!("{short:016x}: does not translate with its killed lanes leaving at the kill: {e}");
+                }
+            }
+        }
+        println!(
+            "containers={} pixel programs in the live-quads form={programs} (kills {kills}: {asked} ask their quad, \
+             {went_on} have every lane go on); with the lanes leaving at the kill: {changed} differ, {failed} do not translate",
+            stored.0.len()
+        );
+        for line in &named {
+            println!("{line}");
+        }
+        assert!(programs > 0, "the list has no pixel program in the live-quads form");
+        assert_eq!(failed, 0);
+        assert_eq!(changed, programs, "a program is the same in both forms");
+    }
+
+    /// How many of the listed programs do not translate for a host whose widest waves are 64
+    /// lanes (AMD), and which: a program that does not translate is not drawn or dispatched
+    /// with. Run alone (it sets the host's wave size for the process).
+    #[test]
+    #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
+    fn listed_programs_translate_for_a_wave64_host() {
+        let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let (stored, _) = ListedShaders::new(&bytes);
+        larp_shader::emit::set_host_max_wave(64);
+        let mut failed: Vec<(String, String)> = stored
+            .0
+            .iter()
+            .filter_map(|(short, (_, container, _))| {
+                larp_shader::emit::translate(container).err().map(|e| (format!("{short:016x}"), e.to_string()))
+            })
+            .collect();
+        failed.sort();
+        println!("wave64 host: containers={} do not translate={}", stored.0.len(), failed.len());
+        for (short, why) in &failed {
+            println!("  {short}: {why}");
+        }
+        let limit: usize = std::env::var("LARP_LIST_BENCH_MAX_FAILED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        assert!(failed.len() <= limit, "{} programs do not translate for a 64-lane host", failed.len());
+    }
+
     #[test]
     fn drawn_pipeline_keys_save_deduplicate_and_reload() {
         let dir = std::env::temp_dir().join(format!(
@@ -2104,7 +2186,7 @@ mod seed_tests {
 
             let mut stored = Vec::new();
             visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            assert_eq!(stored, [b.container.to_vec(), a.container.to_vec()], "mode={mode}: A written again");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

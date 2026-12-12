@@ -61,14 +61,6 @@ jobs:
           chmod +x "$HOME/.radicle/bin/rad" "$HOME/.radicle/bin/radicle-node" "$HOME/.radicle/bin/git-remote-rad"
           echo "$HOME/.radicle/bin" >> "$GITHUB_PATH"
 
-      - name: Cache Radicle storage
-        uses: actions/cache@v4
-        with:
-          path: ~/.radicle/storage
-          key: radicle-storage-${{ env.RAD_RID }}-${{ github.sha }}
-          restore-keys: |
-            radicle-storage-${{ env.RAD_RID }}-
-
       - name: Configure Radicle identity and seeds
         env:
           RAD_PRIVATE_KEY: ${{ secrets.RAD_PRIVATE_KEY }}
@@ -100,8 +92,7 @@ jobs:
           rad node start
           sleep 3
           # Without a seed policy the node logs "you are not seeding this repository;
-          # skipping sync" and announces to 0 seeds. The cache restores storage but not
-          # this policy, so set it on every run.
+          # skipping sync" and announces to 0 seeds, so set it on every run.
           rad seed "$RAD_RID" --scope all --no-fetch
 
           for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
@@ -110,24 +101,32 @@ jobs:
           sleep 3
           rad node status
 
-          if [ -d "$HOME/.radicle/storage/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn" ]; then
-            rad checkout "$RAD_RID" --no-confirm || true
-            cd larp
-          else
-            cloned=0
-            for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
-              nid="${peer%%@*}"
-              if rad clone "$RAD_RID" larp --seed "$nid" --timeout 180sec; then
-                cloned=1
-                break
-              fi
-            done
-            if [ "$cloned" -ne 1 ]; then
-              echo "::error::Failed to clone $RAD_RID from any configured seed."
-              exit 1
+          # Clone fresh from the network on every run. This step used to
+          # restore ~/.radicle/storage from actions/cache, but the cache is
+          # only saved on *successful* runs: once one run failed, every later
+          # run restored the last stored sigref tip and signed its new sigref
+          # on top of that stale tip. The result was a parallel sigref chain
+          # that every seed tracking the delegate's canonical chain rejects
+          # ("delegate 'z6MkeoS5...' has diverged 'rad/sigrefs'"), so the job
+          # could never go green again and the cache could never advance -
+          # a self-sustaining deadlock (see runs #319-#333, 2026-12-09/10).
+          # Runners are ephemeral and the concurrency group already
+          # serializes runs, so always cloning from a seed that tracks the
+          # canonical chain is the only safe base for signing. kedr-nas is
+          # tried first: it verifies the chain before serving it.
+          cloned=0
+          for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
+            nid="${peer%%@*}"
+            if rad clone "$RAD_RID" larp --seed "$nid" --timeout 180sec; then
+              cloned=1
+              break
             fi
-            cd larp
+          done
+          if [ "$cloned" -ne 1 ]; then
+            echo "::error::Failed to clone $RAD_RID from any configured seed."
+            exit 1
           fi
+          cd larp
 
           git remote remove github 2>/dev/null || true
           git remote add github "https://github.com/${{ github.repository }}.git"

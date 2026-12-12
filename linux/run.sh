@@ -13,6 +13,7 @@ DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
 PRINT_ENV=0
+ZIP_LOGS=0
 PROFILE="release"
 GAME_ARG=""
 PASS_ARGS=()
@@ -25,6 +26,7 @@ Launch an Xbox Series title via larp.exe inside Proton (umu-run).
 
 Options:
   --dry-run                Prepare without passing --execute to larp.exe
+  --zip-logs               Collect logs from the configured Linux run without starting a game
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
@@ -37,6 +39,10 @@ EOF
 ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --zip-logs)
+      ZIP_LOGS=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -101,6 +107,11 @@ case "$PROFILE" in
     ;;
 esac
 
+if [[ "$ZIP_LOGS" -eq 1 && ( "$RUN_SETUP" -ne 0 || "$DRY_RUN" -ne 0 || "$PRINT_ENV" -ne 0 ) ]]; then
+  printf 'error: use --zip-logs separately from --setup, --dry-run or --print-env.\n' >&2
+  exit 1
+fi
+
 if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
   "$SCRIPT_DIR/setup.sh"
 fi
@@ -114,6 +125,49 @@ if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
     printf 'Install umu-launcher.\n' >&2
   fi
   exit 1
+fi
+
+LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
+if [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/larp.exe" ]]; then
+  # Release package layout: prebuilt binary beside the linux/ folder.
+  LARP_EXE="$REPO_ROOT/bin/larp.exe"
+fi
+if [[ ! -f "$LARP_EXE" ]]; then
+  printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
+  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/larp.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
+  exit 1
+fi
+
+PROTON_DIR="$(larp_find_proton || true)"
+if [[ -z "$PROTON_DIR" ]]; then
+  printf 'error: no Steam Proton installation found. Set PROTONPATH=/path/to/proton.\n' >&2
+  exit 1
+fi
+
+export GAMEID="${GAMEID:-umu-default}"
+export PROTONPATH="$PROTON_DIR"
+export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
+export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
+
+if [[ "$ZIP_LOGS" -eq 1 ]]; then
+  log_args=()
+  log_mount=()
+  if [[ -f "$LARP_LINUX_LOG" ]]; then
+    log_args=(--play-log "$(larp_to_wine_path "$LARP_LINUX_LOG")")
+    log_mount=("$LARP_LINUX_LOG")
+  else
+    printf 'warning: play log missing at %s; collecting remaining diagnostics.\n' "$LARP_LINUX_LOG" >&2
+  fi
+  data_mount="$(larp_wine_dir_on_host "$LARP_DATA_DIR" "$WINEPREFIX")"
+  # As in a normal launch, expose the cache so a pipeline directory named
+  # in settings.ini can be reached. The CLI selects its diagnostic text files.
+  cache_mount="$(larp_wine_dir_on_host "$LARP_CACHE_DIR" "$WINEPREFIX")"
+  pipeline_mount="$(larp_wine_dir_on_host "${LARP_PIPELINE_CACHE_DIR:-}" "$WINEPREFIX")"
+  PV_RW="$(larp_collect_pv_paths "$REPO_ROOT" "$LARP_LINUX_DATA" "$LARP_LINUX_CACHE" "$WINEPREFIX" "$data_mount" "$cache_mount" "$pipeline_mount" "${log_mount[@]}")"
+  if [[ -n "$PV_RW" ]]; then
+    export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
+  fi
+  exec umu-run "$LARP_EXE" zip-logs "${log_args[@]}"
 fi
 
 GAME_INPUT="${GAME_ARG:-${LARP_GAME_EXE:-}}"
@@ -143,23 +197,6 @@ fi
 GAME_EXE="$(larp_abspath "$GAME_EXE")"
 GAME_DIR="$(dirname "$GAME_EXE")"
 
-LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
-if [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/larp.exe" ]]; then
-  # Release package layout: prebuilt binary beside the linux/ folder.
-  LARP_EXE="$REPO_ROOT/bin/larp.exe"
-fi
-if [[ ! -f "$LARP_EXE" ]]; then
-  printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
-  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/larp.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
-  exit 1
-fi
-
-PROTON_DIR="$(larp_find_proton || true)"
-if [[ -z "$PROTON_DIR" ]]; then
-  printf 'error: no Steam Proton installation found. Set PROTONPATH=/path/to/proton.\n' >&2
-  exit 1
-fi
-
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
   printf 'warning: Proton prefix %s is not initialized yet; run %s/setup.sh first for best results.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 elif larp_has_old_d3dcompiler; then
@@ -182,8 +219,6 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 [[ "$DSTORAGE_DEFAULT" -lt 4 ]] && DSTORAGE_DEFAULT=4
 [[ "$DSTORAGE_DEFAULT" -gt 16 ]] && DSTORAGE_DEFAULT=16
 
-export GAMEID="${GAMEID:-umu-default}"
-export PROTONPATH="$PROTON_DIR"
 # When LARP_PIPELINE_BLOBS=0 (#732 RADV/RDNA2 workaround), avoid forcing
 # vkd3d-proton's pipeline_library_app_cache unless the user set VKD3D_CONFIG.
 _blobs_lower="${LARP_PIPELINE_BLOBS:-1}"
@@ -191,9 +226,6 @@ _blobs_lower="${_blobs_lower,,}"
 if [[ "$_blobs_lower" != "0" && "$_blobs_lower" != "off" ]]; then
   export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
 fi
-
-export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
-export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
 
 SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace"
 if [[ ! -d "$SHADER_REPLACE_DIR" && -d "$REPO_ROOT/bin/shader-replace" ]]; then

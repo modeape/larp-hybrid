@@ -8,6 +8,8 @@ Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-scre
 
 Copy the `.bat` files from this folder into the root of your `Larp\` folder, then:
 
+The play templates set `LARP_CACHE_DIR` and `LARP_DATA_DIR` to folders inside that installation. Each copy of the templates therefore keeps its cache and saves with its own `Larp\` folder; change those two assignments in the script if you want to share either folder between installs.
+
 1. **`1-Select-Game-Folder.bat`** — opens a folder picker for the directory containing `game_scarlett_master.exe` and writes `game-dir.txt`.
    - *Creating `game-dir.txt` by hand:* put the full path of the game folder on the first line and save the file as UTF-8 without a BOM (Notepad: **UTF-8**, not *UTF-8 with BOM* or *ANSI*), the same way the folder picker writes it. With another encoding, letters outside English (e.g. Cyrillic) can be misread, and older copies of these launchers reject any path saved with a BOM.
 2. **`2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat`** *(NVIDIA GPUs only, run once as Administrator)* — sets the NVIDIA driver shader heap (`2048 MiB` for 12 GB+ VRAM or `1024 MiB` for 8–10 GB VRAM) via `larp.exe nv-profile`.

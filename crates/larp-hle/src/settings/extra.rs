@@ -152,6 +152,7 @@ pub(super) const STARTS: &[Start] = &[
             ("top-right", "look.corner.top_right"),
             ("bottom-left", "look.corner.bottom_left"),
             ("bottom-right", "look.corner.bottom_right"),
+            ("below-status-bars", "look.corner.below_status_bars"),
         ],
         first: Some("LARP_PANEL_CORNER"),
     },

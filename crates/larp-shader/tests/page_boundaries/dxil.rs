@@ -1,22 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
+#[path = "../support/dxc.rs"]
+mod dxc;
+use dxc::disassemble;
 
 use super::dispatch::{Operation, boundary_shader};
 use larp_shader::emit::translate;
-
-fn disassemble(bytes: &[u8]) -> String {
-    let path = std::env::temp_dir().join(format!("larp-page-boundary-{}.dxil", std::process::id()));
-    std::fs::write(&path, bytes).expect("write emitted DXIL");
-    let result = Command::new("dxc").arg("-dumpbin").arg(&path).output();
-    std::fs::remove_file(path).expect("remove emitted DXIL");
-    let output = result.expect("run dxc from PATH");
-    assert!(
-        output.status.success(),
-        "dxc -dumpbin: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("DXIL listing")
-}
 
 fn call_arguments<'a>(line: &'a str, operation: &str) -> Option<Vec<&'a str>> {
     let (_, call) = line
