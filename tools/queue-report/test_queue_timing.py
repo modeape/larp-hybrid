@@ -347,7 +347,7 @@ class QueueTests(unittest.TestCase):
         launchers = Path(__file__).resolve().parents[2] / "docs" / "launchers"
         tee = [line for launcher in launchers.glob("*-Play-*.bat")
                for line in launcher.read_text(encoding="utf-8").splitlines() if "Tee-Object" in line]
-        self.assertEqual(len(tee), 6)
+        self.assertEqual(len(tee), 8)  # Six regular launches and both Safe Mode attempts.
         for line in tee:
             self.assertIn("2>&1 | ForEach-Object { $_.ToString() } | Tee-Object", line)
 

@@ -22,11 +22,14 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Launcher = (Join-Path $PSScriptRoot '6-Play-Safe-Mode.bat'),
+    [string]$Launcher,
     [switch]$Keep
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $PSBoundParameters.ContainsKey('Launcher')) {
+    $Launcher = Join-Path $PSScriptRoot '6-Play-Safe-Mode.bat'
+}
 
 $mockSource = @'
 using System;
