@@ -14812,14 +14812,9 @@ impl<'a> Lower<'a> {
                     let a = self.as_float(a);
                     return float(self, a);
                 }
-                // abs/neg move the high half's sign bit: the halves are not the source's.
-                let src_f16 = match v.src.first() {
-                    _ if v.abs & 1 != 0 || v.neg & 1 != 0 => None,
-                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
-                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                    _ => None,
-                }
-                .and_then(|val| self.f16_vals.get(&val).copied());
+                let src_f16 = half_copy_source(v, 0)
+                    .and_then(|reg| inst.read(reg))
+                    .and_then(|val| self.f16_vals.get(&val).copied());
                 int(self, a)?;
                 if guard.is_none()
                     && Self::sdwa_dst(inst).is_none()
@@ -15428,24 +15423,12 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                let p0 = if !v.clamp && v.omod == 0 && v.abs & 3 == 0 && v.neg & 3 == 0 {
-                    match v.src.first() {
-                        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).and_then(|val| self.f16_vals.get(&val).copied()),
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)).and_then(|val| self.f16_vals.get(&val).copied()),
-                        _ => None,
-                    }
-                } else {
-                    None
+                let cached = |k| {
+                    let val = inst.read(half_copy_source(v, k)?)?;
+                    self.f16_vals.get(&val).copied()
                 };
-                let p1 = if p0.is_some() {
-                    match v.src.get(1) {
-                        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).and_then(|val| self.f16_vals.get(&val).copied()),
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)).and_then(|val| self.f16_vals.get(&val).copied()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let p0 = cached(0);
+                let p1 = p0.and_then(|_| cached(1));
                 // Sign-bit moves on the bits a select passes through
                 // (a host `fabs`/`fneg` may flush a denormal or quiet an sNaN).
                 let (a, bb) = (self.modified_src_bits(inst, 0)?, self.modified_src_bits(inst, 1)?);
@@ -20430,6 +20413,46 @@ pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let nan = ((a >> 13) | 0x200).wrapping_add(F16_RNE_K.wrapping_sub(0x38000));
     let h = if a > 0x7F80_0000 { nan } else { h };
     h.wrapping_add(((x >> 16) & 0x8000).wrapping_add(F16_RNE_K.wrapping_neg()))
+}
+
+/// A register whose cached FP16 halves a bitwise move or select can forward.
+fn half_copy_source(v: &crate::gfx10::Valu, k: usize) -> Option<Reg> {
+    // DPP takes source 0 from another lane. SDWA can select and extend a
+    // byte or word. In either case the original pair can be stale.
+    if (k == 0 && v.dpp.is_some()) || v.sdwa.is_some() {
+        return None;
+    }
+    if v.clamp || v.omod != 0 || (v.abs | v.neg) & (1 << k) != 0 {
+        return None;
+    }
+    match *v.src.get(k)? {
+        Operand::Vector { reg, .. } => Some(Reg::V(reg)),
+        Operand::Scalar { code, .. } => Some(Reg::S(code)),
+        _ => None,
+    }
+}
+
+#[test]
+fn only_unchanged_registers_forward_cached_halves() {
+    use crate::gfx10::{Sdwa, Valu};
+    let mut v = Valu {
+        src: vec![Operand::Vector { reg: 2, dwords: 1 }, Operand::Vector { reg: 3, dwords: 1 }],
+        ..Valu::default()
+    };
+    assert_eq!(half_copy_source(&v, 0), Some(Reg::V(2)));
+    assert_eq!(half_copy_source(&v, 1), Some(Reg::V(3)));
+    v.abs = 1;
+    v.neg = 2;
+    assert_eq!(half_copy_source(&v, 0), None);
+    assert_eq!(half_copy_source(&v, 1), None);
+    v.abs = 0;
+    v.neg = 0;
+    v.dpp = Some(Dpp::Lanes { sel: 0, fi: false });
+    assert_eq!(half_copy_source(&v, 0), None);
+    v.dpp = None;
+    v.sdwa = Some(Sdwa { dst_sel: 6, dst_unused: 0, src_sel: [5, 4], sext: 0 });
+    assert_eq!(half_copy_source(&v, 0), None);
+    assert_eq!(half_copy_source(&v, 1), None);
 }
 
 #[cfg(test)]
