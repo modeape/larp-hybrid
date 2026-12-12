@@ -29,6 +29,7 @@ Use Safe Mode for a title that crashes or hangs at startup, in the menu, or soon
 |---|---|
 | `LARP_NO_MODS=1` | No `.dll` / `.asi` mods from `mods\`. |
 | `LARP_MFG_UNLOCKER=0`, `LARP_MFG_UNLOCKER_DLL=` | The MFG Unlocker loader is not asked for and no external DLL is named. Safe Mode suppresses larp's own mod/MFG loading, **not every third-party DLL Windows can load**: a `winmm.dll` proxy beside `larp.exe` can still be loaded by NVIDIA's API even with the mod loader off. Remove that file if it is the suspect. |
+| `LARP_RT_PRESET=off` | The title's own ray-tracing GI presets; no preset patch. |
 | `LARP_FRAME_GENERATION=off` | No generated frames, so the frame-generation path is not used. |
 | `LARP_DISPLAY_MODE=windowed` | A normal window instead of borderless or fullscreen. |
 | `LARP_PIPELINE_CACHE_DIR=<cache>\safe-pipelines` | A separate pipeline cache. A stale or corrupt normal `cache\pipelines` is not read, and the normal one is not changed. |

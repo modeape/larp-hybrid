@@ -318,6 +318,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "no external MFG Unlocker DLL is named",
         },
         Override {
+            var: "LARP_RT_PRESET",
+            value: "off".to_owned(),
+            why: "the title's own RT preset table; no GI preset patch",
+        },
+        Override {
             var: "LARP_FRAME_GENERATION",
             value: "off".to_owned(),
             why: "frame generation off; its path touches the upscaler and reflex hooks",
@@ -500,6 +505,7 @@ mod tests {
         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER"), Some("0"));
         assert_eq!(value(&plan, "LARP_MFG_UNLOCKER_DLL"), Some(""));
+        assert_eq!(value(&plan, "LARP_RT_PRESET"), Some("off"));
         assert_eq!(value(&plan, "LARP_FRAME_GENERATION"), Some("off"));
         assert_eq!(value(&plan, "LARP_DISPLAY_MODE"), Some("windowed"));
         assert_eq!(
