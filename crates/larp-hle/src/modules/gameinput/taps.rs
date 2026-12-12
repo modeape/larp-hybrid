@@ -28,14 +28,13 @@ pub(super) struct Taps {
     expires: [u64; 16],
 }
 
-const LEFT_TRIGGER_BIT: u16 = 1 << 14;
-const RIGHT_TRIGGER_BIT: u16 = 1 << 15;
-const TRIGGER_BITS: u16 = LEFT_TRIGGER_BIT | RIGHT_TRIGGER_BIT;
+const LT: usize = 14;
+const RT: usize = 15;
 
 fn bits(p: PadState) -> u16 {
     (p.buttons & 0x3fff) as u16
-        | (u16::from(p.left_trigger > 0.5) << 14)
-        | (u16::from(p.right_trigger > 0.5) << 15)
+        | (u16::from(p.left_trigger > 0.5) << LT)
+        | (u16::from(p.right_trigger > 0.5) << RT)
 }
 
 impl Taps {
@@ -51,15 +50,16 @@ impl Taps {
             return keys;
         }
         let mut down = bits(keys);
-        if live_triggers {
-            // Analog triggers must keep their exact fractional level and go
-            // idle immediately when lowered or turned off.
-            down &= !TRIGGER_BITS;
-            self.previous &= !TRIGGER_BITS;
-            self.shown &= !TRIGGER_BITS;
-            self.lifted &= !TRIGGER_BITS;
-            self.unread[14] = 0;
-            self.unread[15] = 0;
+        // The soft modifier can supply partial pressure even outside analog
+        // mode. A queued digital press would overwrite it with a full press.
+        for (i, level) in [(LT, keys.left_trigger), (RT, keys.right_trigger)] {
+            if live_triggers || (level > 0.0 && level < 1.0) {
+                let bit = 1u16 << i;
+                down &= !bit;
+                self.previous &= !bit;
+                self.shown &= !bit;
+                self.unread[i] = 0;
+            }
         }
         let rising = down & !std::mem::replace(&mut self.previous, down);
         let (mut press, mut lift) = (0u16, 0u16);
@@ -82,16 +82,16 @@ impl Taps {
         }
         self.lifted = lift;
         keys.buttons = (keys.buttons | u32::from(press & 0x3fff)) & !u32::from(lift & 0x3fff);
-        if press & (1 << 14) != 0 {
+        if press & (1 << LT) != 0 {
             keys.left_trigger = 1.0;
         }
-        if press & (1 << 15) != 0 {
+        if press & (1 << RT) != 0 {
             keys.right_trigger = 1.0;
         }
-        if lift & (1 << 14) != 0 {
+        if lift & (1 << LT) != 0 {
             keys.left_trigger = 0.0;
         }
-        if lift & (1 << 15) != 0 {
+        if lift & (1 << RT) != 0 {
             keys.right_trigger = 0.0;
         }
         keys
@@ -274,6 +274,21 @@ mod tests {
                     was = down;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn soft_triggers_keep_their_level_when_analog_mode_is_off() {
+        for level in [0.45, 0.65] {
+            let mut taps = Taps::default();
+            let digital = PadState { buttons: A, left_trigger: 1.0, ..PadState::default() };
+            taps.poll(digital, true, 8_000, false);
+            let soft = PadState { left_trigger: level, right_trigger: level, ..PadState::default() };
+            let sampled = taps.poll(soft, true, 16_000, false);
+            assert_eq!(sampled, PadState { buttons: A, ..soft });
+            taps.read(sampled);
+            assert_eq!(taps.poll(soft, true, 24_000, false), soft);
+            assert_eq!(taps.poll(PadState::default(), true, 32_000, false), PadState::default());
         }
     }
 
