@@ -363,11 +363,11 @@ fn main() -> Result<()> {
             //
             // A relaunched or restarted run waits here for the run it
             // replaces to end first, so it reads the marker only after that
-            // run's orderly end has cleared it (`run` waiting again is a
-            // no-op).
+            // run's orderly end has cleared it.
             larp_hle::modules::lifecycle::wait_for_previous();
             let cache_dir = larp_core::Config::load()?.cache_dir;
-            let marker = execute
+            let preload = std::env::var("LARP_PRELOAD").ok();
+            let marker = safe_mode::track_crashes(execute, preload.as_deref())
                 .then(|| safe_mode::CrashMarker::new(&cache_dir, &exe))
                 .flatten();
             let previous_crash = marker
@@ -423,7 +423,7 @@ fn main() -> Result<()> {
                 );
                 mods::load_all(host);
             }
-            // Armed only for an executing run; `run` returning (Ok or Err)
+            // Armed only for gameplay; `run` returning (Ok or Err)
             // is a clean exit, so the marker goes. A killed process leaves
             // it for the next start. An orderly title close ends the process
             // through `TerminateProcess`, which skips the cleanup after `run`

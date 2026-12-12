@@ -3911,7 +3911,7 @@ const PRELOAD_FLUSH_S: u64 = 120;
 /// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
 /// keeps the space in `set LARP_PRELOAD=0 && ...`) among them, is a
 /// normal run.
-fn preload_asked(value: Option<&str>) -> bool {
+pub fn preload_asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 

@@ -102,6 +102,12 @@ pub fn pipelines_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("safe-pipelines")
 }
 
+/// Preload exits directly after saving pipelines. Leave any previous crash
+/// marker for the next gameplay run and do not arm a new one.
+pub fn track_crashes(execute: bool, preload: Option<&str>) -> bool {
+    execute && !larp_gpu::pipeline::preload_asked(preload)
+}
+
 /// The crash marker's file name in the cache.
 const MARKER_FILE: &str = "safe-mode.marker";
 
@@ -667,6 +673,15 @@ mod tests {
         let exe = dir.join("game_scarlett_master.exe");
         std::fs::write(&exe, bytes).expect("the test executable");
         exe
+    }
+
+    #[test]
+    fn only_gameplay_runs_consume_and_arm_crash_markers() {
+        assert!(!track_crashes(false, None));
+        assert!(track_crashes(true, None));
+        assert!(track_crashes(true, Some("0 ")));
+        assert!(!track_crashes(true, Some("1")));
+        assert!(!track_crashes(true, Some(" YES ")));
     }
 
     #[test]
